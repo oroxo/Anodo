@@ -8,6 +8,28 @@ import type { StoredVaultDef, StateStore } from './store.ts';
 
 const execFileAsync = promisify(execFile);
 
+const PROTECTED_SYSTEM_DIRS = new Set([
+  '/',
+  '/bin',
+  '/boot',
+  '/dev',
+  '/etc',
+  '/home',
+  '/lib',
+  '/lib32',
+  '/lib64',
+  '/opt',
+  '/proc',
+  '/root',
+  '/run',
+  '/sbin',
+  '/srv',
+  '/sys',
+  '/tmp',
+  '/usr',
+  '/var',
+]);
+
 export class VaultOwnershipError extends Error {
   readonly statusCode = 403;
   constructor(message = 'Acceso denegado: este baúl cifrado pertenece a otro usuario.') {
@@ -146,16 +168,100 @@ export class VaultManager {
       .map((def) => this.toView(def, mountedSet));
   }
 
-  createVault(input: {
+  private isProtectedInternalPath(absPath: string): boolean {
+    const normalizedRoot = path.resolve(this.fileBrowserRoot);
+    const rel = path.relative(normalizedRoot, absPath);
+    if (!rel || rel.startsWith('..')) return false;
+    const parts = rel.split(path.sep);
+    if (parts[0] === '.anodo') return true;
+    const baseName = parts[parts.length - 1] || '';
+    if ((baseName === '.env' || baseName.startsWith('.env.')) && baseName !== '.env.example') {
+      return true;
+    }
+    return false;
+  }
+
+  private validateCustomDir(rawPath: string, ownerUsername: string, label: string): string {
+    const clean = rawPath.trim();
+    if (!clean || clean.includes('\0') || !path.isAbsolute(clean)) {
+      throw new Error(`La ruta de ${label} debe ser una ruta absoluta válida.`);
+    }
+    const resolved = path.resolve(clean);
+    if (PROTECTED_SYSTEM_DIRS.has(resolved)) {
+      throw new Error(`No puedes usar la carpeta de sistema '${resolved}' como ${label}.`);
+    }
+    if (this.isProtectedInternalPath(resolved)) {
+      throw new Error(`La ruta de ${label} apunta a un archivo o carpeta interna protegida.`);
+    }
+    if (this.isPathOwnedByOther(resolved, ownerUsername)) {
+      throw new VaultOwnershipError();
+    }
+    return resolved;
+  }
+
+  private async runEncfsMount(
+    cipherDir: string,
+    mountDir: string,
+    passphrase: string,
+    isNew: boolean
+  ): Promise<{ ok: boolean; stderr: string }> {
+    const args = isNew
+      ? ['--standard', '--stdinpass', cipherDir, mountDir]
+      : ['--stdinpass', cipherDir, mountDir];
+
+    return new Promise<{ ok: boolean; stderr: string }>((resolve) => {
+      const child = spawn(this.encfsPath!, args, {
+        shell: false,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      let stderr = '';
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        resolve({ ok: false, stderr: 'Tiempo de espera agotado al montar encfs.' });
+      }, 15_000);
+
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        resolve({ ok: false, stderr: err.message });
+      });
+
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({ ok: code === 0, stderr: stderr.trim() });
+      });
+
+      // Strictly pass passphrase via stdin (never logged or passed as CLI arg)
+      if (child.stdin) {
+        child.stdin.write(`${passphrase}\n`);
+        child.stdin.end();
+      }
+    });
+  }
+
+  async createVault(input: {
     name: string;
     slug: string;
     description?: string;
     ownerUsername: string;
     createDirs?: boolean;
-  }): EncryptedVault {
+    mode?: 'create' | 'existing';
+    cipherDir?: string;
+    mountDir?: string;
+    passphrase?: string;
+  }): Promise<{ vault: EncryptedVault; initializedNow: boolean; message: string }> {
     const name = input.name.trim();
     const slug = input.slug.trim().toLowerCase();
     const ownerUsername = input.ownerUsername.trim();
+    const mode = input.mode === 'existing' ? 'existing' : 'create';
 
     if (!ownerUsername) {
       throw new Error('Se requiere un usuario propietario para registrar el baúl.');
@@ -172,15 +278,89 @@ export class VaultManager {
       throw new Error('Ese identificador de baúl ya está en uso. Elige otro.');
     }
 
-    const cipherDir = resolveConfinedPath(this.vaultBaseDir, `${slug}.enc`);
-    const mountDir = resolveConfinedPath(this.vaultBaseDir, slug);
-    if (!cipherDir || !mountDir) {
-      throw new Error('Ruta de baúl cifrado fuera del directorio permitido.');
+    let cipherDir: string;
+    let mountDir: string;
+
+    if (input.cipherDir && input.cipherDir.trim()) {
+      cipherDir = this.validateCustomDir(input.cipherDir, ownerUsername, 'datos cifrados');
+    } else {
+      const defCipher = resolveConfinedPath(this.vaultBaseDir, `${slug}.enc`);
+      if (!defCipher) throw new Error('Ruta de baúl cifrado fuera del directorio permitido.');
+      cipherDir = defCipher;
     }
 
-    if (input.createDirs !== false) {
-      fs.mkdirSync(cipherDir, { recursive: true, mode: 0o700 });
-      fs.mkdirSync(mountDir, { recursive: true, mode: 0o700 });
+    if (input.mountDir && input.mountDir.trim()) {
+      mountDir = this.validateCustomDir(input.mountDir, ownerUsername, 'punto de montaje');
+    } else if (input.cipherDir && input.cipherDir.trim()) {
+      mountDir = this.validateCustomDir(
+        path.join(path.dirname(cipherDir), slug),
+        ownerUsername,
+        'punto de montaje'
+      );
+    } else {
+      const defMount = resolveConfinedPath(this.vaultBaseDir, slug);
+      if (!defMount) throw new Error('Ruta de montaje fuera del directorio permitido.');
+      mountDir = defMount;
+    }
+
+    if (
+      this.isSameOrInside(cipherDir, mountDir) ||
+      this.isSameOrInside(mountDir, cipherDir)
+    ) {
+      throw new Error(
+        'La carpeta cifrada y el punto de montaje deben ser carpetas separadas (no una dentro de la otra).'
+      );
+    }
+
+    const hasConfig =
+      fs.existsSync(path.join(cipherDir, '.encfs6.xml')) ||
+      fs.existsSync(path.join(cipherDir, 'encfs6.xml'));
+
+    if (mode === 'existing') {
+      if (!fs.existsSync(cipherDir) || !fs.statSync(cipherDir).isDirectory()) {
+        throw new Error('La carpeta cifrada seleccionada no existe en el servidor.');
+      }
+      if (input.createDirs !== false && !fs.existsSync(mountDir)) {
+        fs.mkdirSync(mountDir, { recursive: true, mode: 0o700 });
+      }
+    } else {
+      if (hasConfig) {
+        throw new Error(
+          'Esa carpeta ya contiene un baúl EncFS (.encfs6.xml). Usa la opción "Vincular existente".'
+        );
+      }
+      if (input.passphrase !== undefined && input.passphrase.length > 0 && input.passphrase.length < 4) {
+        throw new Error('La contraseña inicial debe tener al menos 4 caracteres.');
+      }
+      if (input.createDirs !== false) {
+        fs.mkdirSync(cipherDir, { recursive: true, mode: 0o700 });
+        fs.mkdirSync(mountDir, { recursive: true, mode: 0o700 });
+      }
+    }
+
+    let initializedNow = false;
+    let lastOpenedAt: string | null = null;
+    let message =
+      mode === 'existing'
+        ? `Baúl cifrado "${name}" vinculado correctamente.`
+        : `Baúl cifrado "${name}" creado correctamente.`;
+
+    if (mode === 'create' && input.passphrase) {
+      if (!this.encfsPath) {
+        message = `Baúl "${name}" registrado. Como encfs no está instalado aquí, se inicializará al abrirlo en tu servidor Linux.`;
+      } else {
+        const res = await this.runEncfsMount(cipherDir, mountDir, input.passphrase, true);
+        if (!res.ok) {
+          throw new Error(
+            res.stderr
+              ? `No se pudo inicializar encfs: ${res.stderr.slice(0, 220)}`
+              : 'No se pudo inicializar el baúl cifrado con encfs (verifica FUSE).'
+          );
+        }
+        initializedNow = true;
+        lastOpenedAt = new Date().toISOString();
+        message = `Baúl cifrado "${name}" creado, inicializado y abierto correctamente.`;
+      }
     }
 
     const def: StoredVaultDef = {
@@ -191,14 +371,14 @@ export class VaultManager {
       ownerUsername,
       cipherDir,
       mountDir,
-      lastOpenedAt: null,
+      lastOpenedAt,
       lastClosedAt: null,
       createdAt: new Date().toISOString(),
     };
 
     list.push(def);
     this.store.save();
-    return this.toView(def, this.getMountedPaths());
+    return { vault: this.toView(def, this.getMountedPaths()), initializedNow, message };
   }
 
   async openVault(
@@ -242,46 +422,7 @@ export class VaultManager {
       !fs.existsSync(path.join(def.cipherDir, '.encfs6.xml')) &&
       !fs.existsSync(path.join(def.cipherDir, 'encfs6.xml'));
 
-    const args = isNew
-      ? ['--standard', '--stdinpass', def.cipherDir, def.mountDir]
-      : ['--stdinpass', def.cipherDir, def.mountDir];
-
-    const result = await new Promise<{ ok: boolean; stderr: string }>((resolve) => {
-      const child = spawn(this.encfsPath!, args, {
-        shell: false,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-
-      let stderr = '';
-      child.stderr?.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-
-      const timer = setTimeout(() => {
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
-        resolve({ ok: false, stderr: 'Tiempo de espera agotado al montar encfs.' });
-      }, 15_000);
-
-      child.on('error', (err) => {
-        clearTimeout(timer);
-        resolve({ ok: false, stderr: err.message });
-      });
-
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        resolve({ ok: code === 0, stderr: stderr.trim() });
-      });
-
-      // Strictly pass passphrase via stdin (never logged or passed as CLI arg)
-      if (child.stdin) {
-        child.stdin.write(`${passphrase}\n`);
-        child.stdin.end();
-      }
-    });
+    const result = await this.runEncfsMount(def.cipherDir, def.mountDir, passphrase, isNew);
 
     if (!result.ok) {
       const errEvt = this.store.addEvent(

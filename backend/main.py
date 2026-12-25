@@ -129,6 +129,7 @@ def _resolve_session_user(token: str | None) -> dict[str, Any] | None:
         return None
     if payload.get("authSource") == "env":
         super_role = store.find_role("superadmin")
+        file_prefs = store.get_user_file_prefs(payload["sub"])
         return {
             "username": payload["sub"],
             "displayName": payload["sub"],
@@ -137,6 +138,7 @@ def _resolve_session_user(token: str | None) -> dict[str, Any] | None:
             "permissions": super_role["permissions"] if super_role else list(ALL_PERMISSIONS),
             "authSource": "env",
             "language": store.get_user_language_override(payload["sub"]),
+            **file_prefs,
         }
     admin = store.find_admin(payload["sub"])
     if not admin or not admin["enabled"]:
@@ -144,6 +146,7 @@ def _resolve_session_user(token: str | None) -> dict[str, Any] | None:
     role = store.find_role(admin["roleId"])
     if not role:
         return None
+    file_prefs = store.get_user_file_prefs(admin["username"])
     return {
         "username": admin["username"],
         "displayName": admin["displayName"] or admin["username"],
@@ -152,6 +155,7 @@ def _resolve_session_user(token: str | None) -> dict[str, Any] | None:
         "permissions": role["permissions"],
         "authSource": admin["authSource"],
         "language": "en" if admin.get("language") == "en" else "es",
+        **file_prefs,
     }
 
 
@@ -520,17 +524,35 @@ async def update_auth_preferences(
     authorization: str | None = Header(default=None),
 ):
     body = await request.json()
-    lang = body.get("language")
-    if lang not in ("es", "en"):
-        raise HTTPException(status_code=400, detail='Idioma inválido. Usa "es" o "en".')
-    if user["authSource"] == "env":
-        store.set_user_language_override(user["username"], lang)
-    else:
-        admin = store.find_admin(user["username"])
-        if not admin:
-            raise HTTPException(status_code=404, detail="Usuario no encontrado.")
-        admin["language"] = lang
-        store.upsert_admin(admin)
+    has_lang = "language" in body
+    has_sort_by = "fileSortBy" in body
+    has_sort_dir = "fileSortDir" in body
+    has_hidden = "showHiddenFiles" in body
+    if not (has_lang or has_sort_by or has_sort_dir or has_hidden):
+        raise HTTPException(status_code=400, detail="No se proporcionaron preferencias válidas.")
+
+    if has_lang:
+        lang = body.get("language")
+        if lang not in ("es", "en"):
+            raise HTTPException(status_code=400, detail='Idioma inválido. Usa "es" o "en".')
+        if user["authSource"] == "env":
+            store.set_user_language_override(user["username"], lang)
+        else:
+            admin = store.find_admin(user["username"])
+            if not admin:
+                raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+            admin["language"] = lang
+            store.upsert_admin(admin)
+
+    if has_sort_by or has_sort_dir or has_hidden:
+        if has_sort_by and body.get("fileSortBy") not in ("name", "modified", "size", "type"):
+            raise HTTPException(status_code=400, detail="Criterio de orden inválido.")
+        if has_sort_dir and body.get("fileSortDir") not in ("asc", "desc"):
+            raise HTTPException(status_code=400, detail="Dirección de orden inválida.")
+        if has_hidden and not isinstance(body.get("showHiddenFiles"), bool):
+            raise HTTPException(status_code=400, detail="Valor inválido para showHiddenFiles.")
+        store.set_user_file_prefs(user["username"], body)
+
     token = extract_bearer_token(authorization)
     return {"user": _resolve_session_user(token)}
 
@@ -1110,9 +1132,16 @@ def list_vaults(user: dict[str, Any] = Depends(require_permission("metrics:read"
 @app.post("/api/vaults", status_code=201)
 async def create_vault(request: Request, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
     try:
-        vault = vault_manager.register_vault(await request.json(), user["username"], user["roleName"])
-        return {"vault": vault, **_vaults_meta(user["username"])}
-    except ValueError as exc:
+        result = vault_manager.register_vault(await request.json(), user["username"], user["roleName"])
+        return {
+            "vault": result["vault"],
+            "initializedNow": result.get("initializedNow", False),
+            "message": result.get("message", ""),
+            **_vaults_meta(user["username"]),
+        }
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 

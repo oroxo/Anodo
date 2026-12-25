@@ -767,6 +767,34 @@ class SQLiteStore:
     def set_user_language_override(self, username: str, language: str) -> None:
         self.set_setting(f"user_lang:{username}", "en" if language == "en" else "es")
 
+    def get_user_file_prefs(self, username: str) -> dict[str, Any]:
+        raw = self.get_setting(f"user_file_prefs:{username}", {})
+        if not isinstance(raw, dict):
+            raw = {}
+        sort_by = raw.get("fileSortBy")
+        if sort_by not in ("name", "modified", "size", "type"):
+            sort_by = "name"
+        sort_dir = "desc" if raw.get("fileSortDir") == "desc" else "asc"
+        show_hidden = bool(raw.get("showHiddenFiles") is True)
+        return {
+            "fileSortBy": sort_by,
+            "fileSortDir": sort_dir,
+            "showHiddenFiles": show_hidden,
+        }
+
+    def set_user_file_prefs(self, username: str, prefs: dict[str, Any]) -> dict[str, Any]:
+        current = self.get_user_file_prefs(username)
+        sort_by = prefs.get("fileSortBy")
+        if sort_by in ("name", "modified", "size", "type"):
+            current["fileSortBy"] = sort_by
+        sort_dir = prefs.get("fileSortDir")
+        if sort_dir in ("asc", "desc"):
+            current["fileSortDir"] = sort_dir
+        if isinstance(prefs.get("showHiddenFiles"), bool):
+            current["showHiddenFiles"] = prefs["showHiddenFiles"]
+        self.set_setting(f"user_file_prefs:{username}", current)
+        return current
+
     def delete_admin(self, username: str) -> bool:
         with self._lock, self.conn:
             cur = self.conn.execute("DELETE FROM admins WHERE username = ?", (username,))

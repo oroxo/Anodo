@@ -280,6 +280,7 @@ function resolveSessionUser(token: string | null): AuthSessionUser | null {
 
   if (payload.authSource === 'env') {
     const superRole = store.findRole('superadmin');
+    const filePrefs = store.getUserFilePrefs(payload.sub);
     return {
       username: payload.sub,
       displayName: payload.sub,
@@ -288,6 +289,7 @@ function resolveSessionUser(token: string | null): AuthSessionUser | null {
       permissions: superRole?.permissions || ALL_PERMISSIONS,
       authSource: 'env',
       language: store.getUserLanguageOverride(payload.sub),
+      ...filePrefs,
     };
   }
 
@@ -295,6 +297,7 @@ function resolveSessionUser(token: string | null): AuthSessionUser | null {
   if (!admin || !admin.enabled) return null;
   const role = store.findRole(admin.roleId);
   if (!role) return null;
+  const filePrefs = store.getUserFilePrefs(admin.username);
 
   return {
     username: admin.username,
@@ -304,6 +307,7 @@ function resolveSessionUser(token: string | null): AuthSessionUser | null {
     permissions: role.permissions,
     authSource: admin.authSource,
     language: admin.language === 'en' ? 'en' : 'es',
+    ...filePrefs,
   };
 }
 
@@ -664,23 +668,63 @@ async function startServer(): Promise<void> {
   });
 
   app.put('/api/auth/preferences', requireAuth, (req, res) => {
-    const rawLang = req.body?.language;
-    if (rawLang !== 'es' && rawLang !== 'en') {
-      res.status(400).json({ error: 'Idioma inválido. Usa "es" o "en".' });
+    const body = (req.body || {}) as Record<string, unknown>;
+    const hasLang = 'language' in body;
+    const hasSortBy = 'fileSortBy' in body;
+    const hasSortDir = 'fileSortDir' in body;
+    const hasHidden = 'showHiddenFiles' in body;
+
+    if (!hasLang && !hasSortBy && !hasSortDir && !hasHidden) {
+      res.status(400).json({ error: 'No se proporcionaron preferencias válidas.' });
       return;
     }
+
     const authUser = req.authUser!;
-    if (authUser.authSource === 'env') {
-      store.setUserLanguageOverride(authUser.username, rawLang);
-    } else {
-      const admin = store.findAdmin(authUser.username);
-      if (!admin) {
-        res.status(404).json({ error: 'Usuario no encontrado.' });
+    if (hasLang) {
+      const rawLang = body.language;
+      if (rawLang !== 'es' && rawLang !== 'en') {
+        res.status(400).json({ error: 'Idioma inválido. Usa "es" o "en".' });
         return;
       }
-      admin.language = rawLang;
-      store.save();
+      if (authUser.authSource === 'env') {
+        store.setUserLanguageOverride(authUser.username, rawLang);
+      } else {
+        const admin = store.findAdmin(authUser.username);
+        if (!admin) {
+          res.status(404).json({ error: 'Usuario no encontrado.' });
+          return;
+        }
+        admin.language = rawLang;
+        store.save();
+      }
     }
+
+    if (hasSortBy || hasSortDir || hasHidden) {
+      if (
+        hasSortBy &&
+        body.fileSortBy !== 'name' &&
+        body.fileSortBy !== 'modified' &&
+        body.fileSortBy !== 'size' &&
+        body.fileSortBy !== 'type'
+      ) {
+        res.status(400).json({ error: 'Criterio de orden inválido.' });
+        return;
+      }
+      if (hasSortDir && body.fileSortDir !== 'asc' && body.fileSortDir !== 'desc') {
+        res.status(400).json({ error: 'Dirección de orden inválida.' });
+        return;
+      }
+      if (hasHidden && typeof body.showHiddenFiles !== 'boolean') {
+        res.status(400).json({ error: 'Valor inválido para showHiddenFiles.' });
+        return;
+      }
+      store.setUserFilePrefs(authUser.username, {
+        fileSortBy: hasSortBy ? (body.fileSortBy as 'name' | 'modified' | 'size' | 'type') : undefined,
+        fileSortDir: hasSortDir ? (body.fileSortDir as 'asc' | 'desc') : undefined,
+        showHiddenFiles: hasHidden ? (body.showHiddenFiles as boolean) : undefined,
+      });
+    }
+
     const token = extractBearerToken(req.header('authorization'));
     const updatedUser = resolveSessionUser(token);
     res.json({ user: updatedUser });
@@ -1594,25 +1638,48 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/vaults', requireAuth, requirePermission('vault:manage'), (req, res) => {
+  app.post('/api/vaults', requireAuth, requirePermission('vault:manage'), async (req, res) => {
     try {
-      const vault = vaultManager.createVault({
+      const mode = req.body?.mode === 'existing' ? 'existing' : 'create';
+      const passphrase =
+        typeof req.body?.passphrase === 'string'
+          ? req.body.passphrase
+          : typeof req.body?.password === 'string'
+            ? req.body.password
+            : '';
+      const result = await vaultManager.createVault({
         name: String(req.body?.name || ''),
         slug: String(req.body?.slug || ''),
         description: String(req.body?.description || ''),
         ownerUsername: req.authUser!.username,
         createDirs: req.body?.createDirs !== false,
+        mode,
+        cipherDir: typeof req.body?.cipherDir === 'string' ? req.body.cipherDir : undefined,
+        mountDir: typeof req.body?.mountDir === 'string' ? req.body.mountDir : undefined,
+        passphrase: passphrase || undefined,
       });
       const evt = store.addEvent(
         'info',
         'baul',
         req.authUser!.username,
         req.authUser!.roleName,
-        `Baúl cifrado registrado: ${vault.name}`,
-        `Identificador: ${vault.slug} · Acceso exclusivo de ${req.authUser!.username}`
+        mode === 'existing'
+          ? `Baúl cifrado vinculado: ${result.vault.name}`
+          : result.initializedNow
+            ? `Baúl cifrado creado e inicializado: ${result.vault.name}`
+            : `Baúl cifrado registrado: ${result.vault.name}`,
+        `Identificador: ${result.vault.slug} · Acceso exclusivo de ${req.authUser!.username}`
       );
       emitEvent(evt);
-      res.status(201).json({ vault, vaults: vaultManager.listVaults(req.authUser!.username) });
+      res.status(201).json({
+        vault: result.vault,
+        initializedNow: result.initializedNow,
+        message: result.message,
+        vaults: vaultManager.listVaults(req.authUser!.username),
+        baseDir: vaultManager.getBaseDir(),
+        encfsAvailable: telemetry.getCapabilities().encfsAvailable,
+        fusermountAvailable: telemetry.getCapabilities().fusermountAvailable,
+      });
     } catch (err) {
       handleFileRouteError(res, err, 'Error creando baúl cifrado.');
     }

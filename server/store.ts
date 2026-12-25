@@ -1220,6 +1220,65 @@ export class StateStore {
       .run(`user_lang:${username}`, JSON.stringify(safeLang));
   }
 
+  getUserFilePrefs(username: string): {
+    fileSortBy: 'name' | 'modified' | 'size' | 'type';
+    fileSortDir: 'asc' | 'desc';
+    showHiddenFiles: boolean;
+  } {
+    const row = this.db
+      .prepare('SELECT value_json FROM settings WHERE key = ?')
+      .get(`user_file_prefs:${username}`) as { value_json: string } | undefined;
+    const raw = row ? safeParseJson<Record<string, unknown>>(row.value_json, {}) : {};
+    const fileSortBy =
+      raw.fileSortBy === 'modified' ||
+      raw.fileSortBy === 'size' ||
+      raw.fileSortBy === 'type'
+        ? raw.fileSortBy
+        : 'name';
+    const fileSortDir = raw.fileSortDir === 'desc' ? 'desc' : 'asc';
+    const showHiddenFiles = raw.showHiddenFiles === true;
+    return { fileSortBy, fileSortDir, showHiddenFiles };
+  }
+
+  setUserFilePrefs(
+    username: string,
+    prefs: Partial<{
+      fileSortBy: 'name' | 'modified' | 'size' | 'type';
+      fileSortDir: 'asc' | 'desc';
+      showHiddenFiles: boolean;
+    }>
+  ): {
+    fileSortBy: 'name' | 'modified' | 'size' | 'type';
+    fileSortDir: 'asc' | 'desc';
+    showHiddenFiles: boolean;
+  } {
+    const current = this.getUserFilePrefs(username);
+    const next = {
+      fileSortBy:
+        prefs.fileSortBy === 'name' ||
+        prefs.fileSortBy === 'modified' ||
+        prefs.fileSortBy === 'size' ||
+        prefs.fileSortBy === 'type'
+          ? prefs.fileSortBy
+          : current.fileSortBy,
+      fileSortDir:
+        prefs.fileSortDir === 'asc' || prefs.fileSortDir === 'desc'
+          ? prefs.fileSortDir
+          : current.fileSortDir,
+      showHiddenFiles:
+        typeof prefs.showHiddenFiles === 'boolean'
+          ? prefs.showHiddenFiles
+          : current.showHiddenFiles,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value_json) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`
+      )
+      .run(`user_file_prefs:${username}`, JSON.stringify(next));
+    return next;
+  }
+
   getPublicFastApiInstance(
     def: StoredFastApiDef,
     runtime: Omit<FastApiInstance, keyof StoredFastApiDef>

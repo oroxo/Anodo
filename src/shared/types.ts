@@ -30,6 +30,14 @@ export interface OsUser {
 }
 
 export type AppLanguage = 'es' | 'en';
+export type FileSortBy = 'name' | 'modified' | 'size' | 'type';
+export type FileSortDir = 'asc' | 'desc';
+
+export interface UserFilePrefs {
+  fileSortBy: FileSortBy;
+  fileSortDir: FileSortDir;
+  showHiddenFiles: boolean;
+}
 
 export interface AdminAccount {
   username: string;
@@ -51,6 +59,9 @@ export interface AuthSessionUser {
   permissions: Permission[];
   authSource: 'local' | 'pam' | 'env';
   language: AppLanguage;
+  fileSortBy: FileSortBy;
+  fileSortDir: FileSortDir;
+  showHiddenFiles: boolean;
 }
 
 export interface AuthStatusResponse {

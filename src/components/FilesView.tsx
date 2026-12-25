@@ -32,17 +32,22 @@ import type {
   FileEntry,
   FileListResponse,
   FilePreviewResponse,
+  UserFilePrefs,
 } from '../shared/types.ts';
 import { apiFetch } from '../lib/api.ts';
+import { sortAndFilterEntries } from '../lib/fileSort.ts';
 import { formatBytes, formatDateTime } from '../lib/format.ts';
 import { renderHighlightedCode } from '../lib/highlight.tsx';
 import { useI18n } from '../i18n/I18nContext.tsx';
+import { FileSortMenu } from './FileSortMenu.tsx';
 
 interface FilesViewProps {
   token: string;
   initialPath?: string;
   canManage: boolean;
   canManageVaults: boolean;
+  filePrefs: UserFilePrefs;
+  onUpdateFilePrefs: (next: Partial<UserFilePrefs>) => void;
   onNotify: (message: string, tone?: 'info' | 'error') => void;
 }
 
@@ -71,6 +76,8 @@ export function FilesView({
   initialPath = '',
   canManage,
   canManageVaults,
+  filePrefs,
+  onUpdateFilePrefs,
   onNotify,
 }: FilesViewProps) {
   const { dict, locale, fmt } = useI18n();
@@ -282,7 +289,7 @@ export function FilesView({
   async function handleOpenFile(entry: FileEntry, startInEdit = false) {
     if (entry.isDir) {
       clearViewer();
-      setCurrentPath(entry.relativePath);
+      navigateTo(entry.relativePath);
       return;
     }
 
@@ -458,11 +465,11 @@ export function FilesView({
       setVaults(res.vaults);
       onNotify(res.message, 'info');
       if (
-        vault.relativeMountPath &&
-        (currentPath === vault.relativeMountPath ||
-          currentPath.startsWith(`${vault.relativeMountPath}/`) ||
-          currentPath === vault.mountDir ||
-          currentPath.startsWith(`${vault.mountDir}/`))
+        (vault.relativeMountPath &&
+          (currentPath === vault.relativeMountPath ||
+            currentPath.startsWith(`${vault.relativeMountPath}/`))) ||
+        currentPath === vault.mountDir ||
+        currentPath.startsWith(`${vault.mountDir}/`)
       ) {
         clearViewer();
         void loadDir(data?.homeDir || '');
@@ -504,10 +511,16 @@ export function FilesView({
         }))
     : [];
 
-  const filteredEntries = (data?.entries || []).filter((entry) => {
-    if (!search.trim()) return true;
-    return entry.name.toLowerCase().includes(search.trim().toLowerCase());
-  });
+  const filteredEntries = useMemo(
+    () =>
+      sortAndFilterEntries(data?.entries || [], {
+        sortBy: filePrefs.fileSortBy,
+        sortDir: filePrefs.fileSortDir,
+        showHidden: filePrefs.showHiddenFiles,
+        search,
+      }),
+    [data, filePrefs, search]
+  );
 
   const isDirty = viewer?.kind === 'text' && draft !== viewer.data.content;
   const lineCount = useMemo(() => draft.split('\n').length, [draft]);
@@ -587,11 +600,11 @@ export function FilesView({
                   {vault.mounted ? dict.files.open : dict.files.closed}
                 </span>
 
-                {vault.mounted && vault.relativeMountPath && (
+                {vault.mounted && (
                   <button
                     onClick={() => {
                       clearViewer();
-                      navigateTo(vault.mountDir || vault.relativeMountPath!);
+                      navigateTo(vault.mountDir || vault.relativeMountPath || '');
                     }}
                     className="ml-1 text-[#5EEAD4] hover:text-[#99F6E4] font-medium whitespace-nowrap"
                   >
@@ -806,7 +819,8 @@ export function FilesView({
               className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg bg-[#0D1117] border border-slate-800 text-white placeholder:text-[#64748B] focus:outline-none focus:border-[#14B8A6]"
             />
           </div>
-          <div className="flex items-center p-0.5 rounded-lg bg-[#0D1117] border border-slate-800">
+          <FileSortMenu prefs={filePrefs} onChange={onUpdateFilePrefs} align="right" />
+          <div className="flex items-center p-0.5 rounded-lg bg-[#0D1117] border border-slate-800 shrink-0">
             <button
               onClick={() => setViewMode('list')}
               aria-label={dict.files.listView}

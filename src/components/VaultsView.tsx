@@ -1,6 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   FolderOpen,
+  FolderPlus,
+  FolderSearch,
+  Link2,
   Lock,
   LockOpen,
   Plus,
@@ -8,21 +12,64 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { EncryptedVault } from '../shared/types.ts';
+import type { EncryptedVault, UserFilePrefs } from '../shared/types.ts';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateTime } from '../lib/format.ts';
 import { useI18n } from '../i18n/I18nContext.tsx';
+import { FolderPickerModal } from './FolderPickerModal.tsx';
+
+type VaultCreateMode = 'create' | 'existing';
+
+function slugifyVaultName(raw: string): string {
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 48);
+}
+
+function getBaseName(p: string): string {
+  const clean = p.replace(/\/+$/, '');
+  const idx = clean.lastIndexOf('/');
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+function getParentDir(p: string): string {
+  const clean = p.replace(/\/+$/, '');
+  const idx = clean.lastIndexOf('/');
+  if (idx <= 0) return '/';
+  return clean.slice(0, idx);
+}
+
+function joinPosixPath(parent: string, child: string): string {
+  const base = parent.endsWith('/') ? parent : `${parent}/`;
+  return `${base}${child.replace(/^\/+/, '')}`;
+}
+
+function formatShortPath(fullPath: string): string {
+  const parts = fullPath.split('/').filter(Boolean);
+  if (parts.length <= 2) return fullPath;
+  return `…/${parts.slice(-2).join('/')}`;
+}
 
 interface VaultsViewProps {
   token: string;
   canManage: boolean;
-  onOpenInFiles: (relativePath: string) => void;
+  canManageFiles: boolean;
+  filePrefs: UserFilePrefs;
+  onUpdateFilePrefs: (next: Partial<UserFilePrefs>) => void;
+  onOpenInFiles: (targetPath: string) => void;
   onNotify: (message: string, tone?: 'info' | 'error') => void;
 }
 
 export function VaultsView({
   token,
   canManage,
+  canManageFiles,
+  filePrefs,
+  onUpdateFilePrefs,
   onOpenInFiles,
   onNotify,
 }: VaultsViewProps) {
@@ -34,9 +81,17 @@ export function VaultsView({
   const [loading, setLoading] = useState(true);
 
   const [showCreate, setShowCreate] = useState(false);
+  const [mode, setMode] = useState<VaultCreateMode>('create');
   const [name, setName] = useState('');
   const [slug, setSlug] = useState('');
+  const [slugTouched, setSlugTouched] = useState(false);
   const [description, setDescription] = useState('');
+  const [cipherDir, setCipherDir] = useState('');
+  const [mountDir, setMountDir] = useState('');
+  const [initPassphrase, setInitPassphrase] = useState('');
+  const [confirmPassphrase, setConfirmPassphrase] = useState('');
+  const [cipherHasXml, setCipherHasXml] = useState<boolean | null>(null);
+  const [pickerTarget, setPickerTarget] = useState<null | 'cipher' | 'mount'>(null);
 
   const [unlockTarget, setUnlockTarget] = useState<EncryptedVault | null>(null);
   const [passphrase, setPassphrase] = useState('');
@@ -65,21 +120,114 @@ export function VaultsView({
     void loadVaults();
   }, [token]);
 
+  function resetCreateForm() {
+    setName('');
+    setSlug('');
+    setSlugTouched(false);
+    setDescription('');
+    setCipherDir('');
+    setMountDir('');
+    setInitPassphrase('');
+    setConfirmPassphrase('');
+    setCipherHasXml(null);
+    setPickerTarget(null);
+  }
+
+  function handlePickerSelect(selectedPath: string, info: { hasEncfsXml: boolean }) {
+    if (pickerTarget === 'cipher') {
+      setCipherHasXml(info.hasEncfsXml);
+      const baseName = getBaseName(selectedPath);
+      const parent = getParentDir(selectedPath);
+      const stripped = baseName.replace(/\.enc$/i, '');
+
+      if (mode === 'existing') {
+        setCipherDir(selectedPath);
+        if (!name.trim() && stripped) {
+          setName(stripped.replace(/[-_]+/g, ' '));
+        }
+        if (!slug.trim() && stripped) {
+          setSlug(slugifyVaultName(stripped));
+          setSlugTouched(true);
+        }
+        if (!mountDir.trim() && baseName) {
+          const suggestedMountName = /\.enc$/i.test(baseName)
+            ? stripped
+            : `${baseName}-montaje`;
+          setMountDir(joinPosixPath(parent, suggestedMountName));
+        }
+      } else {
+        if (info.hasEncfsXml) {
+          setCipherDir(selectedPath);
+        } else {
+          const activeSlug = slug.trim();
+          const shouldAppend =
+            Boolean(activeSlug) &&
+            baseName !== activeSlug &&
+            baseName !== `${activeSlug}.enc`;
+          const nextCipher = shouldAppend
+            ? joinPosixPath(selectedPath, `${activeSlug}.enc`)
+            : selectedPath;
+          setCipherDir(nextCipher);
+          if (!mountDir.trim()) {
+            const mountTarget = shouldAppend
+              ? joinPosixPath(selectedPath, activeSlug)
+              : joinPosixPath(
+                  parent,
+                  /\.enc$/i.test(baseName) ? stripped : `${baseName}-montaje`
+                );
+            setMountDir(mountTarget);
+          }
+        }
+      }
+    } else if (pickerTarget === 'mount') {
+      const activeSlug = slug.trim();
+      const baseName = getBaseName(selectedPath);
+      if (
+        mode === 'create' &&
+        activeSlug &&
+        cipherDir.trim() &&
+        getParentDir(cipherDir.trim()) === selectedPath &&
+        baseName !== activeSlug
+      ) {
+        setMountDir(joinPosixPath(selectedPath, activeSlug));
+      } else {
+        setMountDir(selectedPath);
+      }
+    }
+  }
+
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
+    if (mode === 'create' && (initPassphrase || confirmPassphrase)) {
+      if (initPassphrase.length < 4) {
+        onNotify(dict.vaults.passphraseTooShort, 'error');
+        return;
+      }
+      if (initPassphrase !== confirmPassphrase) {
+        onNotify(dict.vaults.passphraseMismatch, 'error');
+        return;
+      }
+    }
     setBusyId('create');
     try {
-      const res = await apiFetch<{ vaults: EncryptedVault[] }>('/api/vaults', {
+      const res = await apiFetch<{ vaults: EncryptedVault[]; message?: string }>('/api/vaults', {
         method: 'POST',
         token,
-        body: { name, slug, description, createDirs: true },
+        body: {
+          name,
+          slug,
+          description,
+          mode,
+          cipherDir: cipherDir.trim() || undefined,
+          mountDir: mountDir.trim() || undefined,
+          passphrase: mode === 'create' && initPassphrase ? initPassphrase : undefined,
+          createDirs: true,
+        },
       });
       setVaults(res.vaults);
-      setName('');
-      setSlug('');
-      setDescription('');
+      resetCreateForm();
       setShowCreate(false);
-      onNotify(dict.vaults.createdToast, 'info');
+      onNotify(res.message || dict.vaults.createdToast, 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : dict.vaults.errCreate, 'error');
     } finally {
@@ -206,8 +354,49 @@ export function VaultsView({
       )}
 
       {showCreate && canManage && (
-        <form onSubmit={handleCreate} className="surface-card rounded-xl p-6 space-y-4">
-          <h3 className="text-sm font-semibold text-white">{dict.vaults.createTitle}</h3>
+        <form onSubmit={handleCreate} className="surface-card rounded-xl p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h3 className="text-sm font-semibold text-white">{dict.vaults.createTitle}</h3>
+
+            <div className="flex items-center p-0.5 rounded-lg bg-[#0D1117] border border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('create');
+                  setCipherHasXml(null);
+                }}
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  mode === 'create'
+                    ? 'bg-[#14B8A6]/15 text-[#5EEAD4]'
+                    : 'text-[#8A96A8] hover:text-white'
+                }`}
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                {dict.vaults.modeCreate}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('existing');
+                  setInitPassphrase('');
+                  setConfirmPassphrase('');
+                }}
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  mode === 'existing'
+                    ? 'bg-[#14B8A6]/15 text-[#5EEAD4]'
+                    : 'text-[#8A96A8] hover:text-white'
+                }`}
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                {dict.vaults.modeExisting}
+              </button>
+            </div>
+          </div>
+
+          <p className="text-xs text-[#8A96A8]">
+            {mode === 'create' ? dict.vaults.createNewHint : dict.vaults.existingHint}
+          </p>
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
               <label className="block text-xs text-[#8A96A8] mb-1.5">
@@ -217,14 +406,10 @@ export function VaultsView({
                 required
                 value={name}
                 onChange={(e) => {
-                  setName(e.target.value);
-                  if (!slug) {
-                    setSlug(
-                      e.target.value
-                        .toLowerCase()
-                        .replace(/[^a-z0-9]+/g, '-')
-                        .replace(/^-|-$/g, '')
-                    );
+                  const next = e.target.value;
+                  setName(next);
+                  if (!slugTouched) {
+                    setSlug(slugifyVaultName(next));
                   }
                 }}
                 placeholder={dict.vaults.namePlaceholder}
@@ -238,7 +423,10 @@ export function VaultsView({
               <input
                 required
                 value={slug}
-                onChange={(e) => setSlug(e.target.value)}
+                onChange={(e) => {
+                  setSlugTouched(true);
+                  setSlug(e.target.value);
+                }}
                 placeholder="documentos-fiscales"
                 className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
               />
@@ -255,10 +443,122 @@ export function VaultsView({
               />
             </div>
           </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs text-[#8A96A8] mb-1.5">
+                {dict.vaults.cipherDirLabel}
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  value={cipherDir}
+                  onChange={(e) => {
+                    setCipherDir(e.target.value);
+                    setCipherHasXml(null);
+                  }}
+                  placeholder={dict.vaults.cipherDirPlaceholder}
+                  spellCheck={false}
+                  className="flex-1 min-w-0 px-3 py-2 text-xs font-mono rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setPickerTarget('cipher')}
+                  className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700/80 text-[#CBD5E1] hover:text-white hover:border-[#14B8A6]/60 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FolderSearch className="w-3.5 h-3.5 text-[#14B8A6]" />
+                  {dict.vaults.browseBtn}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-[#8A96A8] mb-1.5">
+                {dict.vaults.mountDirLabel}
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  value={mountDir}
+                  onChange={(e) => setMountDir(e.target.value)}
+                  placeholder={dict.vaults.mountDirPlaceholder}
+                  spellCheck={false}
+                  className="flex-1 min-w-0 px-3 py-2 text-xs font-mono rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setPickerTarget('mount')}
+                  className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700/80 text-[#CBD5E1] hover:text-white hover:border-[#14B8A6]/60 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FolderSearch className="w-3.5 h-3.5 text-[#14B8A6]" />
+                  {dict.vaults.browseBtn}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {mode === 'create' && cipherHasXml === true && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg bg-[#14B8A6]/10 border border-[#14B8A6]/30 text-xs text-[#5EEAD4]">
+              <span className="flex items-center gap-2">
+                <Lock className="w-3.5 h-3.5 shrink-0" />
+                {dict.vaults.pickerEncfsDetected}
+              </span>
+              <button
+                type="button"
+                onClick={() => setMode('existing')}
+                className="font-medium underline underline-offset-2 hover:text-white whitespace-nowrap"
+              >
+                {dict.vaults.switchToExisting}
+              </button>
+            </div>
+          )}
+
+          {mode === 'existing' && cipherHasXml === false && cipherDir.trim() && (
+            <div className="flex items-start gap-2 px-3.5 py-2.5 rounded-lg bg-[#F59E0B]/10 border border-[#F59E0B]/30 text-xs text-[#FCD34D]">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{dict.vaults.existingNoXmlWarning}</span>
+            </div>
+          )}
+
+          {mode === 'create' && (
+            <div className="pt-3 border-t border-slate-800/70 space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs text-[#8A96A8] mb-1.5">
+                    {dict.vaults.initPassphraseLabel}
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={initPassphrase}
+                    onChange={(e) => setInitPassphrase(e.target.value)}
+                    placeholder={dict.vaults.initPassphrasePlaceholder}
+                    className="w-full px-3 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#8A96A8] mb-1.5">
+                    {dict.vaults.confirmPassphraseLabel}
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={confirmPassphrase}
+                    onChange={(e) => setConfirmPassphrase(e.target.value)}
+                    placeholder={dict.vaults.confirmPassphrasePlaceholder}
+                    className="w-full px-3 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+                  />
+                </div>
+              </div>
+              <p className="text-[11px] text-[#7C8BA1]">{dict.vaults.passphraseOptionalHint}</p>
+            </div>
+          )}
+
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={() => setShowCreate(false)}
+              onClick={() => {
+                resetCreateForm();
+                setShowCreate(false);
+              }}
               className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-700/70 text-[#CBD5E1] hover:text-white"
             >
               {dict.common.cancel}
@@ -268,7 +568,11 @@ export function VaultsView({
               disabled={busyId === 'create'}
               className="px-4 py-2 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60"
             >
-              {dict.vaults.saveVault}
+              {busyId === 'create'
+                ? dict.common.saving
+                : mode === 'create'
+                  ? dict.vaults.createVaultSubmit
+                  : dict.vaults.linkVaultSubmit}
             </button>
           </div>
         </form>
@@ -371,7 +675,13 @@ export function VaultsView({
                 <div className="min-w-0">
                   <div className="text-[#7C8BA1]">{dict.vaults.cipherData}</div>
                   <div className="font-mono text-[#CBD5E1] truncate mt-0.5" title={vault.cipherDir}>
-                    {vault.slug}.enc
+                    {formatShortPath(vault.cipherDir)}
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[#7C8BA1]">{dict.vaults.mountData}</div>
+                  <div className="font-mono text-[#CBD5E1] truncate mt-0.5" title={vault.mountDir}>
+                    {formatShortPath(vault.mountDir)}
                   </div>
                 </div>
                 <div className="min-w-0">
@@ -392,7 +702,7 @@ export function VaultsView({
                     {formatDateTime(vault.lastOpenedAt, locale)}
                   </div>
                 </div>
-                <div className="sm:col-span-2">
+                <div>
                   <div className="text-[#7C8BA1]">{dict.vaults.lastClosed}</div>
                   <div className="font-mono text-[11px] tabular-nums text-[#8A96A8] mt-0.5">
                     {formatDateTime(vault.lastClosedAt, locale)}
@@ -423,9 +733,9 @@ export function VaultsView({
                     {dict.vaults.closeBtn}
                   </button>
                 )}
-                {vault.mounted && vault.relativeMountPath && (
+                {vault.mounted && (
                   <button
-                    onClick={() => onOpenInFiles(vault.relativeMountPath!)}
+                    onClick={() => onOpenInFiles(vault.mountDir || vault.relativeMountPath || '')}
                     className="ml-auto flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg text-[#94A3B8] hover:text-white hover:bg-slate-800/60 transition-colors whitespace-nowrap"
                   >
                     <FolderOpen className="w-3.5 h-3.5" />
@@ -437,6 +747,31 @@ export function VaultsView({
           ))}
         </div>
       )}
+
+      <FolderPickerModal
+        open={pickerTarget !== null}
+        title={
+          pickerTarget === 'mount'
+            ? dict.vaults.pickerMountTitle
+            : dict.vaults.pickerCipherTitle
+        }
+        token={token}
+        initialPath={
+          pickerTarget === 'mount'
+            ? mountDir.trim()
+              ? getParentDir(mountDir.trim())
+              : baseDir
+            : cipherDir.trim()
+              ? getParentDir(cipherDir.trim())
+              : baseDir
+        }
+        vaultBaseDir={baseDir}
+        canCreateFolder={canManageFiles}
+        filePrefs={filePrefs}
+        onUpdateFilePrefs={onUpdateFilePrefs}
+        onSelect={handlePickerSelect}
+        onClose={() => setPickerTarget(null)}
+      />
     </div>
   );
 }

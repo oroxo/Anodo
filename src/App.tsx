@@ -25,8 +25,10 @@ import type {
   ServiceRecord,
   SystemCapabilities,
   TelemetrySnapshot,
+  UserFilePrefs,
 } from './shared/types.ts';
 import { apiFetch } from './lib/api.ts';
+import { DEFAULT_FILE_PREFS } from './lib/fileSort.ts';
 import { useI18n } from './i18n/I18nContext.tsx';
 import { AuthGate } from './components/AuthGate.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
@@ -309,6 +311,38 @@ export default function App() {
     setActiveTab('files');
   }
 
+  const handleUpdateFilePrefs = useCallback(
+    async (next: Partial<UserFilePrefs>) => {
+      if (!token || !userRef.current) return;
+      const previous = userRef.current;
+      const optimistic: AuthSessionUser = { ...previous, ...next };
+      setUser(optimistic);
+      try {
+        const res = await apiFetch<{ user: AuthSessionUser }>('/api/auth/preferences', {
+          method: 'PUT',
+          token,
+          body: next,
+        });
+        if (res.user) {
+          setUser(res.user);
+        }
+      } catch (err) {
+        setUser(previous);
+        notify(err instanceof Error ? err.message : dict.common.syncError, 'error');
+      }
+    },
+    [token, notify, dict.common.syncError]
+  );
+
+  const filePrefs: UserFilePrefs = {
+    fileSortBy: user?.fileSortBy || DEFAULT_FILE_PREFS.fileSortBy,
+    fileSortDir: user?.fileSortDir || DEFAULT_FILE_PREFS.fileSortDir,
+    showHiddenFiles:
+      typeof user?.showHiddenFiles === 'boolean'
+        ? user.showHiddenFiles
+        : DEFAULT_FILE_PREFS.showHiddenFiles,
+  };
+
   if (!token || !user) {
     return <AuthGate onAuthenticated={handleAuthenticated} />;
   }
@@ -506,6 +540,8 @@ export default function App() {
               initialPath={fileInitialPath}
               canManage={hasPerm('files:manage')}
               canManageVaults={hasPerm('vault:manage')}
+              filePrefs={filePrefs}
+              onUpdateFilePrefs={handleUpdateFilePrefs}
               onNotify={notify}
             />
           )}
@@ -513,6 +549,9 @@ export default function App() {
             <VaultsView
               token={token}
               canManage={hasPerm('vault:manage')}
+              canManageFiles={hasPerm('files:manage')}
+              filePrefs={filePrefs}
+              onUpdateFilePrefs={handleUpdateFilePrefs}
               onOpenInFiles={handleOpenVaultInFiles}
               onNotify={notify}
             />
