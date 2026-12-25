@@ -1,0 +1,1192 @@
+"""Servidor principal FastAPI + WebSocket + SQLite3 para el panel Ánodo."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from .battery import BatteryMonitor
+from .db import SQLiteStore, now_iso
+from .file_browser import FileAccessError, FileBrowserService
+from .openvpn_manager import OpenVpnManager
+from .power_manager import PowerManager, map_profile_alias
+from .process_manager import ProcessManager
+from .security import (
+    ALL_PERMISSIONS,
+    LoginRateLimiter,
+    extract_bearer_token,
+    generate_id,
+    hash_password,
+    is_privileged_os_user,
+    is_valid_pam_service,
+    is_valid_slug,
+    is_valid_systemd_unit,
+    is_valid_username,
+    sanitize_permissions,
+    sign_media_ticket,
+    sign_session_token,
+    timing_safe_equal,
+    verify_media_ticket,
+    verify_os_credentials,
+    verify_password,
+    verify_session_token,
+)
+from .telegram_bot import TelegramNotifier
+from .telemetry import TelemetryCollector, get_suggested_os_user, list_os_users
+from .vault_manager import VaultManager, VaultOwnershipError
+
+RAW_AUTH_MODE = os.environ.get("AUTH_MODE", "auto").lower()
+_raw_pam = os.environ.get("PAM_SERVICE", "login")
+PAM_SERVICE = _raw_pam if is_valid_pam_service(_raw_pam) else "login"
+INITIAL_SUPERADMINS = [
+    s.strip() for s in os.environ.get("INITIAL_SUPERADMIN", "").split(",") if s.strip()
+]
+
+FASTAPI_BASE_DIR = Path(os.environ.get("FASTAPI_BASE_DIR", "fastapi_apps")).resolve()
+FILE_BROWSER_ROOT = Path(os.environ.get("FILE_BROWSER_ROOT", ".")).resolve()
+VAULT_BASE_DIR = Path(
+    os.environ.get("VAULT_BASE_DIR", str(FILE_BROWSER_ROOT / "baules_cifrados"))
+).resolve()
+DIST_DIR = Path(os.getcwd()).resolve() / "dist"
+
+store = SQLiteStore()
+telemetry = TelemetryCollector(str(FASTAPI_BASE_DIR), str(FILE_BROWSER_ROOT), str(VAULT_BASE_DIR))
+login_limiter = LoginRateLimiter(max_attempts=10, window_seconds=300)
+
+_ws_clients: dict[WebSocket, dict[str, Any]] = {}
+_main_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _schedule_broadcast(msg_type: str, payload: Any) -> None:
+    if _main_loop is None or not _ws_clients:
+        return
+    asyncio.run_coroutine_threadsafe(_broadcast_ws(msg_type, payload), _main_loop)
+
+
+async def _broadcast_ws(msg_type: str, payload: Any) -> None:
+    if not _ws_clients:
+        return
+    encoded = json.dumps({"type": msg_type, "payload": payload})
+    stale: list[WebSocket] = []
+    for ws, meta in list(_ws_clients.items()):
+        if msg_type == "event:new" and not meta.get("canReadEvents"):
+            continue
+        try:
+            await ws.send_text(encoded)
+        except Exception:
+            stale.append(ws)
+    for ws in stale:
+        _ws_clients.pop(ws, None)
+
+
+def emit_event(evt: dict[str, Any]) -> None:
+    _schedule_broadcast("event:new", evt)
+
+
+telegram = TelegramNotifier(store, emit_event)
+battery_monitor = BatteryMonitor(store, telegram, emit_event)
+power_manager = PowerManager(store, battery_monitor, telegram, emit_event)
+openvpn_manager = OpenVpnManager(store, emit_event)
+file_browser = FileBrowserService(FILE_BROWSER_ROOT)
+vault_manager = VaultManager(store, VAULT_BASE_DIR, FILE_BROWSER_ROOT, emit_event)
+telemetry.set_battery_provider(battery_monitor.get_latest)
+
+process_manager = ProcessManager(
+    store,
+    telemetry,
+    telegram,
+    FASTAPI_BASE_DIR,
+    on_event=emit_event,
+    on_services_change=lambda: _schedule_broadcast(
+        "services:update", process_manager.list_services()
+    ),
+    on_fastapi_change=lambda: _schedule_broadcast(
+        "fastapi:update", process_manager.list_fastapi_apps()
+    ),
+)
+
+
+def _effective_auth_mode() -> str:
+    os_ready = bool(telemetry.get_capabilities().get("osAuthReady"))
+    if RAW_AUTH_MODE == "local":
+        return "local"
+    if RAW_AUTH_MODE == "pam":
+        return "pam" if os_ready else "local"
+    return "pam" if os_ready else "local"
+
+
+def _resolve_session_user(token: str | None) -> dict[str, Any] | None:
+    payload = verify_session_token(token)
+    if not payload:
+        return None
+    if payload.get("authSource") == "env":
+        super_role = store.find_role("superadmin")
+        return {
+            "username": payload["sub"],
+            "displayName": payload["sub"],
+            "roleId": "superadmin",
+            "roleName": super_role["name"] if super_role else "Superadministrador",
+            "permissions": super_role["permissions"] if super_role else list(ALL_PERMISSIONS),
+            "authSource": "env",
+            "language": store.get_user_language_override(payload["sub"]),
+        }
+    admin = store.find_admin(payload["sub"])
+    if not admin or not admin["enabled"]:
+        return None
+    role = store.find_role(admin["roleId"])
+    if not role:
+        return None
+    return {
+        "username": admin["username"],
+        "displayName": admin["displayName"] or admin["username"],
+        "roleId": role["id"],
+        "roleName": role["name"],
+        "permissions": role["permissions"],
+        "authSource": admin["authSource"],
+        "language": "en" if admin.get("language") == "en" else "es",
+    }
+
+
+def require_auth(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    token = extract_bearer_token(authorization)
+    user = _resolve_session_user(token)
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión no válida o expirada. Inicia sesión nuevamente.",
+        )
+    return user
+
+
+def require_permission(perm: str):
+    def _dep(user: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+        if perm not in user.get("permissions", []):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permiso insuficiente ({perm}) para el rol {user.get('roleName', 'desconocido')}.",
+            )
+        return user
+
+    return _dep
+
+
+def _make_forbidden_checker(username: str):
+    return lambda abs_path: vault_manager.is_path_forbidden_for_user(abs_path, username)
+
+
+async def _handle_telegram_command(cmd: str, args: list[str]) -> str:
+    latest = telemetry.get_latest()
+    host = latest["host"]["hostname"]
+    if cmd in ("/start", "/ayuda", "/help"):
+        return "\n".join(
+            [
+                f"Comandos disponibles — Ánodo ({host})",
+                "/estado — CPU, RAM, disco y batería",
+                "/energia — Perfil de energía y estado de batería",
+                "/perfil <ahorro|equilibrado|rendimiento>",
+                "/servicios — Estado de servicios",
+                "/reiniciar <id_o_unidad>",
+                "/fastapi — Backends FastAPI",
+                "/openvpn — Clientes VPN activos",
+                "/apagar confirmar — Apagado controlado",
+            ]
+        )
+    if cmd == "/estado":
+        bat = latest["battery"]
+        bat_line = (
+            f"Batería: {bat['percent']}% ({bat['state']})" if bat.get("detected") else "Energía: AC (sin batería)"
+        )
+        return (
+            f"Estado — {host}\n"
+            f"CPU: {latest['cpu']['usagePercent']}%\n"
+            f"RAM: {latest['memory']['usagePercent']}%\n"
+            f"Disco: {latest['primaryDiskPercent']}%\n"
+            f"{bat_line}"
+        )
+    if cmd == "/energia":
+        st = power_manager.get_status()
+        return (
+            f"Energía — {host}\n"
+            f"Perfil: {st['currentProfile'] or st['currentRaw'] or 'N/D'} ({st['backend']})\n"
+            f"Umbral apagado auto: {st['rules']['batteryCriticalThresholdPercent']}%"
+        )
+    if cmd == "/perfil":
+        if not args:
+            return "Uso: /perfil <ahorro|equilibrado|rendimiento>"
+        mapped = map_profile_alias(args[0])
+        if not mapped:
+            return "Perfil no reconocido. Usa: ahorro, equilibrado o rendimiento."
+        try:
+            power_manager.set_profile(mapped, "telegram", "Bot autorizado")
+            return f"Perfil de energía actualizado a: {mapped}."
+        except Exception as exc:
+            return f"No se pudo cambiar el perfil: {exc}"
+    if cmd == "/servicios":
+        svcs = process_manager.list_services()
+        return "\n".join(f"• {s['name']} ({s['unitName']}): {s['state']}" for s in svcs) or "Sin servicios."
+    if cmd == "/reiniciar":
+        if not args:
+            return "Uso: /reiniciar <id_o_unidad>"
+        target = args[0].lower()
+        match = next(
+            (
+                s
+                for s in process_manager.list_services()
+                if s["id"].lower() == target or s["unitName"].lower() == target
+            ),
+            None,
+        )
+        if not match:
+            return "Servicio no encontrado."
+        _, msg = process_manager.control_service(match["id"], "restart", "telegram", "Bot autorizado")
+        return msg
+    if cmd == "/fastapi":
+        apps = process_manager.list_fastapi_apps()
+        return (
+            "\n".join(f"• {a['name']} (:{a['port']}): {a['state']}" for a in apps)
+            or "Sin backends FastAPI registrados."
+        )
+    if cmd == "/openvpn":
+        st = openvpn_manager.get_status()
+        lines = [f"OpenVPN: {st['serviceState']} · Activos: {len(st['activeClients'])}"]
+        for c in st["activeClients"][:15]:
+            lines.append(f"• {c['commonName']} ({c['virtualAddress'] or c['realAddress']})")
+        return "\n".join(lines)
+    if cmd == "/apagar":
+        if len(args) < 1 or args[0].lower() != "confirmar":
+            return "Para confirmar el apagado envía: /apagar confirmar"
+        res = power_manager.request_shutdown("telegram", "Bot autorizado", "Orden manual por Telegram")
+        return res["message"]
+    return "Comando no reconocido. Envía /ayuda para ver las opciones."
+
+
+async def _background_loops() -> None:
+    tick = 0
+    while True:
+        await asyncio.sleep(2.0)
+        tick += 1
+        try:
+            battery_monitor.poll()
+            snap = telemetry.sample()
+            telegram.evaluate_telemetry(snap)
+            if _ws_clients:
+                await _broadcast_ws("telemetry:tick", snap)
+            if tick % 5 == 0:
+                openvpn_manager.poll_connections()
+                if _ws_clients:
+                    await _broadcast_ws("services:update", process_manager.list_services())
+                    await _broadcast_ws("fastapi:update", process_manager.list_fastapi_apps())
+        except Exception:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _main_loop
+    _main_loop = asyncio.get_running_loop()
+    caps = telemetry.init_capabilities()
+    battery_monitor.set_capabilities(caps["upscAvailable"], caps["apcaccessAvailable"])
+    power_manager.set_capabilities(
+        caps["powerprofilesctlAvailable"], caps["cpupowerAvailable"], caps["tunedAvailable"]
+    )
+    openvpn_manager.set_capabilities(
+        caps["openvpnAvailable"], caps["easyrsaAvailable"], caps["systemctlAvailable"]
+    )
+    vault_manager.set_capabilities(telemetry.encfs_path, telemetry.fusermount_path)
+    battery_monitor.poll(force=True)
+    openvpn_manager.poll_connections()
+    telemetry.sample()
+
+    telegram.set_command_handler(
+        _handle_telegram_command,
+        lambda coro: asyncio.run_coroutine_threadsafe(coro, _main_loop).result(timeout=20),
+    )
+    telegram.start_polling()
+    bg_task = asyncio.create_task(_background_loops())
+    try:
+        yield
+    finally:
+        bg_task.cancel()
+        telegram.stop_polling()
+        process_manager.shutdown_all()
+        store.close()
+
+
+app = FastAPI(title="Ánodo Server Dashboard", docs_url=None, redoc_url=None, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(_request: Request, exc: HTTPException):
+    return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)})
+
+
+# ---- Auth ----
+@app.get("/api/auth/status")
+def auth_status():
+    caps = telemetry.get_capabilities()
+    mode = _effective_auth_mode()
+    return {
+        "needsBootstrap": False if mode == "pam" else store.needs_bootstrap(),
+        "envOverrideActive": bool(os.environ.get("ADMIN_PASSCODE", "").strip()),
+        "pamAvailable": bool(caps["pamtesterAvailable"] or caps["libpamAvailable"]),
+        "libpamAvailable": bool(caps["libpamAvailable"]),
+        "shadowReadable": bool(caps["shadowReadable"]),
+        "osAuthReady": bool(caps["osAuthReady"]),
+        "pamService": PAM_SERVICE,
+        "authMode": mode,
+        "suggestedOsUser": get_suggested_os_user(),
+        "osUsers": [{**u, "homeDir": ""} for u in list_os_users()],
+    }
+
+
+@app.post("/api/auth/bootstrap", status_code=201)
+async def auth_bootstrap(request: Request):
+    if _effective_auth_mode() == "pam":
+        raise HTTPException(
+            status_code=409,
+            detail="La autenticación nativa PAM está activa. Inicia sesión con tu usuario de Linux.",
+        )
+    if not store.needs_bootstrap():
+        raise HTTPException(status_code=409, detail="El panel ya fue inicializado.")
+
+    body = await request.json()
+    username = str(body.get("username") or get_suggested_os_user()).strip()
+    password = str(body.get("password") or "")
+    display_name = str(body.get("displayName") or username).strip()[:60]
+    if not is_valid_username(username):
+        raise HTTPException(status_code=400, detail="Nombre de usuario inválido.")
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="La contraseña debe tener al menos 8 caracteres.")
+
+    now = now_iso()
+    language = "en" if body.get("language") == "en" else "es"
+    store.upsert_admin(
+        {
+            "username": username,
+            "displayName": display_name or username,
+            "roleId": "superadmin",
+            "enabled": True,
+            "authSource": "local",
+            "language": language,
+            "passwordHash": hash_password(password),
+            "createdAt": now,
+            "lastLoginAt": now,
+        }
+    )
+    evt = store.add_event(
+        "info",
+        "seguridad",
+        username,
+        "Superadministrador",
+        "Cuenta principal reclamada",
+        f"Acceso inicializado para '{username}' en SQLite3.",
+    )
+    emit_event(evt)
+    token = sign_session_token(username, "superadmin", "local")
+    return {"token": token, "user": _resolve_session_user(token)}
+
+
+@app.post("/api/auth/login")
+async def auth_login(request: Request):
+    body = await request.json()
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"{client_ip}:{username.lower()}"
+
+    if login_limiter.is_blocked(rate_key):
+        raise HTTPException(
+            status_code=429,
+            detail="Demasiados intentos fallidos. Espera 5 minutos antes de reintentar.",
+        )
+    if not is_valid_username(username) or not password:
+        raise HTTPException(status_code=400, detail="Ingresa tu usuario y contraseña.")
+
+    env_pass = os.environ.get("ADMIN_PASSCODE", "").strip()
+    if env_pass and timing_safe_equal(password, env_pass):
+        login_limiter.reset(rate_key)
+        evt = store.add_event(
+            "info",
+            "seguridad",
+            username,
+            "Superadministrador",
+            "Inicio de sesión (clave de entorno)",
+            "Autenticación mediante ADMIN_PASSCODE.",
+        )
+        emit_event(evt)
+        token = sign_session_token(username, "superadmin", "env")
+        return {"token": token, "user": _resolve_session_user(token)}
+
+    caps = telemetry.get_capabilities()
+    mode = _effective_auth_mode()
+    admin = store.find_admin(username)
+
+    if not admin and mode == "pam" and len(store.list_admins()) == 0:
+        allowed = (
+            username in INITIAL_SUPERADMINS
+            if INITIAL_SUPERADMINS
+            else is_privileged_os_user(username)
+        )
+        if not allowed:
+            login_limiter.record_failure(rate_key)
+            raise HTTPException(status_code=401, detail="Usuario sin privilegios iniciales.")
+        ok, method = verify_os_credentials(
+            username,
+            password,
+            pamtester_available=caps["pamtesterAvailable"],
+            libpam_available=caps["libpamAvailable"],
+            python_path=caps["pythonPath"],
+            pam_service=PAM_SERVICE,
+        )
+        if not ok:
+            login_limiter.record_failure(rate_key)
+            telegram.notify_event("auth", "Fallo de autenticación PAM", f"Usuario: {username}", f"auth_{username}")
+            raise HTTPException(status_code=401, detail="Usuario o contraseña del sistema incorrectos.")
+        now = now_iso()
+        admin = {
+            "username": username,
+            "displayName": username,
+            "roleId": "superadmin",
+            "enabled": True,
+            "authSource": "pam",
+            "language": "en" if body.get("language") == "en" else "es",
+            "passwordHash": None,
+            "createdAt": now,
+            "lastLoginAt": now,
+        }
+        store.upsert_admin(admin)
+        login_limiter.reset(rate_key)
+        token = sign_session_token(username, "superadmin", "pam")
+        return {"token": token, "user": _resolve_session_user(token)}
+
+    if not admin or not admin["enabled"]:
+        login_limiter.record_failure(rate_key)
+        raise HTTPException(status_code=401, detail="Credenciales inválidas o usuario sin acceso.")
+
+    ok = False
+    if (admin["authSource"] == "pam" or mode == "pam") and caps["osAuthReady"]:
+        ok, _ = verify_os_credentials(
+            username,
+            password,
+            pamtester_available=caps["pamtesterAvailable"],
+            libpam_available=caps["libpamAvailable"],
+            python_path=caps["pythonPath"],
+            pam_service=PAM_SERVICE,
+        )
+    elif admin.get("passwordHash"):
+        ok = verify_password(password, str(admin["passwordHash"]))
+
+    if not ok:
+        login_limiter.record_failure(rate_key)
+        telegram.notify_event("auth", "Fallo de autenticación", f"Usuario: {username}", f"auth_{username}")
+        raise HTTPException(status_code=401, detail="Usuario o contraseña incorrectos.")
+
+    login_limiter.reset(rate_key)
+    admin["lastLoginAt"] = now_iso()
+    store.upsert_admin(admin)
+    used_src = "pam" if (caps["osAuthReady"] and mode == "pam") else admin["authSource"]
+    token = sign_session_token(admin["username"], admin["roleId"], used_src)
+    return {"token": token, "user": _resolve_session_user(token)}
+
+
+@app.get("/api/auth/me")
+def auth_me(user: dict[str, Any] = Depends(require_auth)):
+    return {"user": user}
+
+
+@app.put("/api/auth/preferences")
+async def update_auth_preferences(
+    request: Request,
+    user: dict[str, Any] = Depends(require_auth),
+    authorization: str | None = Header(default=None),
+):
+    body = await request.json()
+    lang = body.get("language")
+    if lang not in ("es", "en"):
+        raise HTTPException(status_code=400, detail='Idioma inválido. Usa "es" o "en".')
+    if user["authSource"] == "env":
+        store.set_user_language_override(user["username"], lang)
+    else:
+        admin = store.find_admin(user["username"])
+        if not admin:
+            raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+        admin["language"] = lang
+        store.upsert_admin(admin)
+    token = extract_bearer_token(authorization)
+    return {"user": _resolve_session_user(token)}
+
+
+# ---- Telemetry & Capabilities ----
+@app.get("/api/telemetry")
+def get_telemetry(_user: dict[str, Any] = Depends(require_permission("metrics:read"))):
+    return telemetry.get_latest()
+
+
+@app.get("/api/capabilities")
+def get_capabilities(_user: dict[str, Any] = Depends(require_auth)):
+    return telemetry.get_capabilities()
+
+
+@app.get("/api/battery")
+def get_battery(_user: dict[str, Any] = Depends(require_permission("metrics:read"))):
+    battery_monitor.poll(force=True)
+    return battery_monitor.get_summary()
+
+
+# ---- Services ----
+@app.get("/api/services")
+def list_services(_user: dict[str, Any] = Depends(require_permission("metrics:read"))):
+    return {"services": process_manager.list_services()}
+
+
+@app.post("/api/services", status_code=201)
+async def add_service(request: Request, user: dict[str, Any] = Depends(require_permission("services:control"))):
+    body = await request.json()
+    name = str(body.get("name") or "").strip()[:60]
+    unit = str(body.get("unitName") or "").strip()
+    desc = str(body.get("description") or "").strip()[:200]
+    port = int(body["port"]) if body.get("port") else None
+    if not name or not is_valid_systemd_unit(unit):
+        raise HTTPException(status_code=400, detail="Nombre o unidad systemd inválidos.")
+    svc = {
+        "id": generate_id("svc"),
+        "name": name,
+        "unitName": unit,
+        "description": desc,
+        "kind": "systemd",
+        "port": port,
+        "restartCount": 0,
+        "lastActionAt": None,
+    }
+    store.upsert_service(svc)
+    emit_event(store.add_event("info", "servicios", user["username"], user["roleName"], f"Servicio registrado: {name}", unit))
+    return {"services": process_manager.list_services()}
+
+
+@app.delete("/api/services/{service_id}")
+def remove_service(service_id: str, user: dict[str, Any] = Depends(require_permission("services:control"))):
+    if not store.delete_service(service_id):
+        raise HTTPException(status_code=404, detail="Servicio no encontrado o protegido.")
+    emit_event(store.add_event("warning", "servicios", user["username"], user["roleName"], "Servicio eliminado", service_id))
+    return {"services": process_manager.list_services()}
+
+
+@app.post("/api/services/{service_id}/{action}")
+def control_service(service_id: str, action: str, user: dict[str, Any] = Depends(require_permission("services:control"))):
+    ok, message = process_manager.control_service(service_id, action, user["username"], user["roleName"])
+    if not ok:
+        raise HTTPException(status_code=400, detail=message)
+    return {"ok": True, "message": message, "services": process_manager.list_services()}
+
+
+# ---- FastAPI Backends ----
+@app.get("/api/fastapi")
+def list_fastapi(_user: dict[str, Any] = Depends(require_permission("metrics:read"))):
+    return {"apps": process_manager.list_fastapi_apps()}
+
+
+@app.get("/api/fastapi/{app_id}/logs")
+def fastapi_logs(app_id: str, _user: dict[str, Any] = Depends(require_permission("events:read"))):
+    return {"logs": process_manager.get_logs(app_id)}
+
+
+@app.post("/api/fastapi", status_code=201)
+async def create_fastapi(request: Request, user: dict[str, Any] = Depends(require_permission("fastapi:manage"))):
+    try:
+        app_obj = process_manager.create_fastapi_app(await request.json(), user["username"], user["roleName"])
+        return {"app": app_obj, "apps": process_manager.list_fastapi_apps()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.put("/api/fastapi/{app_id}")
+async def update_fastapi(app_id: str, request: Request, user: dict[str, Any] = Depends(require_permission("fastapi:manage"))):
+    try:
+        app_obj = process_manager.update_fastapi_app(app_id, await request.json(), user["username"], user["roleName"])
+        return {"app": app_obj, "apps": process_manager.list_fastapi_apps()}
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/fastapi/{app_id}")
+def delete_fastapi(app_id: str, user: dict[str, Any] = Depends(require_permission("fastapi:manage"))):
+    if not process_manager.delete_fastapi_app(app_id, user["username"], user["roleName"]):
+        raise HTTPException(status_code=404, detail="Backend FastAPI no encontrado.")
+    return {"ok": True, "apps": process_manager.list_fastapi_apps()}
+
+
+@app.post("/api/fastapi/{app_id}/provision")
+async def provision_fastapi(app_id: str, request: Request, user: dict[str, Any] = Depends(require_permission("fastapi:manage"))):
+    body = await request.json()
+    raw_pkgs = body.get("packages") or ["fastapi", "uvicorn"]
+    if isinstance(raw_pkgs, str):
+        pkgs = [p.strip() for p in raw_pkgs.replace(",", " ").split() if p.strip()]
+    else:
+        pkgs = list(raw_pkgs)
+    try:
+        return process_manager.provision_venv(app_id, pkgs, user["username"], user["roleName"])
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/fastapi/{app_id}/{action}")
+def control_fastapi(app_id: str, action: str, user: dict[str, Any] = Depends(require_permission("fastapi:manage"))):
+    ok, msg = process_manager.control_fastapi(app_id, action, user["username"], user["roleName"])
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"ok": True, "message": msg, "apps": process_manager.list_fastapi_apps()}
+
+
+# ---- Telegram ----
+@app.get("/api/telegram")
+def get_telegram(_user: dict[str, Any] = Depends(require_permission("metrics:read"))):
+    return telegram.get_config_view()
+
+
+@app.put("/api/telegram")
+async def put_telegram(request: Request, user: dict[str, Any] = Depends(require_permission("telegram:manage"))):
+    view = telegram.update_config(await request.json())
+    emit_event(store.add_event("info", "telegram", user["username"], user["roleName"], "Configuración de Telegram actualizada", ""))
+    return view
+
+
+@app.post("/api/telegram/test")
+def test_telegram(_user: dict[str, Any] = Depends(require_permission("telegram:manage"))):
+    res = telegram.send_message("Ánodo — Mensaje de prueba enviado correctamente desde FastAPI.", force=True)
+    if not res["ok"]:
+        raise HTTPException(status_code=400, detail=res["detail"])
+    return res
+
+
+# ---- Events ----
+@app.get("/api/events")
+def get_events(
+    level: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=500, ge=1, le=500),
+    _user: dict[str, Any] = Depends(require_permission("events:read")),
+):
+    return {"events": store.list_events(level=level, category=category, query=q, limit=limit)}
+
+
+# ---- Users & Roles ----
+@app.get("/api/users")
+def get_users(_user: dict[str, Any] = Depends(require_permission("users:manage"))):
+    return {
+        "admins": store.list_admins(include_hash=False),
+        "roles": store.list_roles(),
+        "osUsers": [{**u, "homeDir": ""} for u in list_os_users()],
+        "allPermissions": ALL_PERMISSIONS,
+    }
+
+
+@app.post("/api/users", status_code=201)
+async def create_user(request: Request, user: dict[str, Any] = Depends(require_permission("users:manage"))):
+    body = await request.json()
+    username = str(body.get("username") or "").strip()
+    display_name = str(body.get("displayName") or username).strip()[:60]
+    role_id = str(body.get("roleId") or "viewer")
+    auth_source = "pam" if body.get("authSource") == "pam" else "local"
+    password = str(body.get("password") or "")
+    if not is_valid_username(username):
+        raise HTTPException(status_code=400, detail="Nombre de usuario inválido.")
+    if store.find_admin(username):
+        raise HTTPException(status_code=409, detail="El usuario ya está registrado.")
+    if not store.find_role(role_id):
+        raise HTTPException(status_code=400, detail="Rol no válido.")
+    if auth_source == "local" and len(password) < 8:
+        raise HTTPException(status_code=400, detail="La contraseña local debe tener al menos 8 caracteres.")
+    language = "en" if body.get("language") == "en" else "es"
+    store.upsert_admin(
+        {
+            "username": username,
+            "displayName": display_name,
+            "roleId": role_id,
+            "enabled": True,
+            "authSource": auth_source,
+            "language": language,
+            "passwordHash": hash_password(password) if auth_source == "local" else None,
+            "createdAt": now_iso(),
+            "lastLoginAt": None,
+        }
+    )
+    emit_event(store.add_event("info", "usuarios", user["username"], user["roleName"], f"Administrador creado: {username}", role_id))
+    return {"admins": store.list_admins(), "roles": store.list_roles()}
+
+
+@app.put("/api/users/{username}")
+async def update_user(username: str, request: Request, user: dict[str, Any] = Depends(require_permission("users:manage"))):
+    admin = store.find_admin(username)
+    if not admin:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+    body = await request.json()
+    if isinstance(body.get("displayName"), str):
+        admin["displayName"] = body["displayName"].strip()[:60] or username
+    if isinstance(body.get("roleId"), str) and store.find_role(body["roleId"]):
+        admin["roleId"] = body["roleId"]
+    if isinstance(body.get("enabled"), bool):
+        if not body["enabled"] and admin["roleId"] == "superadmin" and store.count_enabled_superadmins() <= 1:
+            raise HTTPException(status_code=400, detail="No puedes deshabilitar el último Superadministrador.")
+        admin["enabled"] = body["enabled"]
+    if isinstance(body.get("authSource"), str) and body["authSource"] in ("local", "pam"):
+        admin["authSource"] = body["authSource"]
+    if isinstance(body.get("language"), str) and body["language"] in ("es", "en"):
+        admin["language"] = body["language"]
+    if isinstance(body.get("password"), str) and body["password"]:
+        if len(body["password"]) < 8:
+            raise HTTPException(status_code=400, detail="La contraseña debe tener al menos 8 caracteres.")
+        admin["passwordHash"] = hash_password(body["password"])
+    store.upsert_admin(admin)
+    emit_event(store.add_event("info", "usuarios", user["username"], user["roleName"], f"Administrador actualizado: {username}", ""))
+    return {"admins": store.list_admins(), "roles": store.list_roles()}
+
+
+@app.delete("/api/users/{username}")
+def delete_user(username: str, user: dict[str, Any] = Depends(require_permission("users:manage"))):
+    if username == user["username"]:
+        raise HTTPException(status_code=400, detail="No puedes eliminar tu propia sesión activa.")
+    admin = store.find_admin(username)
+    if not admin:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+    if admin["roleId"] == "superadmin" and store.count_enabled_superadmins() <= 1:
+        raise HTTPException(status_code=400, detail="No puedes eliminar el último Superadministrador.")
+    store.delete_admin(username)
+    emit_event(store.add_event("warning", "usuarios", user["username"], user["roleName"], f"Administrador eliminado: {username}", ""))
+    return {"admins": store.list_admins(), "roles": store.list_roles()}
+
+
+@app.post("/api/roles", status_code=201)
+async def create_role(request: Request, user: dict[str, Any] = Depends(require_permission("users:manage"))):
+    body = await request.json()
+    role_id = str(body.get("id") or "").strip().lower()
+    name = str(body.get("name") or "").strip()[:50]
+    if not is_valid_slug(role_id) or not name:
+        raise HTTPException(status_code=400, detail="ID o nombre de rol inválido.")
+    if store.find_role(role_id):
+        raise HTTPException(status_code=409, detail="Ese identificador de rol ya existe.")
+    role = {
+        "id": role_id,
+        "name": name,
+        "description": str(body.get("description") or "").strip()[:200],
+        "permissions": sanitize_permissions(body.get("permissions")),
+        "isSystem": False,
+        "createdAt": now_iso(),
+    }
+    store.upsert_role(role)
+    emit_event(store.add_event("info", "usuarios", user["username"], user["roleName"], f"Rol creado: {name}", role_id))
+    return {"roles": store.list_roles()}
+
+
+@app.put("/api/roles/{role_id}")
+async def update_role(role_id: str, request: Request, user: dict[str, Any] = Depends(require_permission("users:manage"))):
+    role = store.find_role(role_id)
+    if not role:
+        raise HTTPException(status_code=404, detail="Rol no encontrado.")
+    body = await request.json()
+    if isinstance(body.get("name"), str) and body["name"].strip():
+        role["name"] = body["name"].strip()[:50]
+    if isinstance(body.get("description"), str):
+        role["description"] = body["description"].strip()[:200]
+    if "permissions" in body:
+        perms = sanitize_permissions(body["permissions"])
+        if role_id == "superadmin":
+            perms = list(dict.fromkeys([*perms, "users:manage", "metrics:read"]))
+        role["permissions"] = perms
+    store.upsert_role(role)
+    emit_event(store.add_event("info", "usuarios", user["username"], user["roleName"], f"Rol actualizado: {role['name']}", ""))
+    return {"roles": store.list_roles()}
+
+
+@app.delete("/api/roles/{role_id}")
+def delete_role(role_id: str, user: dict[str, Any] = Depends(require_permission("users:manage"))):
+    if store.count_admins_with_role(role_id) > 0:
+        raise HTTPException(status_code=400, detail="Reasigna los usuarios de este rol antes de eliminarlo.")
+    if not store.delete_role(role_id):
+        raise HTTPException(status_code=404, detail="Rol no encontrado o protegido.")
+    emit_event(store.add_event("warning", "usuarios", user["username"], user["roleName"], f"Rol eliminado: {role_id}", ""))
+    return {"roles": store.list_roles()}
+
+
+# ---- Files ----
+@app.get("/api/files")
+def list_files(path: str = Query(default=""), user: dict[str, Any] = Depends(require_permission("files:read"))):
+    try:
+        return file_browser.list_directory(path, _make_forbidden_checker(user["username"]))
+    except FileAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.get("/api/files/preview")
+def preview_file(path: str = Query(default=""), user: dict[str, Any] = Depends(require_permission("files:read"))):
+    try:
+        return file_browser.preview_file(path, _make_forbidden_checker(user["username"]))
+    except FileAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.put("/api/files/save")
+async def save_file(request: Request, user: dict[str, Any] = Depends(require_permission("files:manage"))):
+    body = await request.json()
+    try:
+        res = file_browser.save_file(
+            str(body.get("path") or ""),
+            str(body.get("content") or ""),
+            _make_forbidden_checker(user["username"]),
+        )
+        emit_event(store.add_event("info", "archivos", user["username"], user["roleName"], f"Archivo editado: {res['name']}", res["relativePath"]))
+        return res
+    except FileAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.post("/api/files/media-ticket")
+async def media_ticket(request: Request, user: dict[str, Any] = Depends(require_permission("files:read"))):
+    body = await request.json()
+    rel = str(body.get("path") or "")
+    try:
+        info = file_browser.get_media_info(rel, _make_forbidden_checker(user["username"]))
+        ticket = sign_media_ticket(user["username"], rel, user["authSource"])
+        return {
+            "ticket": ticket,
+            "mimeType": info["mimeType"],
+            "sizeBytes": info["sizeBytes"],
+            "name": info["name"],
+            "mediaKind": info["mediaKind"],
+        }
+    except FileAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.get("/api/files/stream")
+def stream_media(ticket: str = Query(default=""), range_hdr: str | None = Header(default=None, alias="range")):
+    payload = verify_media_ticket(ticket)
+    if not payload:
+        raise HTTPException(status_code=401, detail="Enlace multimedia inválido o expirado.")
+    if payload["authSource"] == "env":
+        if not os.environ.get("ADMIN_PASSCODE", "").strip():
+            raise HTTPException(status_code=401, detail="Sesión inválida.")
+    else:
+        admin = store.find_admin(payload["sub"])
+        role = store.find_role(admin["roleId"]) if admin else None
+        if not admin or not admin["enabled"] or not role or "files:read" not in role["permissions"]:
+            raise HTTPException(status_code=403, detail="Permiso revocado.")
+
+    try:
+        info = file_browser.get_media_info(payload["path"], _make_forbidden_checker(payload["sub"]))
+    except FileAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    file_path: Path = info["fullPath"]
+    total = info["sizeBytes"]
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": "inline",
+        "Content-Security-Policy": "default-src 'none'",
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+
+    if range_hdr and range_hdr.startswith("bytes="):
+        parts = range_hdr[6:].split("-", 1)
+        start = int(parts[0]) if parts[0].isdigit() else 0
+        end = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else total - 1
+        if start < 0 or end >= total or start > end:
+            return JSONResponse(status_code=416, headers={"Content-Range": f"bytes */{total}"}, content={"error": "Rango inválido."})
+        length = end - start + 1
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        headers["Content-Length"] = str(length)
+
+        def _iter_range():
+            with open(file_path, "rb") as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
+
+        return StreamingResponse(_iter_range(), status_code=206, media_type=info["mimeType"], headers=headers)
+
+    return FileResponse(file_path, media_type=info["mimeType"], headers=headers)
+
+
+@app.get("/api/files/download")
+def download_file(path: str = Query(default=""), user: dict[str, Any] = Depends(require_permission("files:read"))):
+    try:
+        full, name = file_browser.get_download_path(path, _make_forbidden_checker(user["username"]))
+        return FileResponse(full, filename=name, media_type="application/octet-stream")
+    except FileAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.post("/api/files/mkdir", status_code=201)
+async def mkdir(request: Request, user: dict[str, Any] = Depends(require_permission("files:manage"))):
+    body = await request.json()
+    parent_path = str(body.get("parentPath") or "")
+    name = str(body.get("name") or "")
+    checker = _make_forbidden_checker(user["username"])
+    try:
+        file_browser.create_directory(parent_path, name, checker)
+        emit_event(store.add_event("info", "archivos", user["username"], user["roleName"], f"Carpeta creada: {name}", f"/{parent_path}"))
+        return file_browser.list_directory(parent_path, checker)
+    except FileAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    except FileExistsError:
+        raise HTTPException(status_code=409, detail="La carpeta ya existe.")
+
+
+@app.delete("/api/files")
+def delete_file(path: str = Query(default=""), user: dict[str, Any] = Depends(require_permission("files:manage"))):
+    try:
+        file_browser.delete_entry(path, _make_forbidden_checker(user["username"]))
+        emit_event(store.add_event("warning", "archivos", user["username"], user["roleName"], "Elemento eliminado", f"/{path}"))
+        return {"ok": True}
+    except FileAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.post("/api/files/rename")
+async def rename_file(request: Request, user: dict[str, Any] = Depends(require_permission("files:manage"))):
+    body = await request.json()
+    try:
+        entry = file_browser.rename_entry(
+            str(body.get("path") or ""),
+            str(body.get("newName") or ""),
+            _make_forbidden_checker(user["username"]),
+        )
+        emit_event(store.add_event("info", "archivos", user["username"], user["roleName"], f"Renombrado: {entry['name']}", entry["relativePath"]))
+        return {"ok": True, "entry": entry}
+    except FileAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+# ---- Power ----
+@app.get("/api/power")
+def get_power(_user: dict[str, Any] = Depends(require_permission("metrics:read"))):
+    battery_monitor.poll(force=True)
+    return power_manager.get_status()
+
+
+@app.put("/api/power/profile")
+async def set_power_profile(request: Request, user: dict[str, Any] = Depends(require_permission("power:manage"))):
+    body = await request.json()
+    try:
+        return power_manager.set_profile(str(body.get("profile") or ""), user["username"], user["roleName"])
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.put("/api/power/settings")
+async def set_power_settings(request: Request, user: dict[str, Any] = Depends(require_permission("power:manage"))):
+    return power_manager.update_battery_settings(await request.json(), user["username"], user["roleName"])
+
+
+@app.post("/api/power/shutdown")
+async def shutdown_server(request: Request, user: dict[str, Any] = Depends(require_permission("power:manage"))):
+    body = await request.json()
+    if body.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="Debes confirmar explícitamente el apagado del servidor.")
+    reason = str(body.get("reason") or "Apagado manual desde el panel web").strip()[:160]
+    return power_manager.request_shutdown(user["username"], user["roleName"], reason)
+
+
+# ---- OpenVPN ----
+@app.get("/api/openvpn")
+def get_openvpn(_user: dict[str, Any] = Depends(require_permission("metrics:read"))):
+    return openvpn_manager.get_status()
+
+
+@app.post("/api/openvpn/service/{action}")
+def control_openvpn(action: str, user: dict[str, Any] = Depends(require_permission("openvpn:manage"))):
+    try:
+        return openvpn_manager.control_service(action, user["username"], user["roleName"])
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/openvpn/users", status_code=201)
+async def create_openvpn_user(request: Request, user: dict[str, Any] = Depends(require_permission("openvpn:manage"))):
+    body = await request.json()
+    try:
+        return openvpn_manager.create_user(
+            str(body.get("username") or ""),
+            str(body.get("email") or ""),
+            str(body.get("notes") or ""),
+            user["username"],
+            user["roleName"],
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/openvpn/users/{username}/revoke")
+def revoke_openvpn_user(username: str, user: dict[str, Any] = Depends(require_permission("openvpn:manage"))):
+    try:
+        return openvpn_manager.revoke_user(username, user["username"], user["roleName"])
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/openvpn/users/{username}")
+def delete_openvpn_user(username: str, user: dict[str, Any] = Depends(require_permission("openvpn:manage"))):
+    try:
+        if not openvpn_manager.delete_user_record(username, user["username"], user["roleName"]):
+            raise HTTPException(status_code=404, detail="Usuario VPN no encontrado.")
+        return openvpn_manager.get_status()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/openvpn/users/{username}/profile")
+def download_openvpn_profile(username: str, _user: dict[str, Any] = Depends(require_permission("openvpn:manage"))):
+    try:
+        full, filename = openvpn_manager.get_client_profile_download(username)
+        return FileResponse(full, filename=filename, media_type="application/x-openvpn-profile")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+# ---- Encrypted Vaults (per-user isolated) ----
+@app.get("/api/vaults")
+def list_vaults(user: dict[str, Any] = Depends(require_permission("metrics:read"))):
+    return {"vaults": vault_manager.list_vaults(user["username"])}
+
+
+@app.post("/api/vaults", status_code=201)
+async def create_vault(request: Request, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
+    try:
+        vault = vault_manager.register_vault(await request.json(), user["username"], user["roleName"])
+        return {"vault": vault, "vaults": vault_manager.list_vaults(user["username"])}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/vaults/{vault_id}/open")
+async def open_vault(vault_id: str, request: Request, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
+    body = await request.json()
+    try:
+        vault = vault_manager.open_vault(vault_id, str(body.get("password") or ""), user["username"], user["roleName"])
+        return {"vault": vault, "vaults": vault_manager.list_vaults(user["username"])}
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/vaults/{vault_id}/close")
+def close_vault(vault_id: str, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
+    try:
+        vault = vault_manager.close_vault(vault_id, user["username"], user["roleName"])
+        return {"vault": vault, "vaults": vault_manager.list_vaults(user["username"])}
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/vaults/{vault_id}")
+def delete_vault(vault_id: str, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
+    try:
+        if not vault_manager.delete_vault(vault_id, user["username"], user["roleName"]):
+            raise HTTPException(status_code=404, detail="Baúl cifrado no encontrado.")
+        return {"ok": True, "vaults": vault_manager.list_vaults(user["username"])}
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+# ---- WebSocket ----
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    await ws.accept()
+    authenticated = False
+    try:
+        raw = await asyncio.wait_for(ws.receive_text(), timeout=6.0)
+        if len(raw) > 65536:
+            await ws.close(code=4001)
+            return
+        msg = json.loads(raw)
+        if msg.get("type") != "auth" or not isinstance(msg.get("token"), str):
+            await ws.close(code=4001)
+            return
+        user = _resolve_session_user(msg["token"])
+        if not user:
+            await ws.close(code=4001)
+            return
+        authenticated = True
+        can_read_events = "events:read" in user["permissions"]
+        _ws_clients[ws] = {"canReadEvents": can_read_events, "username": user["username"]}
+        await ws.send_text(
+            json.dumps(
+                {
+                    "type": "init",
+                    "payload": {
+                        "telemetry": telemetry.get_latest(),
+                        "services": process_manager.list_services(),
+                        "fastapiApps": process_manager.list_fastapi_apps(),
+                        "events": store.list_events(limit=50) if can_read_events else [],
+                    },
+                }
+            )
+        )
+        while True:
+            await ws.receive_text()
+    except (asyncio.TimeoutError, WebSocketDisconnect, ValueError, RuntimeError):
+        pass
+    finally:
+        _ws_clients.pop(ws, None)
+        if not authenticated:
+            try:
+                await ws.close(code=4001)
+            except Exception:
+                pass
+
+
+# ---- Serve Built React PWA (dist/) ----
+if DIST_DIR.exists():
+    assets_dir = DIST_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Ruta API no encontrada.")
+        candidate = (DIST_DIR / full_path).resolve()
+        if (
+            full_path
+            and str(candidate).startswith(str(DIST_DIR) + os.sep)
+            and candidate.is_file()
+        ):
+            return FileResponse(candidate)
+        return FileResponse(DIST_DIR / "index.html")

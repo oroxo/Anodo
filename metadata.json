@@ -1,0 +1,6 @@
+{
+  "name": "Ánodo — Panel de Servidor y FastAPI",
+  "description": "Dashboard ligero y oscuro para monitoreo en tiempo real de CPU, memoria y almacenamiento, control remoto de servicios, alertas por Telegram, gestión dinámica de backends FastAPI con venv y roles RBAC sobre usuarios del sistema operativo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

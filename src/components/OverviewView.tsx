@@ -1,0 +1,696 @@
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
+  ArrowRight,
+  Battery,
+  BatteryCharging,
+  BatteryWarning,
+  Cpu,
+  HardDrive,
+  MemoryStick,
+  Clock,
+} from 'lucide-react';
+import type {
+  BatterySummary,
+  FastApiInstance,
+  ServerEvent,
+  ServiceRecord,
+  TelemetrySnapshot,
+} from '../shared/types.ts';
+import { formatBytes, formatDateTime, formatTimeShort, formatUptime } from '../lib/format.ts';
+import { useI18n } from '../i18n/I18nContext.tsx';
+import type { TranslationDict } from '../i18n/translations.ts';
+
+interface OverviewViewProps {
+  telemetry: TelemetrySnapshot | null;
+  batterySummary: BatterySummary | null;
+  services: ServiceRecord[];
+  fastapiApps: FastApiInstance[];
+  events: ServerEvent[];
+  onNavigate: (
+    tab:
+      | 'overview'
+      | 'services'
+      | 'fastapi'
+      | 'files'
+      | 'vaults'
+      | 'power'
+      | 'openvpn'
+      | 'telegram'
+      | 'events'
+      | 'access'
+  ) => void;
+}
+
+function getLevelMeta(
+  level: ServerEvent['level'],
+  dict: TranslationDict
+): { label: string; colorClass: string } {
+  switch (level) {
+    case 'critical':
+      return { label: dict.levels.critical, colorClass: 'text-[#F87171]' };
+    case 'error':
+      return { label: dict.levels.error, colorClass: 'text-[#FB7185]' };
+    case 'warning':
+      return { label: dict.levels.warning, colorClass: 'text-[#FBBF24]' };
+    default:
+      return { label: dict.levels.info, colorClass: 'text-[#5EEAD4]' };
+  }
+}
+
+function batteryStateLabel(
+  state: BatterySummary['current']['state'],
+  dict: TranslationDict
+): string {
+  switch (state) {
+    case 'charging':
+      return dict.overview.batCharging;
+    case 'discharging':
+      return dict.overview.batDischarging;
+    case 'full':
+      return dict.overview.batFull;
+    case 'ac_online':
+      return dict.overview.batAcOnline;
+    case 'not_detected':
+      return dict.overview.batNotDetected;
+    default:
+      return dict.overview.batUnknown;
+  }
+}
+
+function formatDurationShort(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0s';
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.floor(seconds % 60);
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+export function OverviewView({
+  telemetry,
+  batterySummary,
+  services,
+  fastapiApps,
+  events,
+  onNavigate,
+}: OverviewViewProps) {
+  const { dict, locale, fmt } = useI18n();
+  if (!telemetry) {
+    return (
+      <div className="space-y-6 animate-pulse">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          {[1, 2, 3, 4].map((i) => (
+            <div key={i} className="surface-card rounded-xl h-28" />
+          ))}
+        </div>
+        <div className="surface-card rounded-xl h-80" />
+      </div>
+    );
+  }
+
+  const { cpu, memory, disks, host, history, battery } = telemetry;
+  const rootDisk = disks.find((d) => d.mount === '/') || disks[0];
+  const coreData = cpu.cores.map((pct, index) => ({
+    core: `C${index}`,
+    usage: pct,
+  }));
+
+  const activeServicesCount = services.filter((s) => s.state === 'active').length;
+  const runningFastApiCount = fastapiApps.filter((a) => a.state === 'running').length;
+  const isDischarging = battery.detected && battery.state === 'discharging';
+  const isCharging = battery.detected && battery.state === 'charging';
+
+  return (
+    <div className="space-y-6">
+      {/* KPI Strip */}
+      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="surface-card rounded-xl p-5 flex flex-col justify-between gap-3">
+          <div className="flex items-center justify-between text-xs text-[#8A96A8]">
+            <span>{dict.overview.cpuUsage}</span>
+            <Cpu className="w-4 h-4 text-[#14B8A6]" />
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-3xl font-semibold font-mono tabular-nums text-white">
+              {cpu.usagePercent.toFixed(1)}%
+            </span>
+            <span className="text-xs font-mono tabular-nums text-[#8A96A8]">
+              {fmt(dict.overview.cores, { count: cpu.coreCount })}
+            </span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
+            <div
+              className="h-full rounded-full bg-[#14B8A6] transition-[width] duration-300"
+              style={{ width: `${Math.min(100, cpu.usagePercent)}%` }}
+            />
+          </div>
+          <p className="text-xs text-[#8A96A8] font-mono tabular-nums">
+            {fmt(dict.overview.load, {
+              l1: cpu.loadAvg1m,
+              l5: cpu.loadAvg5m,
+              l15: cpu.loadAvg15m,
+            })}
+          </p>
+        </div>
+
+        <div className="surface-card rounded-xl p-5 flex flex-col justify-between gap-3">
+          <div className="flex items-center justify-between text-xs text-[#8A96A8]">
+            <span>{dict.overview.memoryRam}</span>
+            <MemoryStick className="w-4 h-4 text-[#38BDF8]" />
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-3xl font-semibold font-mono tabular-nums text-white">
+              {memory.usagePercent.toFixed(1)}%
+            </span>
+            <span className="text-xs font-mono tabular-nums text-[#8A96A8]">
+              {formatBytes(memory.usedBytes)}
+            </span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
+            <div
+              className="h-full rounded-full bg-[#38BDF8] transition-[width] duration-300"
+              style={{ width: `${Math.min(100, memory.usagePercent)}%` }}
+            />
+          </div>
+          <p className="text-xs text-[#8A96A8] font-mono tabular-nums">
+            {fmt(dict.overview.totalFree, {
+              total: formatBytes(memory.totalBytes),
+              free: formatBytes(memory.availableBytes),
+            })}
+          </p>
+        </div>
+
+        <div className="surface-card rounded-xl p-5 flex flex-col justify-between gap-3">
+          <div className="flex items-center justify-between text-xs text-[#8A96A8]">
+            <span>{fmt(dict.overview.storage, { mount: rootDisk?.mount || '/' })}</span>
+            <HardDrive className="w-4 h-4 text-[#F59E0B]" />
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-3xl font-semibold font-mono tabular-nums text-white">
+              {(rootDisk?.usagePercent ?? 0).toFixed(1)}%
+            </span>
+            <span className="text-xs font-mono tabular-nums text-[#8A96A8]">
+              {rootDisk ? formatBytes(rootDisk.usedBytes) : '—'}
+            </span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
+            <div
+              className="h-full rounded-full bg-[#F59E0B] transition-[width] duration-300"
+              style={{ width: `${Math.min(100, rootDisk?.usagePercent ?? 0)}%` }}
+            />
+          </div>
+          <p className="text-xs text-[#8A96A8] font-mono tabular-nums">
+            {rootDisk
+              ? fmt(dict.overview.capacity, {
+                  total: formatBytes(rootDisk.totalBytes),
+                  count: disks.length,
+                })
+              : dict.overview.noPartitions}
+          </p>
+        </div>
+
+        <div className="surface-card rounded-xl p-5 flex flex-col justify-between gap-3">
+          <div className="flex items-center justify-between text-xs text-[#8A96A8]">
+            <span>{dict.overview.hostActivity}</span>
+            <Clock className="w-4 h-4 text-[#94A3B8]" />
+          </div>
+          <div>
+            <div className="text-2xl font-semibold font-mono tabular-nums text-white truncate">
+              {formatUptime(host.uptimeSeconds)}
+            </div>
+            <p className="text-xs text-[#8A96A8] font-mono mt-1 truncate">{host.hostname}</p>
+          </div>
+          <p className="text-xs text-[#8A96A8] font-mono tabular-nums">
+            {host.arch} · {host.primaryIp}
+          </p>
+          <p className="text-xs text-[#94A3B8] tabular-nums">
+            {fmt(dict.overview.servicesFastApiSummary, {
+              active: activeServicesCount,
+              total: services.length,
+              fastapi: runningFastApiCount,
+            })}
+          </p>
+        </div>
+      </section>
+
+      {/* Primary Charts */}
+      <section className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+        <div className="surface-card rounded-xl p-6 xl:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+            <div>
+              <h2 className="text-base font-semibold text-white">
+                {dict.overview.realtimePerformance}
+              </h2>
+              <p className="text-xs text-[#8A96A8] mt-0.5">
+                {fmt(dict.overview.samplingHint, { count: history.length })}
+              </p>
+            </div>
+            <div className="flex items-center gap-4 text-xs text-[#A5B4C7]">
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-0.5 bg-[#14B8A6]" />
+                {dict.overview.cpu}
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-0.5 bg-[#38BDF8]" />
+                {dict.overview.ram}
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-0.5 bg-[#F59E0B]" />
+                {dict.overview.disk}
+              </span>
+            </div>
+          </div>
+
+          <div className="h-[290px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={history} margin={{ top: 8, right: 12, left: -18, bottom: 0 }}>
+                <defs>
+                  <linearGradient id="cpuFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#14B8A6" stopOpacity={0.28} />
+                    <stop offset="95%" stopColor="#14B8A6" stopOpacity={0} />
+                  </linearGradient>
+                  <linearGradient id="memFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.22} />
+                    <stop offset="95%" stopColor="#38BDF8" stopOpacity={0} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid stroke="rgba(148,163,184,0.08)" vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  stroke="#64748B"
+                  tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  tickLine={false}
+                  axisLine={false}
+                  minTickGap={28}
+                />
+                <YAxis
+                  domain={[0, 100]}
+                  stroke="#64748B"
+                  tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  tickLine={false}
+                  axisLine={false}
+                  tickFormatter={(v) => `${v}%`}
+                />
+                <Tooltip
+                  contentStyle={{
+                    backgroundColor: '#141A23',
+                    border: '1px solid rgba(148,163,184,0.18)',
+                    borderRadius: 8,
+                    fontSize: 12,
+                    fontFamily: 'JetBrains Mono',
+                    color: '#E6ECF5',
+                  }}
+                  formatter={(value: unknown, name: unknown) => [
+                    `${Number(value).toFixed(1)}%`,
+                    name === 'cpuPercent'
+                      ? dict.overview.cpu
+                      : name === 'memoryPercent'
+                        ? dict.overview.ram
+                        : dict.overview.disk,
+                  ]}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="cpuPercent"
+                  stroke="#14B8A6"
+                  strokeWidth={2}
+                  fill="url(#cpuFill)"
+                  isAnimationActive={false}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="memoryPercent"
+                  stroke="#38BDF8"
+                  strokeWidth={1.75}
+                  fill="url(#memFill)"
+                  isAnimationActive={false}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="diskPercent"
+                  stroke="#F59E0B"
+                  strokeWidth={1.5}
+                  fill="none"
+                  strokeDasharray="4 4"
+                  isAnimationActive={false}
+                />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        {/* Per-Core CPU Utilization */}
+        <div className="surface-card rounded-xl p-6 flex flex-col">
+          <div className="mb-5">
+            <h2 className="text-base font-semibold text-white">{dict.overview.perCoreLoad}</h2>
+            <p className="text-xs text-[#8A96A8] mt-0.5 truncate" title={cpu.model}>
+              {cpu.model}
+            </p>
+          </div>
+
+          <div className="h-[220px] w-full flex-1">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={coreData} margin={{ top: 8, right: 4, left: -22, bottom: 0 }}>
+                <CartesianGrid stroke="rgba(148,163,184,0.08)" vertical={false} />
+                <XAxis
+                  dataKey="core"
+                  stroke="#64748B"
+                  tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <YAxis
+                  domain={[0, 100]}
+                  stroke="#64748B"
+                  tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <Tooltip
+                  cursor={{ fill: 'rgba(148,163,184,0.06)' }}
+                  contentStyle={{
+                    backgroundColor: '#141A23',
+                    border: '1px solid rgba(148,163,184,0.18)',
+                    borderRadius: 8,
+                    fontSize: 12,
+                    fontFamily: 'JetBrains Mono',
+                    color: '#E6ECF5',
+                  }}
+                  formatter={(v: unknown) => [`${Number(v).toFixed(1)}%`, dict.overview.usage]}
+                />
+                <Bar dataKey="usage" fill="#14B8A6" radius={[4, 4, 0, 0]} isAnimationActive={false} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+
+          <div className="mt-4 pt-4 border-t border-slate-800/80 grid grid-cols-2 gap-3 text-xs">
+            <div>
+              <div className="text-[#8A96A8]">{dict.overview.cacheBuffers}</div>
+              <div className="font-mono tabular-nums text-white mt-0.5">
+                {formatBytes(memory.cachedBytes)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[#8A96A8]">{dict.overview.swapUsed}</div>
+              <div className="font-mono tabular-nums text-white mt-0.5">
+                {memory.swapTotalBytes > 0
+                  ? `${formatBytes(memory.swapUsedBytes)} (${memory.swapPercent}%)`
+                  : dict.overview.swapDisabled}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Battery / UPS Summary & Discharge Duration Stats (only when detected) */}
+      {battery.detected && (
+        <section className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+          <div className="surface-card rounded-xl p-6 flex flex-col justify-between gap-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">{dict.overview.batteryTitle}</h2>
+              {isDischarging ? (
+                <BatteryWarning className="w-4 h-4 text-[#F59E0B]" />
+              ) : isCharging ? (
+                <BatteryCharging className="w-4 h-4 text-[#14B8A6]" />
+              ) : (
+                <Battery className="w-4 h-4 text-[#94A3B8]" />
+              )}
+            </div>
+
+            <div className="space-y-3">
+              <div className="flex items-baseline gap-2.5">
+                <span className="text-3xl font-semibold font-mono tabular-nums text-white">
+                  {battery.percent !== null ? `${battery.percent.toFixed(0)}%` : '—'}
+                </span>
+                <span
+                  className={`text-xs font-medium ${
+                    isDischarging
+                      ? 'text-[#FBBF24]'
+                      : isCharging
+                        ? 'text-[#5EEAD4]'
+                        : 'text-[#94A3B8]'
+                  }`}
+                >
+                  {batteryStateLabel(battery.state, dict)}
+                </span>
+              </div>
+
+              {battery.percent !== null && (
+                <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-[width] duration-300 ${
+                      battery.percent <= 15
+                        ? 'bg-[#EF4444]'
+                        : isDischarging
+                          ? 'bg-[#F59E0B]'
+                          : 'bg-[#14B8A6]'
+                    }`}
+                    style={{ width: `${Math.min(100, battery.percent)}%` }}
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3 pt-2 text-xs">
+                <div>
+                  <div className="text-[#8A96A8]">{dict.overview.powerSupply}</div>
+                  <div className="text-white mt-0.5">
+                    {battery.acOnline === true
+                      ? dict.overview.acConnected
+                      : battery.acOnline === false
+                        ? dict.overview.acDisconnected
+                        : dict.overview.unknown}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[#8A96A8]">{dict.overview.estimatedRuntime}</div>
+                  <div className="font-mono tabular-nums text-white mt-0.5">
+                    {battery.estimatedMinutesLeft !== null
+                      ? `${battery.estimatedMinutesLeft} min`
+                      : '—'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[#8A96A8]">{dict.overview.powerVoltage}</div>
+                  <div className="font-mono tabular-nums text-[#CBD5E1] mt-0.5">
+                    {battery.powerWatts !== null ? `${battery.powerWatts} W` : '—'}
+                    {battery.voltageVolts !== null ? ` · ${battery.voltageVolts} V` : ''}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[#8A96A8]">{dict.overview.source}</div>
+                  <div className="font-mono text-[#CBD5E1] mt-0.5 truncate">
+                    {battery.source} · {battery.deviceName || dict.overview.batteryDefault}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {batterySummary?.activeSession && (
+              <div className="pt-3 border-t border-slate-800/80 text-xs text-[#FBBF24] font-mono tabular-nums">
+                {fmt(dict.overview.onBatterySince, {
+                  time: formatTimeShort(batterySummary.activeSession.disconnectedAt, locale),
+                  duration: formatDurationShort(batterySummary.activeSession.durationSeconds),
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="surface-card rounded-xl p-6 xl:col-span-2 flex flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+              <div>
+                <h2 className="text-base font-semibold text-white">
+                  {dict.overview.dischargeStatsTitle}
+                </h2>
+                <p className="text-xs text-[#8A96A8] mt-0.5">
+                  {dict.overview.dischargeStatsDesc}
+                </p>
+              </div>
+              <div className="flex items-center gap-4 text-xs font-mono tabular-nums text-[#A5B4C7]">
+                <span>{fmt(dict.overview.cycles, { count: batterySummary?.totalCycles ?? 0 })}</span>
+                <span>
+                  {fmt(dict.overview.average, {
+                    duration: formatDurationShort(batterySummary?.avgDurationSeconds ?? 0),
+                  })}
+                </span>
+                <span>
+                  {fmt(dict.overview.max, {
+                    duration: formatDurationShort(batterySummary?.maxDurationSeconds ?? 0),
+                  })}
+                </span>
+              </div>
+            </div>
+
+            {batterySummary && batterySummary.sessions.length > 0 ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-800/80 text-[#8A96A8]">
+                      <th className="text-left font-medium pb-2">{dict.overview.colDisconnect}</th>
+                      <th className="text-right font-medium pb-2">{dict.overview.colStartEnd}</th>
+                      <th className="text-right font-medium pb-2">{dict.overview.colDuration}</th>
+                      <th className="text-left font-medium pb-2 pl-4">{dict.overview.colOutcome}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/50 font-mono tabular-nums">
+                    {batterySummary.sessions.slice(0, 5).map((s) => (
+                      <tr key={s.id} className="hover:bg-slate-800/25">
+                        <td className="py-2 text-[#CBD5E1] whitespace-nowrap">
+                          {formatDateTime(s.disconnectedAt, locale)}
+                        </td>
+                        <td className="py-2 text-right text-[#A5B4C7]">
+                          {s.startPercent ?? '—'}% → {s.endPercent ?? s.minPercent ?? '—'}%
+                        </td>
+                        <td className="py-2 text-right text-white">
+                          {formatDurationShort(s.durationSeconds)}
+                        </td>
+                        <td className="py-2 pl-4 font-sans">
+                          <span
+                            className={
+                              s.reason === 'low_battery_shutdown'
+                                ? 'text-[#F87171]'
+                                : 'text-[#5EEAD4]'
+                            }
+                          >
+                            {s.reason === 'low_battery_shutdown'
+                              ? s.shutdownTriggered
+                                ? dict.overview.outcomeShutdown
+                                : dict.overview.outcomeCritical
+                              : dict.overview.outcomeRestored}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="flex-1 flex items-center justify-center py-6 text-xs text-[#8A96A8]">
+                {dict.overview.noBatterySessions}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Storage Partitions & Recent Events */}
+      <section className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+        <div className="surface-card rounded-xl p-6">
+          <div className="flex items-center justify-between mb-4">
+            <h2 className="text-base font-semibold text-white">{dict.overview.partitionsTitle}</h2>
+            <span className="text-xs font-mono text-[#8A96A8]">
+              {host.platform} {host.release.split('-')[0]}
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-800/80 text-xs text-[#8A96A8]">
+                  <th className="text-left font-medium pb-2.5">{dict.overview.colMount}</th>
+                  <th className="text-left font-medium pb-2.5">{dict.overview.colFs}</th>
+                  <th className="text-right font-medium pb-2.5">{dict.overview.colUsed}</th>
+                  <th className="text-right font-medium pb-2.5">{dict.overview.colAvail}</th>
+                  <th className="text-right font-medium pb-2.5">{dict.overview.colUse}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/50 font-mono text-xs tabular-nums">
+                {disks.slice(0, 6).map((disk) => (
+                  <tr key={disk.mount} className="hover:bg-slate-800/25 transition-colors">
+                    <td className="py-2.5 text-white">{disk.mount}</td>
+                    <td className="py-2.5 text-[#8A96A8]">{disk.fsType}</td>
+                    <td className="py-2.5 text-right text-[#CBD5E1]">
+                      {formatBytes(disk.usedBytes)}
+                    </td>
+                    <td className="py-2.5 text-right text-[#8A96A8]">
+                      {formatBytes(disk.availableBytes)}
+                    </td>
+                    <td className="py-2.5 text-right text-white">
+                      <span
+                        className={
+                          disk.usagePercent >= 90
+                            ? 'text-[#F87171]'
+                            : disk.usagePercent >= 75
+                              ? 'text-[#FBBF24]'
+                              : 'text-[#5EEAD4]'
+                        }
+                      >
+                        {disk.usagePercent.toFixed(1)}%
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="mt-5 pt-4 border-t border-slate-800/80 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#8A96A8]">
+            <span>Node {host.nodeVersion}</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Python {host.pythonVersion ? host.pythonVersion : dict.common.notDetected}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              systemd {host.systemctlAvailable ? dict.common.available : dict.common.unavailable}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              PAM {host.pamtesterAvailable ? dict.common.available : dict.common.unavailable}
+            </span>
+          </div>
+        </div>
+
+        {/* Recent events preview */}
+        <div className="surface-card rounded-xl p-6 flex flex-col">
+          <div className="flex items-center justify-between mb-4">
+            <h2 className="text-base font-semibold text-white">{dict.overview.recentEvents}</h2>
+            <button
+              onClick={() => onNavigate('events')}
+              className="flex items-center gap-1.5 text-xs text-[#14B8A6] hover:text-[#2DD4BF] transition-colors whitespace-nowrap"
+            >
+              {dict.overview.viewLog}
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="divide-y divide-slate-800/50 flex-1">
+            {events.slice(0, 6).map((evt) => {
+              const meta = getLevelMeta(evt.level, dict);
+              return (
+                <div key={evt.id} className="py-2.5 flex items-start justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className={`font-medium ${meta.colorClass}`}>{meta.label}</span>
+                      <span className="text-slate-600" aria-hidden="true">·</span>
+                      <span className="text-white font-medium truncate">{evt.action}</span>
+                    </div>
+                    <p className="text-xs text-[#8A96A8] mt-0.5 truncate">{evt.detail}</p>
+                  </div>
+                  <div className="text-right shrink-0 text-[11px] font-mono tabular-nums text-[#7C8BA1]">
+                    <div>{formatTimeShort(evt.timestamp, locale)}</div>
+                    <div className="text-[#64748B]">{evt.actor}</div>
+                  </div>
+                </div>
+              );
+            })}
+            {events.length === 0 && (
+              <p className="py-8 text-center text-xs text-[#8A96A8]">
+                {dict.overview.noEvents}
+              </p>
+            )}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}

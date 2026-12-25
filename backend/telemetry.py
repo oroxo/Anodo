@@ -1,0 +1,415 @@
+"""Recolector ligero de métricas Linux (/proc, statvfs) y capacidades del host."""
+
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from collections import deque
+from datetime import datetime
+from typing import Any, Callable
+
+from .security import can_read_shadow, command_exists, detect_libpam
+
+HISTORY_LIMIT = 60
+VIRTUAL_FS = {
+    "proc",
+    "sysfs",
+    "tmpfs",
+    "devtmpfs",
+    "devpts",
+    "cgroup",
+    "cgroup2",
+    "overlay",
+    "squashfs",
+    "debugfs",
+    "tracefs",
+    "securityfs",
+    "mqueue",
+    "hugetlbfs",
+    "fusectl",
+    "pstore",
+    "autofs",
+    "nsfs",
+    "efivarfs",
+    "configfs",
+    "binfmt_misc",
+    "rpc_pipefs",
+}
+
+
+def _read_cpu_stat() -> tuple[tuple[int, int], list[tuple[int, int]]]:
+    total = (0, 0)
+    cores: list[tuple[int, int]] = []
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.startswith("cpu"):
+                    break
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                nums = [int(x) for x in parts[1:]]
+                idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+                tot = sum(nums)
+                if parts[0] == "cpu":
+                    total = (tot, idle)
+                else:
+                    cores.append((tot, idle))
+    except OSError:
+        pass
+    return total, cores
+
+
+def _cpu_delta_percent(prev: tuple[int, int] | None, cur: tuple[int, int]) -> float:
+    if prev is None:
+        return 0.0
+    dt = cur[0] - prev[0]
+    di = cur[1] - prev[1]
+    if dt <= 0:
+        return 0.0
+    return round(max(0.0, min(100.0, ((dt - di) / dt) * 100.0)), 1)
+
+
+def _read_cpu_model() -> str:
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine() or "CPU Linux"
+
+
+def _read_memory() -> dict[str, Any]:
+    vals: dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                num = v.strip().split()[0]
+                if num.isdigit():
+                    vals[k.strip()] = int(num) * 1024
+    except OSError:
+        pass
+
+    total = vals.get("MemTotal", 0)
+    avail = vals.get("MemAvailable", vals.get("MemFree", 0))
+    cached = vals.get("Cached", 0) + vals.get("Buffers", 0)
+    used = max(0, total - avail)
+    swap_total = vals.get("SwapTotal", 0)
+    swap_free = vals.get("SwapFree", 0)
+    swap_used = max(0, swap_total - swap_free)
+    return {
+        "totalBytes": total,
+        "usedBytes": used,
+        "availableBytes": avail,
+        "cachedBytes": cached,
+        "swapTotalBytes": swap_total,
+        "swapUsedBytes": swap_used,
+        "usagePercent": round((used / total) * 100.0, 1) if total > 0 else 0.0,
+        "swapPercent": round((swap_used / swap_total) * 100.0, 1) if swap_total > 0 else 0.0,
+    }
+
+
+def _read_disks() -> list[dict[str, Any]]:
+    seen_mounts: set[str] = set()
+    disks: list[dict[str, Any]] = []
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                device, mount, fs_type = parts[0], parts[1], parts[2]
+                if fs_type in VIRTUAL_FS or mount in seen_mounts:
+                    continue
+                if mount.startswith(("/proc", "/sys", "/dev", "/run")):
+                    continue
+                try:
+                    usage = shutil.disk_usage(mount)
+                except OSError:
+                    continue
+                if usage.total <= 0:
+                    continue
+                seen_mounts.add(mount)
+                used = usage.total - usage.free
+                disks.append(
+                    {
+                        "mount": mount,
+                        "fsType": fs_type,
+                        "device": device,
+                        "totalBytes": usage.total,
+                        "usedBytes": used,
+                        "availableBytes": usage.free,
+                        "usagePercent": round((used / usage.total) * 100.0, 1),
+                    }
+                )
+    except OSError:
+        pass
+
+    if not disks:
+        try:
+            usage = shutil.disk_usage("/")
+            used = usage.total - usage.free
+            disks.append(
+                {
+                    "mount": "/",
+                    "fsType": "unknown",
+                    "device": "/",
+                    "totalBytes": usage.total,
+                    "usedBytes": used,
+                    "availableBytes": usage.free,
+                    "usagePercent": round((used / usage.total) * 100.0, 1)
+                    if usage.total > 0
+                    else 0.0,
+                }
+            )
+        except OSError:
+            pass
+    return disks
+
+
+def _read_uptime_seconds() -> int:
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as f:
+            return int(float(f.read().split()[0]))
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def _primary_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "127.0.0.1"
+
+
+def list_os_users() -> list[dict[str, Any]]:
+    users: list[dict[str, Any]] = []
+    try:
+        with open("/etc/passwd", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split(":")
+                if len(parts) < 7:
+                    continue
+                username, _, uid_s, gid_s, _, home, shell = parts[:7]
+                try:
+                    uid = int(uid_s)
+                    gid = int(gid_s)
+                except ValueError:
+                    continue
+                if "nologin" in shell or shell.endswith("/false"):
+                    continue
+                is_sys = uid != 0 and uid < 1000
+                if is_sys:
+                    continue
+                users.append(
+                    {
+                        "username": username,
+                        "uid": uid,
+                        "gid": gid,
+                        "homeDir": home,
+                        "shell": shell,
+                        "isSystemAccount": is_sys,
+                    }
+                )
+    except OSError:
+        pass
+    return users
+
+
+def get_suggested_os_user() -> str:
+    for var in ("SUDO_USER", "USER", "LOGNAME"):
+        val = os.environ.get(var, "").strip()
+        if val and val != "root":
+            return val
+    return os.environ.get("USER", "admin") or "admin"
+
+
+class TelemetryCollector:
+    def __init__(self, fastapi_base_dir: str, file_browser_root: str, vault_base_dir: str) -> None:
+        self._prev_total: tuple[int, int] | None = None
+        self._prev_cores: list[tuple[int, int]] = []
+        self._history: deque[dict[str, Any]] = deque(maxlen=HISTORY_LIMIT)
+        self._latest: dict[str, Any] | None = None
+        self._battery_provider: Callable[[], dict[str, Any]] | None = None
+        self._cpu_model = _read_cpu_model()
+        self.encfs_path: str | None = None
+        self.fusermount_path: str | None = None
+        self.capabilities: dict[str, Any] = {
+            "pythonPath": sys.executable,
+            "pythonVersion": platform.python_version(),
+            "systemctlAvailable": False,
+            "pamtesterAvailable": False,
+            "libpamAvailable": False,
+            "shadowReadable": False,
+            "osAuthReady": False,
+            "encfsAvailable": False,
+            "fusermountAvailable": False,
+            "upscAvailable": False,
+            "apcaccessAvailable": False,
+            "powerprofilesctlAvailable": False,
+            "cpupowerAvailable": False,
+            "tunedAvailable": False,
+            "openvpnAvailable": False,
+            "easyrsaAvailable": False,
+            "fastapiBaseDir": fastapi_base_dir,
+            "fileBrowserRoot": file_browser_root,
+            "vaultBaseDir": vault_base_dir,
+        }
+
+    def set_battery_provider(self, provider: Callable[[], dict[str, Any]]) -> None:
+        self._battery_provider = provider
+
+    def init_capabilities(self) -> dict[str, Any]:
+        python_path = command_exists("python3") or sys.executable
+        python_ver = platform.python_version()
+        if python_path:
+            try:
+                proc = subprocess.run(
+                    [python_path, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    shell=False,
+                    check=False,
+                )
+                raw = (proc.stdout or proc.stderr).strip()
+                if raw:
+                    python_ver = raw.replace("Python ", "")
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        pamtester = command_exists("pamtester")
+        libpam = detect_libpam()
+        shadow = can_read_shadow()
+        self.encfs_path = command_exists("encfs")
+        self.fusermount_path = command_exists("fusermount3") or command_exists("fusermount")
+
+        self.capabilities.update(
+            {
+                "pythonPath": python_path,
+                "pythonVersion": python_ver,
+                "systemctlAvailable": command_exists("systemctl") is not None,
+                "pamtesterAvailable": pamtester is not None,
+                "libpamAvailable": libpam,
+                "shadowReadable": shadow,
+                "osAuthReady": bool(pamtester or (libpam and shadow)),
+                "encfsAvailable": self.encfs_path is not None,
+                "fusermountAvailable": self.fusermount_path is not None,
+                "upscAvailable": command_exists("upsc") is not None,
+                "apcaccessAvailable": command_exists("apcaccess") is not None,
+                "powerprofilesctlAvailable": command_exists("powerprofilesctl") is not None,
+                "cpupowerAvailable": command_exists("cpupower") is not None,
+                "tunedAvailable": command_exists("tuned-adm") is not None,
+                "openvpnAvailable": command_exists("openvpn") is not None,
+                "easyrsaAvailable": command_exists("easyrsa") is not None,
+            }
+        )
+        return self.capabilities
+
+    def get_capabilities(self) -> dict[str, Any]:
+        return self.capabilities
+
+    def sample(self) -> dict[str, Any]:
+        cur_total, cur_cores = _read_cpu_stat()
+        usage_percent = _cpu_delta_percent(self._prev_total, cur_total)
+        core_percents = [
+            _cpu_delta_percent(self._prev_cores[i] if i < len(self._prev_cores) else None, c)
+            for i, c in enumerate(cur_cores)
+        ]
+        self._prev_total = cur_total
+        self._prev_cores = cur_cores
+
+        try:
+            load1, load5, load15 = os.getloadavg()
+        except OSError:
+            load1 = load5 = load15 = 0.0
+
+        mem = _read_memory()
+        disks = _read_disks()
+        primary_disk = disks[0]["usagePercent"] if disks else 0.0
+        battery = (
+            self._battery_provider()
+            if self._battery_provider
+            else {
+                "detected": False,
+                "source": "none",
+                "deviceName": None,
+                "model": None,
+                "manufacturer": None,
+                "percent": None,
+                "state": "not_detected",
+                "acOnline": None,
+                "powerWatts": None,
+                "voltageVolts": None,
+                "estimatedMinutesLeft": None,
+                "cycleCount": None,
+                "technology": None,
+                "checkedAt": datetime.utcnow().isoformat() + "Z",
+            }
+        )
+
+        now_ms = int(time.time() * 1000)
+        label = datetime.now().strftime("%H:%M:%S")
+        point = {
+            "timestamp": now_ms,
+            "label": label,
+            "cpuPercent": usage_percent,
+            "memoryPercent": mem["usagePercent"],
+            "diskPercent": primary_disk,
+            "load1m": round(load1, 2),
+            "batteryPercent": battery.get("percent"),
+        }
+        self._history.append(point)
+
+        snapshot = {
+            "timestamp": now_ms,
+            "cpu": {
+                "usagePercent": usage_percent,
+                "cores": core_percents,
+                "model": self._cpu_model,
+                "coreCount": max(1, len(cur_cores) or os.cpu_count() or 1),
+                "loadAvg1m": round(load1, 2),
+                "loadAvg5m": round(load5, 2),
+                "loadAvg15m": round(load15, 2),
+            },
+            "memory": mem,
+            "disks": disks,
+            "primaryDiskPercent": primary_disk,
+            "battery": battery,
+            "host": {
+                "hostname": socket.gethostname(),
+                "platform": platform.system().lower(),
+                "release": platform.release(),
+                "arch": platform.machine(),
+                "uptimeSeconds": _read_uptime_seconds(),
+                "nodeVersion": f"Python {platform.python_version()} (FastAPI)",
+                "pythonVersion": self.capabilities["pythonVersion"],
+                "pythonPath": self.capabilities["pythonPath"],
+                "systemctlAvailable": self.capabilities["systemctlAvailable"],
+                "pamtesterAvailable": self.capabilities["pamtesterAvailable"],
+                "fastapiBaseDir": self.capabilities["fastapiBaseDir"],
+                "primaryIp": _primary_ip(),
+            },
+            "history": list(self._history),
+        }
+        self._latest = snapshot
+        return snapshot
+
+    def get_latest(self) -> dict[str, Any]:
+        if self._latest is None:
+            return self.sample()
+        return self._latest

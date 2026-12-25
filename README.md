@@ -1,11 +1,246 @@
-<div align="center">
+# Ánodo
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Panel web de administración y monitoreo para servidores Linux, diseñado como aplicación web progresiva (PWA) adaptable a escritorio y móvil, con backend en **FastAPI + SQLite3** (y entorno alternativo en Node.js 22), control de acceso por roles y soporte bilingüe (español e inglés) configurable por usuario.
 
-  <h1>Built with AI Studio</h2>
+---
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+## Características principales
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+- **Telemetría en tiempo real (`/ws`)**: supervisión continua de CPU, memoria RAM, uso de disco, carga del sistema, red y procesos mediante WebSocket.
+- **Detección condicional de batería y UPS**: las tarjetas de energía y las estadísticas de descarga solo se muestran en el resumen cuando el equipo dispone de una batería (`/sys/class/power_supply`) o un UPS (NUT) detectado.
+- **Gestión de energía y apagado controlado**: cambio de perfiles de energía (`ahorro`, `equilibrado`, `rendimiento`), configuración del umbral crítico de batería para apagado automático y envío de notificación previa por Telegram.
+- **Control de servicios y FastAPI**: monitoreo y control de unidades `systemd`, comprobación TCP y gestión completa de aplicaciones FastAPI con creación/mantenimiento de entornos virtuales (`venv`).
+- **Visor de archivos integrado**:
+  - Navegación en lista o cuadrícula, búsqueda, breadcrumbs, creación de carpetas, renombrado y eliminación.
+  - Editor de texto y código con detección automática de lenguaje de programación, resaltado de sintaxis, numeración de líneas y atajo `Ctrl+S` / `Cmd+S`.
+  - Visualizador de imágenes con ajuste a pantalla / tamaño real y reproductor de video con streaming autenticado mediante tickets temporales.
+  - Menú contextual con botón derecho del ratón (abrir, editar código, descargar, copiar ruta, renombrar y eliminar).
+  - Barra de acceso rápido para abrir y cerrar los baúles cifrados del usuario activo.
+- **Baúles cifrados privados (EncFS)**: cada usuario registra y gestiona sus propios baúles cifrados; ningún otro usuario puede verlos, abrirlos ni explorarlos desde Ánodo. La contraseña se envía únicamente por `stdin` y no se almacena.
+- **OpenVPN**: administración de usuarios VPN, generación/descarga de perfiles `.ovpn`, revocación de certificados y monitoreo de sesiones activas en tiempo real.
+- **Alertas y bot interactivo de Telegram**: avisos ante eventos críticos (incluyendo apagado del equipo) y control remoto del servidor mediante comandos autorizados.
+- **Autenticación y control de acceso (RBAC)**: integración nativa con Linux PAM (`/etc/pam.d/anodo`), contraseñas locales cifradas con `scrypt`, permisos granulares por usuario y auditoría de eventos.
+- **Internacionalización (ES / EN)**: interfaz completa en español e inglés configurable desde **Parámetros de usuario** o por un administrador en el módulo **Accesos**, guardada en SQLite3 por cuenta.
+- **PWA lista para móvil**: manifest web, service worker con caché del shell de la interfaz y botón de instalación directa desde navegadores compatibles (requiere HTTPS en producción).
 
-</div>
+---
+
+## Arquitectura
+
+| Capa | Tecnología | Ubicación |
+| --- | --- | --- |
+| Interfaz web (PWA) | React, Vite, Tailwind CSS, TypeScript | `src/`, `public/` |
+| Backend principal | FastAPI, Uvicorn, Python 3 | `backend/` |
+| Backend alternativo | Node.js 22, Express, `tsx`, `node:sqlite` | `server.ts`, `server/` |
+| Persistencia | SQLite3 en modo WAL | `.anodo/anodo.db` |
+| Instalación y actualización | Bash + `systemd` | `install.sh` |
+
+Ambos backends comparten la misma estructura de base de datos SQLite3 (`.anodo/anodo.db`), incluyendo métricas históricas, registro de eventos, usuarios, preferencias de idioma, aplicaciones FastAPI, reglas de energía, baúles cifrados y configuración de Telegram.
+
+---
+
+## Requisitos del sistema
+
+- Servidor Linux basado en **Ubuntu / Debian** o **RHEL / CentOS / Rocky / Fedora**.
+- Permisos de superusuario (`root` / `sudo`) para instalación de paquetes, servicio `systemd`, PAM y gestión de energía/OpenVPN.
+- **Python 3.10+** con `venv` y `pip`.
+- **Node.js 20+** (el instalador instala Node.js 22 LTS automáticamente si la versión es inferior).
+- Utilidades del sistema: `git`, `curl`, `ca-certificates`, `pamtester`, `libpam0g`, `encfs`, `fuse3`.
+- Opcional según módulos usados: `openvpn` + `easy-rsa` (VPN), `nut` (UPS), `power-profiles-daemon` o `cpufreq` (perfiles de energía).
+
+---
+
+## Instalación rápida con `install.sh`
+
+El script `install.sh` prepara las dependencias del sistema, crea los directorios protegidos, configura PAM (`/etc/pam.d/anodo`), genera el archivo `.env`, compila el frontend e instala el servicio `systemd` (`anodo.service`).
+
+```bash
+chmod +x install.sh
+sudo ./install.sh
+```
+
+### Opciones disponibles
+
+| Opción | Descripción | Valor por defecto |
+| --- | --- | --- |
+| `--dir <ruta>` | Directorio de instalación | `/opt/anodo` |
+| `--port <puerto>` | Puerto HTTP de escucha | `3000` |
+| `--admin <usuario>` | Usuario administrador inicial | — |
+| `--runtime fastapi\|node` | Motor de ejecución del backend | `fastapi` |
+| `--repo <url>` | URL del repositorio Git para actualizaciones | — |
+| `--branch <rama>` | Rama Git a seguir | rama actual |
+| `--check-update` | Verifica si hay commits nuevos en Git (`exit 10` si hay cambios, `exit 0` si está al día) | — |
+| `--update` | Descarga cambios (`git pull --ff-only`), reinstala dependencias si cambiaron, recompila, reinicia y verifica `/api/auth/status` | — |
+| `--auto-update` | Instala y activa `anodo-update.timer` (revisión automática cada 15 min) | — |
+| `--uninstall` | Detiene y elimina los servicios `systemd` creados por Ánodo | — |
+
+### Ejemplos de uso
+
+```bash
+# Instalación con FastAPI en ruta y puerto personalizados
+sudo ./install.sh --dir /opt/anodo --port 3000 --runtime fastapi --admin admin
+
+# Instalación con repositorio Git y actualización automática cada 15 minutos
+sudo ./install.sh --repo https://github.com/tu-usuario/anodo.git --branch main --auto-update
+
+# Comprobar manualmente si hay actualizaciones disponibles
+sudo ./install.sh --check-update
+
+# Aplicar actualizaciones, recompilar y reiniciar el servicio
+sudo ./install.sh --update
+
+# Desinstalar los servicios systemd
+sudo ./install.sh --uninstall
+```
+
+---
+
+## Instalación manual
+
+### 1. Compilar el frontend
+
+```bash
+npm install
+npm run build
+```
+
+### 2. Iniciar con el backend principal (FastAPI)
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r backend/requirements.txt
+chmod +x start_fastapi.sh
+./start_fastapi.sh
+```
+
+También puede ejecutarse directamente con Uvicorn:
+
+```bash
+.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 3000
+```
+
+### 3. Iniciar con el runtime alternativo (Node.js 22)
+
+```bash
+node --import tsx server.ts
+```
+
+---
+
+## Variables de entorno (`.env`)
+
+`install.sh` crea `${INSTALL_DIR}/.env` con permisos `600`. Variables principales:
+
+```env
+NODE_ENV=production
+PORT=3000
+SESSION_SECRET=cadena_aleatoria_segura
+ANODO_DB_PATH=/opt/anodo/.anodo/anodo.db
+AUTH_MODE=pam
+PAM_SERVICE=anodo
+INITIAL_SUPERADMIN=admin
+FASTAPI_BASE_DIR=/opt/anodo/fastapi_apps
+FILE_BROWSER_ROOT=/opt/anodo
+VAULT_BASE_DIR=/opt/anodo/baules_cifrados
+NUT_UPS_NAME=
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+```
+
+> Puedes configurar o actualizar el token y el chat autorizado de Telegram directamente desde la interfaz web una vez iniciada la sesión.
+
+---
+
+## Proxy inverso con Nginx (HTTPS + WebSocket)
+
+Para instalar la PWA en teléfonos y proteger las credenciales PAM, publica Ánodo detrás de HTTPS con soporte para WebSocket en `/ws`:
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name panel.tu-dominio.com;
+
+    ssl_certificate     /etc/letsencrypt/live/panel.tu-dominio.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/panel.tu-dominio.com/privkey.pem;
+
+    client_max_body_size 100M;
+
+    location /ws {
+        proxy_pass http://127.0.0.1:3000/ws;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 3600s;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+---
+
+## Comandos del bot de Telegram
+
+Solo responde a mensajes enviados desde el `TELEGRAM_CHAT_ID` autorizado.
+
+| Comando | Descripción |
+| --- | --- |
+| `/estado` | Muestra uso de CPU, RAM, disco y estado de batería/AC |
+| `/energia` | Indica el perfil de energía actual y el umbral de apagado |
+| `/perfil <ahorro\|equilibrado\|rendimiento>` | Cambia el perfil de energía del servidor |
+| `/servicios` | Lista el estado de los servicios supervisados |
+| `/reiniciar <id_o_unidad>` | Reinicia un servicio específico |
+| `/fastapi` | Lista las aplicaciones FastAPI registradas y su estado |
+| `/openvpn` | Muestra el estado de OpenVPN y los clientes conectados |
+| `/apagar confirmar` | Envía una orden de apagado controlado al servidor |
+| `/ayuda` | Muestra la lista de comandos disponibles |
+
+*Nota*: en el runtime alternativo de Node.js también están disponibles `/restartapi <id>` y `/baules`.
+
+---
+
+## Idioma por usuario (i18n)
+
+- El selector rápido **ES / EN** está disponible en la pantalla de acceso (guardado en el navegador hasta iniciar sesión).
+- Una vez autenticado, cada usuario puede cambiar su idioma desde **Parámetros de usuario**; la preferencia se persiste en la columna `language` de la tabla `admins` en SQLite3 mediante `PUT /api/auth/preferences`.
+- Los administradores también pueden definir o cambiar el idioma de cualquier cuenta desde el módulo **Accesos** (`PUT /api/users/:username`).
+
+---
+
+## Seguridad
+
+- **Autenticación PAM**: usa la configuración dedicada `/etc/pam.d/anodo` (`chmod 644`). Las cuentas locales usan hash `scrypt`.
+- **Autorización por roles (RBAC)**: cada módulo y acción sensible valida los permisos de la sesión en el backend.
+- **Protección de archivos y baúles**: validación estricta de rutas dentro de `FILE_BROWSER_ROOT`, acceso a baúles aislado por propietario y contraseña enviada exclusivamente por `stdin` a `encfs`.
+- **Ejecución segura de comandos**: los subprocesos del sistema se ejecutan con argumentos parametrizados sin invocación de shell (`shell=False` / `execFile`).
+- **Archivos sensibles restringidos**: `.env` y la base de datos SQLite3 en `.anodo/anodo.db` se mantienen con permisos `600` y el directorio `.anodo` con `700`.
+- **Streaming multimedia con tickets**: los videos se reproducen mediante tickets temporales firmados y de corto alcance en lugar de exponer el token principal en la URL.
+- **Consultas SQL parametrizadas**: todas las lecturas y escrituras en SQLite3 usan parámetros enlazados.
+
+---
+
+## Solución de problemas
+
+- **El servicio no inicia**: revisa el registro con `sudo journalctl -u anodo -n 100 --no-pager` y comprueba que el puerto configurado en `.env` no esté ocupado.
+- **Error de autenticación PAM**: verifica que `/etc/pam.d/anodo` exista y que `pamtester` esté instalado en el sistema.
+- **No aparecen tarjetas de energía**: Ánodo oculta las tarjetas de batería/UPS cuando `/sys/class/power_supply` no reporta batería ni hay un dispositivo NUT configurado en `NUT_UPS_NAME`.
+- **No se pueden abrir baúles EncFS**: confirma que `encfs` y `fuse3` estén instalados y que el usuario del servicio tenga acceso a `/dev/fuse`.
+- **La actualización automática no se ejecuta**: comprueba el estado del temporizador con `systemctl status anodo-update.timer` y sus registros con `journalctl -u anodo-update.service -n 50`.
+- **El botón de instalar PWA no aparece en móvil**: accede al panel mediante un certificado HTTPS válido; los navegadores móviles restringen la instalación de PWAs a contextos seguros.
+
+---
+
+## Licencia
+
+Distribuido para administración privada e interna de servidores. Ajusta los términos de licencia según las políticas de tu organización.
