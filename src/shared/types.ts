@@ -62,6 +62,7 @@ export interface AuthSessionUser {
   fileSortBy: FileSortBy;
   fileSortDir: FileSortDir;
   showHiddenFiles: boolean;
+  telegramUsername: string;
 }
 
 export interface AuthStatusResponse {
@@ -270,13 +271,25 @@ export interface TelegramRules {
   enableCommands: boolean;
 }
 
+export interface TelegramAuthorizedUserView {
+  username: string;
+  displayName: string;
+  roleName: string;
+  accountEnabled: boolean;
+  telegramUsername: string;
+  enabledInTelegram: boolean;
+  linked: boolean;
+}
+
 export interface TelegramConfigView {
   enabled: boolean;
   tokenConfigured: boolean;
   tokenMasked: string | null;
-  chatIdConfigured: boolean;
-  chatIdMasked: string | null;
   envOverride: boolean;
+  enabledUsers: string[];
+  authorizedUsers: TelegramAuthorizedUserView[];
+  linkedCount: number;
+  enabledUserCount: number;
   rules: TelegramRules;
   lastSentAt: string | null;
   lastStatus: string | null;

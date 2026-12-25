@@ -92,6 +92,8 @@ def emit_event(evt: dict[str, Any]) -> None:
 
 
 telegram = TelegramNotifier(store, emit_event)
+for _env_admin in INITIAL_SUPERADMINS:
+    telegram.register_known_env_user(_env_admin)
 battery_monitor = BatteryMonitor(store, telegram, emit_event)
 power_manager = PowerManager(store, battery_monitor, telegram, emit_event)
 openvpn_manager = OpenVpnManager(store, emit_event)
@@ -128,6 +130,7 @@ def _resolve_session_user(token: str | None) -> dict[str, Any] | None:
     if not payload:
         return None
     if payload.get("authSource") == "env":
+        telegram.register_known_env_user(payload["sub"])
         super_role = store.find_role("superadmin")
         file_prefs = store.get_user_file_prefs(payload["sub"])
         return {
@@ -138,6 +141,7 @@ def _resolve_session_user(token: str | None) -> dict[str, Any] | None:
             "permissions": super_role["permissions"] if super_role else list(ALL_PERMISSIONS),
             "authSource": "env",
             "language": store.get_user_language_override(payload["sub"]),
+            "telegramUsername": store.get_user_telegram_username(payload["sub"]),
             **file_prefs,
         }
     admin = store.find_admin(payload["sub"])
@@ -155,6 +159,7 @@ def _resolve_session_user(token: str | None) -> dict[str, Any] | None:
         "permissions": role["permissions"],
         "authSource": admin["authSource"],
         "language": "en" if admin.get("language") == "en" else "es",
+        "telegramUsername": store.get_user_telegram_username(admin["username"]),
         **file_prefs,
     }
 
@@ -528,7 +533,8 @@ async def update_auth_preferences(
     has_sort_by = "fileSortBy" in body
     has_sort_dir = "fileSortDir" in body
     has_hidden = "showHiddenFiles" in body
-    if not (has_lang or has_sort_by or has_sort_dir or has_hidden):
+    has_tg_user = "telegramUsername" in body
+    if not (has_lang or has_sort_by or has_sort_dir or has_hidden or has_tg_user):
         raise HTTPException(status_code=400, detail="No se proporcionaron preferencias válidas.")
 
     if has_lang:
@@ -552,6 +558,16 @@ async def update_auth_preferences(
         if has_hidden and not isinstance(body.get("showHiddenFiles"), bool):
             raise HTTPException(status_code=400, detail="Valor inválido para showHiddenFiles.")
         store.set_user_file_prefs(user["username"], body)
+
+    if has_tg_user:
+        raw_tg = body.get("telegramUsername")
+        if not isinstance(raw_tg, str):
+            raise HTTPException(status_code=400, detail="Nombre de usuario de Telegram inválido.")
+        try:
+            store.set_user_telegram_username(user["username"], raw_tg)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        telegram.restart_polling()
 
     token = extract_bearer_token(authorization)
     return {"user": _resolve_session_user(token)}
@@ -689,7 +705,16 @@ def get_telegram(_user: dict[str, Any] = Depends(require_permission("metrics:rea
 @app.put("/api/telegram")
 async def put_telegram(request: Request, user: dict[str, Any] = Depends(require_permission("telegram:manage"))):
     view = telegram.update_config(await request.json())
-    emit_event(store.add_event("info", "telegram", user["username"], user["roleName"], "Configuración de Telegram actualizada", ""))
+    emit_event(
+        store.add_event(
+            "info",
+            "telegram",
+            user["username"],
+            user["roleName"],
+            "Configuración de Telegram actualizada",
+            f"Alertas {'activadas' if view['enabled'] else 'desactivadas'} · Usuarios {view['enabledUserCount']}",
+        )
+    )
     return {"config": view}
 
 
@@ -799,6 +824,8 @@ def delete_user(username: str, user: dict[str, Any] = Depends(require_permission
     if admin["roleId"] == "superadmin" and store.count_enabled_superadmins() <= 1:
         raise HTTPException(status_code=400, detail="No puedes eliminar el último Superadministrador.")
     store.delete_admin(username)
+    store.remove_user_telegram_data(username)
+    telegram.restart_polling()
     emit_event(store.add_event("warning", "usuarios", user["username"], user["roleName"], f"Administrador eliminado: {username}", ""))
     return {"admins": store.list_admins(), "roles": store.list_roles()}
 

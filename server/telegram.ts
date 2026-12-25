@@ -1,11 +1,12 @@
 import type {
   ServerEvent,
+  TelegramAuthorizedUserView,
   TelegramConfigView,
   TelegramRules,
   TelemetrySnapshot,
 } from '../src/shared/types.ts';
-import { maskSecret, timingSafeStringEqual } from './security.ts';
-import type { StateStore } from './store.ts';
+import { maskSecret } from './security.ts';
+import { normalizeTelegramUsername, type StateStore } from './store.ts';
 
 export type TelegramCommandHandler = (
   command: string,
@@ -16,11 +17,17 @@ export type TelegramCommandHandler = (
 interface TelegramUpdate {
   update_id: number;
   message?: {
-    chat?: { id?: number | string };
+    chat?: { id?: number | string; type?: string };
     from?: { username?: string; first_name?: string };
     text?: string;
     date?: number;
   };
+}
+
+interface AuthorizedRecipient {
+  panelUsername: string;
+  telegramUsername: string;
+  chatId: string;
 }
 
 export class TelegramNotifier {
@@ -35,6 +42,7 @@ export class TelegramNotifier {
   private lastUpdateId = 0;
   private offsetInitialized = false;
   private commandsStatus: string | null = 'En espera de configuración';
+  private knownEnvUsers = new Set<string>();
 
   constructor(store: StateStore, onEvent: (evt: ServerEvent) => void) {
     this.store = store;
@@ -45,33 +53,84 @@ export class TelegramNotifier {
     this.commandHandler = handler;
   }
 
+  registerKnownEnvUser(username: string): void {
+    const clean = (username || '').trim();
+    if (clean) this.knownEnvUsers.add(clean);
+  }
+
   private getEffectiveCredentials(): {
     token: string;
-    chatId: string;
     envOverride: boolean;
   } {
     const envToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-    const envChatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
     const stored = this.store.getData().telegram;
-    if (envToken && envChatId) {
-      return { token: envToken, chatId: envChatId, envOverride: true };
+    if (envToken) {
+      return { token: envToken, envOverride: true };
     }
     return {
       token: stored.botToken.trim(),
-      chatId: stored.chatId.trim(),
       envOverride: false,
     };
+  }
+
+  private buildAuthorizedUsersView(): TelegramAuthorizedUserView[] {
+    const data = this.store.getData();
+    const tg = data.telegram;
+    const enabledSet = new Set(tg.enabledUsers || []);
+    const linkedMap = tg.linkedChatIds || {};
+    const seen = new Set<string>();
+    const list: TelegramAuthorizedUserView[] = [];
+
+    for (const admin of data.admins) {
+      seen.add(admin.username);
+      const role = data.roles.find((r) => r.id === admin.roleId);
+      const tgUser = this.store.getUserTelegramUsername(admin.username);
+      list.push({
+        username: admin.username,
+        displayName: admin.displayName || admin.username,
+        roleName: role?.name || admin.roleId,
+        accountEnabled: Boolean(admin.enabled),
+        telegramUsername: tgUser,
+        enabledInTelegram: enabledSet.has(admin.username),
+        linked: Boolean(tgUser && linkedMap[tgUser]),
+      });
+    }
+
+    const superRole = data.roles.find((r) => r.id === 'superadmin');
+    for (const envUser of this.knownEnvUsers) {
+      if (seen.has(envUser)) continue;
+      seen.add(envUser);
+      const tgUser = this.store.getUserTelegramUsername(envUser);
+      list.push({
+        username: envUser,
+        displayName: envUser,
+        roleName: superRole?.name || 'Superadministrador',
+        accountEnabled: true,
+        telegramUsername: tgUser,
+        enabledInTelegram: enabledSet.has(envUser),
+        linked: Boolean(tgUser && linkedMap[tgUser]),
+      });
+    }
+
+    return list.sort((a, b) => a.username.localeCompare(b.username, 'es'));
+  }
+
+  private getAuthorizedRecipients(): AuthorizedRecipient[] {
+    const linkedMap = this.store.getData().telegram.linkedChatIds || {};
+    return this.buildAuthorizedUsersView()
+      .filter((u) => u.accountEnabled && u.enabledInTelegram && u.telegramUsername.length > 0)
+      .map((u) => ({
+        panelUsername: u.username,
+        telegramUsername: u.telegramUsername,
+        chatId: linkedMap[u.telegramUsername] || '',
+      }));
   }
 
   private isCommandsActive(): boolean {
     const stored = this.store.getData().telegram;
     const creds = this.getEffectiveCredentials();
-    return Boolean(
-      stored.enabled &&
-        stored.rules.enableCommands &&
-        creds.token.length > 0 &&
-        creds.chatId.length > 0
-    );
+    const hasRecipients = this.getAuthorizedRecipients().length > 0;
+    return Boolean(stored.enabled && stored.rules.enableCommands && creds.token.length > 0 && hasRecipients);
   }
 
   startPolling(): void {
@@ -102,16 +161,23 @@ export class TelegramNotifier {
       return;
     }
 
-    if (!this.isCommandsActive() || !this.commandHandler) {
-      this.commandsStatus = this.store.getData().telegram.rules.enableCommands
-        ? 'En pausa (activa Telegram y configura token/Chat ID)'
-        : 'Comandos desactivados por el administrador';
+    const stored = this.store.getData().telegram;
+    const { token } = this.getEffectiveCredentials();
+    const recipients = this.getAuthorizedRecipients();
+
+    if (!stored.enabled || !stored.rules.enableCommands || !token || recipients.length === 0 || !this.commandHandler) {
+      if (!stored.rules.enableCommands) {
+        this.commandsStatus = 'Comandos desactivados por el administrador';
+      } else if (!stored.enabled || !token) {
+        this.commandsStatus = 'En pausa (activa Telegram y configura el token del bot)';
+      } else {
+        this.commandsStatus = 'En pausa (habilita al menos un usuario con @usuario de Telegram)';
+      }
       this.offsetInitialized = false;
       this.scheduleNextPoll(5000);
       return;
     }
 
-    const { token, chatId: authorizedChatId } = this.getEffectiveCredentials();
     this.pollingInFlight = true;
 
     try {
@@ -140,7 +206,11 @@ export class TelegramNotifier {
         return;
       }
 
-      this.commandsStatus = 'Escuchando comandos del chat autorizado';
+      const linkedCount = recipients.filter((r) => Boolean(r.chatId)).length;
+      this.commandsStatus =
+        linkedCount > 0
+          ? `Escuchando comandos (${linkedCount}/${recipients.length} usuario(s) vinculados)`
+          : `Esperando /start de ${recipients.length} usuario(s) habilitado(s)`;
 
       if (!this.offsetInitialized) {
         if (body.result.length > 0) {
@@ -151,42 +221,88 @@ export class TelegramNotifier {
         return;
       }
 
+      const currentRecipients = this.getAuthorizedRecipients();
+
       for (const update of body.result) {
         if (update.update_id > this.lastUpdateId) {
           this.lastUpdateId = update.update_id;
         }
         const msg = update.message;
+        const chatType = msg?.chat?.type || '';
+        const incomingChatId = String(msg?.chat?.id ?? '').trim();
+        const fromUsername = normalizeTelegramUsername(msg?.from?.username || '');
         const text = (msg?.text || '').trim();
-        const incomingChatId = String(msg?.chat?.id ?? '');
-        if (!text.startsWith('/') || !incomingChatId) continue;
 
-        // Strict authorization check: only the configured Chat ID may run commands
-        if (!timingSafeStringEqual(incomingChatId, authorizedChatId)) {
-          const lastWarn = this.cooldowns.get(`tg_unauth_${incomingChatId}`) || 0;
-          if (Date.now() - lastWarn > 5 * 60_000) {
-            this.cooldowns.set(`tg_unauth_${incomingChatId}`, Date.now());
-            const evt = this.store.addEvent(
-              'warning',
-              'seguridad',
-              msg?.from?.username || `chat:${incomingChatId}`,
-              'Telegram',
-              'Comando Telegram no autorizado bloqueado',
-              `Se ignoró un comando proveniente de un Chat ID distinto al autorizado.`
-            );
-            this.onEvent(evt);
+        if (!incomingChatId || chatType !== 'private') continue;
+
+        // Match strictly against enabled + active panel users by normalized Telegram @username
+        const matched = fromUsername
+          ? currentRecipients.filter((r) => r.telegramUsername === fromUsername)
+          : [];
+
+        if (matched.length === 0) {
+          if (text.startsWith('/')) {
+            const warnKey = `tg_unauth_${fromUsername || incomingChatId}`;
+            const lastWarn = this.cooldowns.get(warnKey) || 0;
+            if (Date.now() - lastWarn > 5 * 60_000) {
+              this.cooldowns.set(warnKey, Date.now());
+              const evt = this.store.addEvent(
+                'warning',
+                'seguridad',
+                fromUsername ? `@${fromUsername}` : 'telegram-desconocido',
+                'Telegram',
+                'Comando Telegram no autorizado bloqueado',
+                'El usuario de Telegram no está habilitado o no coincide con ningún perfil activo.'
+              );
+              this.onEvent(evt);
+            }
           }
           continue;
         }
+
+        // Auto-link / refresh chat_id for the authorized Telegram username
+        if (!stored.linkedChatIds || typeof stored.linkedChatIds !== 'object') {
+          stored.linkedChatIds = {};
+        }
+        if (stored.linkedChatIds[fromUsername] !== incomingChatId) {
+          stored.linkedChatIds[fromUsername] = incomingChatId;
+          this.store.save();
+          const evt = this.store.addEvent(
+            'info',
+            'telegram',
+            matched[0].panelUsername,
+            'Bot Telegram',
+            `Usuario de Telegram vinculado: @${fromUsername}`,
+            `Chat privado enlazado para alertas y comandos.`
+          );
+          this.onEvent(evt);
+        }
+
+        if (!text.startsWith('/')) continue;
 
         const spaceIdx = text.indexOf(' ');
         const rawCmd = (spaceIdx === -1 ? text : text.slice(0, spaceIdx)).toLowerCase();
         const command = rawCmd.split('@')[0];
         const args = spaceIdx === -1 ? '' : text.slice(spaceIdx + 1).trim();
 
+        if (command === '/start') {
+          const welcome = [
+            `✅ Vinculado correctamente a Ánodo.`,
+            `Cuenta: ${matched[0].panelUsername} (@${fromUsername})`,
+            `Envía /ayuda para ver los comandos disponibles.`,
+          ].join('\n');
+          await this.sendMessage(welcome, {
+            force: true,
+            targetChatId: incomingChatId,
+            actor: 'telegram-bot',
+          });
+          continue;
+        }
+
         const evt = this.store.addEvent(
           'info',
           'telegram',
-          msg?.from?.username || 'telegram-admin',
+          `${matched[0].panelUsername} (@${fromUsername})`,
           'Bot Telegram',
           `Comando recibido: ${command}`,
           args ? `Parámetros: ${args.slice(0, 80)}` : 'Sin parámetros'
@@ -196,12 +312,17 @@ export class TelegramNotifier {
         try {
           const reply = await this.commandHandler(command, args, incomingChatId);
           if (reply) {
-            await this.sendMessage(reply, { force: true, actor: 'telegram-bot' });
+            await this.sendMessage(reply, {
+              force: true,
+              targetChatId: incomingChatId,
+              actor: 'telegram-bot',
+            });
           }
         } catch (err) {
           const errText = err instanceof Error ? err.message : 'Error ejecutando comando.';
           await this.sendMessage(`⚠️ Error ejecutando ${command}: ${errText}`, {
             force: true,
+            targetChatId: incomingChatId,
             actor: 'telegram-bot',
           });
         }
@@ -219,13 +340,18 @@ export class TelegramNotifier {
   getConfigView(): TelegramConfigView {
     const stored = this.store.getData().telegram;
     const effective = this.getEffectiveCredentials();
+    const authorizedUsers = this.buildAuthorizedUsersView();
+    const enabledUsersList = authorizedUsers.filter((u) => u.enabledInTelegram && u.accountEnabled);
+    const linkedCount = enabledUsersList.filter((u) => u.telegramUsername && u.linked).length;
     return {
       enabled: stored.enabled,
       tokenConfigured: effective.token.length > 0,
       tokenMasked: maskSecret(effective.token),
-      chatIdConfigured: effective.chatId.length > 0,
-      chatIdMasked: maskSecret(effective.chatId),
       envOverride: effective.envOverride,
+      enabledUsers: [...(stored.enabledUsers || [])],
+      authorizedUsers,
+      linkedCount,
+      enabledUserCount: enabledUsersList.length,
       rules: {
         ...stored.rules,
         enableCommands: stored.rules.enableCommands !== false,
@@ -240,7 +366,7 @@ export class TelegramNotifier {
   updateConfig(patch: {
     enabled?: boolean;
     botToken?: string;
-    chatId?: string;
+    enabledUsers?: string[];
     rules?: Partial<TelegramRules>;
   }): TelegramConfigView {
     const tg = this.store.getData().telegram;
@@ -249,8 +375,17 @@ export class TelegramNotifier {
       tg.botToken = patch.botToken.trim();
       this.offsetInitialized = false;
     }
-    if (typeof patch.chatId === 'string' && patch.chatId.trim().length > 0) {
-      tg.chatId = patch.chatId.trim();
+    if (Array.isArray(patch.enabledUsers)) {
+      const allowedUsernames = new Set(this.buildAuthorizedUsersView().map((u) => u.username));
+      const cleanList = Array.from(
+        new Set(
+          patch.enabledUsers
+            .filter((u): u is string => typeof u === 'string')
+            .map((u) => u.trim())
+            .filter((u) => u.length > 0 && allowedUsernames.has(u))
+        )
+      );
+      tg.enabledUsers = cleanList;
       this.offsetInitialized = false;
     }
     if (patch.rules) {
@@ -311,21 +446,70 @@ export class TelegramNotifier {
     return this.getConfigView();
   }
 
+  private async postTelegramText(
+    token: string,
+    chatId: string,
+    text: string
+  ): Promise<{ ok: boolean; errorText?: string }> {
+    const url = `https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        disable_web_page_preview: true,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    const body = (await response.json().catch(() => ({}))) as {
+      ok?: boolean;
+      description?: string;
+    };
+
+    if (!response.ok || !body.ok) {
+      return { ok: false, errorText: body.description || `HTTP ${response.status}` };
+    }
+    return { ok: true };
+  }
+
   async sendMessage(
     text: string,
-    options?: { cooldownKey?: string; force?: boolean; actor?: string }
+    options?: { cooldownKey?: string; force?: boolean; actor?: string; targetChatId?: string }
   ): Promise<{ ok: boolean; statusText: string }> {
     const stored = this.store.getData().telegram;
     if (!options?.force && !stored.enabled) {
       return { ok: false, statusText: 'Alertas de Telegram desactivadas.' };
     }
 
-    const { token, chatId } = this.getEffectiveCredentials();
-    if (!token || !chatId) {
-      const msg = 'Falta configurar el token del bot o el Chat ID de Telegram.';
+    const { token } = this.getEffectiveCredentials();
+    if (!token) {
+      const msg = 'Falta configurar el token del bot de Telegram.';
       stored.lastStatus = msg;
       this.store.save();
       return { ok: false, statusText: msg };
+    }
+
+    let targets: string[];
+    if (options?.targetChatId) {
+      targets = [options.targetChatId];
+    } else {
+      const recipients = this.getAuthorizedRecipients();
+      if (recipients.length === 0) {
+        const msg = 'No hay usuarios habilitados con nombre de usuario de Telegram configurado.';
+        stored.lastStatus = msg;
+        this.store.save();
+        return { ok: false, statusText: msg };
+      }
+      targets = Array.from(new Set(recipients.map((r) => r.chatId).filter(Boolean)));
+      if (targets.length === 0) {
+        const msg =
+          'Ningún usuario habilitado ha enviado /start al bot todavía. Abre el bot en Telegram y envía /start desde tu cuenta.';
+        stored.lastStatus = msg;
+        this.store.save();
+        return { ok: false, statusText: msg };
+      }
     }
 
     if (options?.cooldownKey && !options.force) {
@@ -337,30 +521,21 @@ export class TelegramNotifier {
       this.cooldowns.set(options.cooldownKey, Date.now());
     }
 
+    let sentOk = 0;
+    let lastError = '';
     try {
-      // Strictly fixed Telegram API origin (no SSRF risk).
-      const url = `https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`;
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text,
-          disable_web_page_preview: true,
-        }),
-        signal: AbortSignal.timeout(8000),
-      });
+      for (const chatId of targets) {
+        const res = await this.postTelegramText(token, chatId, text);
+        if (res.ok) {
+          sentOk += 1;
+        } else {
+          lastError = res.errorText || 'Error desconocido';
+        }
+      }
 
-      const body = (await response.json().catch(() => ({}))) as {
-        ok?: boolean;
-        description?: string;
-      };
-
-      const nowIso = new Date().toISOString();
-      stored.lastSentAt = nowIso;
-
-      if (!response.ok || !body.ok) {
-        const statusText = `Error de Telegram: ${body.description || `HTTP ${response.status}`}`;
+      stored.lastSentAt = new Date().toISOString();
+      if (sentOk === 0) {
+        const statusText = `Error de Telegram: ${lastError || 'No se pudo enviar'}`;
         stored.lastStatus = statusText;
         this.store.save();
         const evt = this.store.addEvent(
@@ -375,8 +550,13 @@ export class TelegramNotifier {
         return { ok: false, statusText };
       }
 
-      stored.lastStatus = 'Enviado correctamente';
+      const statusText =
+        sentOk === targets.length
+          ? `Enviado correctamente a ${sentOk} usuario(s).`
+          : `Enviado a ${sentOk}/${targets.length} usuario(s).`;
+      stored.lastStatus = statusText;
       this.store.save();
+
       if (options?.actor !== 'telegram-bot') {
         const evt = this.store.addEvent(
           'info',
@@ -384,11 +564,11 @@ export class TelegramNotifier {
           options?.actor || 'sistema',
           'Alerta',
           'Alerta enviada por Telegram',
-          text.split('\n')[0].slice(0, 140)
+          `${text.split('\n')[0].slice(0, 110)} · ${sentOk} destino(s)`
         );
         this.onEvent(evt);
       }
-      return { ok: true, statusText: 'Mensaje enviado correctamente.' };
+      return { ok: true, statusText };
     } catch (error) {
       const msg =
         error instanceof Error

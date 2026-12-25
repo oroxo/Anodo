@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Globe, User, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Globe, Send, User, X } from 'lucide-react';
 import type { AppLanguage, AuthSessionUser } from '../shared/types.ts';
 import { useI18n } from '../i18n/I18nContext.tsx';
 import { SUPPORTED_LANGUAGES } from '../i18n/translations.ts';
@@ -14,6 +14,12 @@ interface UserSettingsModalProps {
   onNotify: (message: string, tone?: 'info' | 'error') => void;
 }
 
+const TELEGRAM_USERNAME_RE = /^[a-z][a-z0-9_]{4,31}$/;
+
+function normalizeTgUsername(raw: string): string {
+  return raw.trim().replace(/^@+/, '').toLowerCase();
+}
+
 export function UserSettingsModal({
   open,
   onClose,
@@ -24,6 +30,16 @@ export function UserSettingsModal({
 }: UserSettingsModalProps) {
   const { lang, dict, setLang, fmt } = useI18n();
   const [saving, setSaving] = useState(false);
+  const [tgUsername, setTgUsername] = useState(user.telegramUsername || '');
+  const [savingTg, setSavingTg] = useState(false);
+  const [tgError, setTgError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setTgUsername(user.telegramUsername || '');
+      setTgError(null);
+    }
+  }, [open, user.telegramUsername]);
 
   if (!open) return null;
 
@@ -52,6 +68,41 @@ export function UserSettingsModal({
       setSaving(false);
     }
   }
+
+  async function saveTelegramUsername(rawValue: string) {
+    const normalized = normalizeTgUsername(rawValue);
+    if (normalized && !TELEGRAM_USERNAME_RE.test(normalized)) {
+      setTgError(dict.settings.telegramInvalid);
+      return;
+    }
+    setTgError(null);
+    setSavingTg(true);
+    try {
+      const res = await apiFetch<{ user: AuthSessionUser }>('/api/auth/preferences', {
+        method: 'PUT',
+        token,
+        body: { telegramUsername: normalized },
+      });
+      onUserUpdated(res.user);
+      setTgUsername(res.user.telegramUsername || '');
+      window.dispatchEvent(new CustomEvent('anodo:preferences-updated'));
+      onNotify(
+        normalized
+          ? fmt(dict.settings.telegramSavedToast, { username: normalized })
+          : dict.settings.telegramClearedToast,
+        'info'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : dict.settings.saveError;
+      setTgError(msg);
+      onNotify(msg, 'error');
+    } finally {
+      setSavingTg(false);
+    }
+  }
+
+  const normalizedDraft = normalizeTgUsername(tgUsername);
+  const tgChanged = normalizedDraft !== (user.telegramUsername || '');
 
   const authLabel =
     user.authSource === 'pam'
@@ -108,6 +159,71 @@ export function UserSettingsModal({
             <div className="text-[#5EEAD4] mt-0.5">{authLabel}</div>
           </div>
         </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void saveTelegramUsername(tgUsername);
+          }}
+          className="space-y-2.5"
+        >
+          <div className="flex items-center gap-2 text-xs font-medium text-[#C7D2E0]">
+            <Send className="w-3.5 h-3.5 text-[#14B8A6]" />
+            <label htmlFor="settings-telegram-username">
+              {dict.settings.telegramUsernameLabel}
+            </label>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1">
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm font-mono text-[#7C8BA1]"
+              >
+                @
+              </span>
+              <input
+                id="settings-telegram-username"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                disabled={savingTg}
+                value={tgUsername}
+                onChange={(e) => {
+                  setTgUsername(e.target.value);
+                  if (tgError) setTgError(null);
+                }}
+                placeholder={dict.settings.telegramUsernamePlaceholder}
+                className="w-full pl-7 pr-3 py-2 text-sm font-mono rounded-lg bg-[#0D1117] border border-slate-700/70 text-white placeholder:text-[#5C697C] disabled:opacity-60 focus:outline-none focus:border-[#14B8A6]"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={savingTg || !tgChanged}
+              className="px-3.5 py-2 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-45 transition-colors whitespace-nowrap"
+            >
+              {savingTg ? dict.common.saving : dict.settings.telegramSaveBtn}
+            </button>
+            {user.telegramUsername && (
+              <button
+                type="button"
+                disabled={savingTg}
+                onClick={() => void saveTelegramUsername('')}
+                className="px-2.5 py-2 text-xs rounded-lg border border-slate-700/70 text-[#94A3B8] hover:text-white hover:border-slate-500 disabled:opacity-45 transition-colors whitespace-nowrap"
+              >
+                {dict.settings.telegramClearBtn}
+              </button>
+            )}
+          </div>
+
+          {tgError ? (
+            <p className="text-[11px] text-[#FCA5A5] leading-relaxed">{tgError}</p>
+          ) : (
+            <p className="text-[11px] text-[#7C8BA1] leading-relaxed">
+              {dict.settings.telegramUsernameHint}
+            </p>
+          )}
+        </form>
 
         <div className="space-y-2.5">
           <div className="flex items-center gap-2 text-xs font-medium text-[#C7D2E0]">

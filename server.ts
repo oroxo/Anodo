@@ -102,6 +102,9 @@ function emitEvent(evt: ServerEvent): void {
 }
 
 const telegram = new TelegramNotifier(store, emitEvent);
+for (const envAdmin of INITIAL_SUPERADMINS) {
+  telegram.registerKnownEnvUser(envAdmin);
+}
 const batteryMonitor = new BatteryMonitor(store, telegram, emitEvent);
 const powerManager = new PowerManager(store, batteryMonitor, telegram, emitEvent);
 const openVpnManager = new OpenVpnManager(store, emitEvent);
@@ -279,6 +282,7 @@ function resolveSessionUser(token: string | null): AuthSessionUser | null {
   if (!payload) return null;
 
   if (payload.authSource === 'env') {
+    telegram.registerKnownEnvUser(payload.sub);
     const superRole = store.findRole('superadmin');
     const filePrefs = store.getUserFilePrefs(payload.sub);
     return {
@@ -289,6 +293,7 @@ function resolveSessionUser(token: string | null): AuthSessionUser | null {
       permissions: superRole?.permissions || ALL_PERMISSIONS,
       authSource: 'env',
       language: store.getUserLanguageOverride(payload.sub),
+      telegramUsername: store.getUserTelegramUsername(payload.sub),
       ...filePrefs,
     };
   }
@@ -307,6 +312,7 @@ function resolveSessionUser(token: string | null): AuthSessionUser | null {
     permissions: role.permissions,
     authSource: admin.authSource,
     language: admin.language === 'en' ? 'en' : 'es',
+    telegramUsername: store.getUserTelegramUsername(admin.username),
     ...filePrefs,
   };
 }
@@ -673,8 +679,9 @@ async function startServer(): Promise<void> {
     const hasSortBy = 'fileSortBy' in body;
     const hasSortDir = 'fileSortDir' in body;
     const hasHidden = 'showHiddenFiles' in body;
+    const hasTelegramUsername = 'telegramUsername' in body;
 
-    if (!hasLang && !hasSortBy && !hasSortDir && !hasHidden) {
+    if (!hasLang && !hasSortBy && !hasSortDir && !hasHidden && !hasTelegramUsername) {
       res.status(400).json({ error: 'No se proporcionaron preferencias válidas.' });
       return;
     }
@@ -723,6 +730,21 @@ async function startServer(): Promise<void> {
         fileSortDir: hasSortDir ? (body.fileSortDir as 'asc' | 'desc') : undefined,
         showHiddenFiles: hasHidden ? (body.showHiddenFiles as boolean) : undefined,
       });
+    }
+
+    if (hasTelegramUsername) {
+      if (typeof body.telegramUsername !== 'string') {
+        res.status(400).json({ error: 'Nombre de usuario de Telegram inválido.' });
+        return;
+      }
+      try {
+        store.setUserTelegramUsername(authUser.username, body.telegramUsername);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Nombre de usuario de Telegram inválido.',
+        });
+        return;
+      }
     }
 
     const token = extractBearerToken(req.header('authorization'));
@@ -953,7 +975,7 @@ async function startServer(): Promise<void> {
       req.authUser!.username,
       req.authUser!.roleName,
       'Reglas de alerta Telegram actualizadas',
-      `Alertas ${config.enabled ? 'activadas' : 'desactivadas'} · CPU ${config.rules.cpuThresholdPercent}% · RAM ${config.rules.memoryThresholdPercent}% · Disco ${config.rules.diskThresholdPercent}%`
+      `Alertas ${config.enabled ? 'activadas' : 'desactivadas'} · Usuarios ${config.enabledUserCount} · CPU ${config.rules.cpuThresholdPercent}% · RAM ${config.rules.memoryThresholdPercent}% · Disco ${config.rules.diskThresholdPercent}%`
     );
     emitEvent(evt);
     res.json({ config });
@@ -1125,6 +1147,7 @@ async function startServer(): Promise<void> {
       return;
     }
     admins.splice(idx, 1);
+    store.removeUserTelegramData(username);
     store.save();
     const evt = store.addEvent(
       'warning',

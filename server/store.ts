@@ -17,6 +17,14 @@ import type {
 } from '../src/shared/types.ts';
 import { ALL_PERMISSIONS, generateId } from './security.ts';
 
+export function normalizeTelegramUsername(raw: string): string {
+  return (raw || '').trim().replace(/^@+/, '').toLowerCase();
+}
+
+export function isValidTelegramUsername(username: string): boolean {
+  return /^[a-z][a-z0-9_]{4,31}$/.test(username);
+}
+
 export interface StoredAdmin extends AdminAccount {
   passwordHash: string | null;
 }
@@ -67,6 +75,8 @@ export interface StoredTelegramConfig {
   enabled: boolean;
   botToken: string;
   chatId: string;
+  enabledUsers: string[];
+  linkedChatIds: Record<string, string>;
   rules: TelegramRules;
   lastSentAt: string | null;
   lastStatus: string | null;
@@ -204,6 +214,8 @@ function createDefaultState(): PersistedState {
       enabled: false,
       botToken: '',
       chatId: '',
+      enabledUsers: [],
+      linkedChatIds: {},
       rules: {
         cpuThresholdPercent: 85,
         cpuSustainedSamples: 3,
@@ -538,6 +550,13 @@ export class StateStore {
         telegram: {
           ...fallback.telegram,
           ...(parsed.telegram || {}),
+          enabledUsers: Array.isArray(parsed.telegram?.enabledUsers)
+            ? parsed.telegram.enabledUsers.filter((u): u is string => typeof u === 'string')
+            : [],
+          linkedChatIds:
+            parsed.telegram?.linkedChatIds && typeof parsed.telegram.linkedChatIds === 'object'
+              ? parsed.telegram.linkedChatIds
+              : {},
           rules: {
             ...fallback.telegram.rules,
             ...(parsed.telegram?.rules || {}),
@@ -791,6 +810,17 @@ export class StateStore {
     const telegram: StoredTelegramConfig = {
       ...fallback.telegram,
       ...parsedTg,
+      enabledUsers: Array.isArray(parsedTg.enabledUsers)
+        ? parsedTg.enabledUsers.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+        : [],
+      linkedChatIds:
+        parsedTg.linkedChatIds && typeof parsedTg.linkedChatIds === 'object'
+          ? Object.fromEntries(
+              Object.entries(parsedTg.linkedChatIds)
+                .filter(([k, v]) => typeof k === 'string' && typeof v === 'string' && v.trim().length > 0)
+                .map(([k, v]) => [normalizeTelegramUsername(k), v.trim()])
+            )
+          : {},
       rules: {
         ...fallback.telegram.rules,
         ...(parsedTg.rules || {}),
@@ -1277,6 +1307,74 @@ export class StateStore {
       )
       .run(`user_file_prefs:${username}`, JSON.stringify(next));
     return next;
+  }
+
+  getUserTelegramUsername(username: string): string {
+    const row = this.db
+      .prepare('SELECT value_json FROM settings WHERE key = ?')
+      .get(`user_telegram_username:${username}`) as { value_json: string } | undefined;
+    if (!row) return '';
+    const raw = safeParseJson<unknown>(row.value_json, '');
+    return typeof raw === 'string' ? normalizeTelegramUsername(raw) : '';
+  }
+
+  setUserTelegramUsername(username: string, rawTgUsername: string): string {
+    const previous = this.getUserTelegramUsername(username);
+    const next = normalizeTelegramUsername(rawTgUsername);
+    if (next && !isValidTelegramUsername(next)) {
+      throw new Error(
+        'Nombre de usuario de Telegram inválido (5-32 caracteres, inicia con letra, solo letras, números y _).'
+      );
+    }
+    if (next) {
+      this.db
+        .prepare(
+          `INSERT INTO settings (key, value_json) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`
+        )
+        .run(`user_telegram_username:${username}`, JSON.stringify(next));
+    } else {
+      this.db
+        .prepare('DELETE FROM settings WHERE key = ?')
+        .run(`user_telegram_username:${username}`);
+    }
+
+    if (previous && previous !== next) {
+      const stillUsed = this.isTelegramUsernameInUse(previous);
+      const tg = this.getData().telegram;
+      if (!stillUsed && tg.linkedChatIds?.[previous]) {
+        delete tg.linkedChatIds[previous];
+        this.save();
+      }
+    }
+    return next;
+  }
+
+  isTelegramUsernameInUse(tgUsername: string): boolean {
+    const target = normalizeTelegramUsername(tgUsername);
+    if (!target) return false;
+    const rows = this.db
+      .prepare("SELECT key, value_json FROM settings WHERE key LIKE 'user_telegram_username:%'")
+      .all() as { key: string; value_json: string }[];
+    return rows.some((r) => normalizeTelegramUsername(String(safeParseJson(r.value_json, ''))) === target);
+  }
+
+  removeUserTelegramData(username: string): void {
+    const prev = this.getUserTelegramUsername(username);
+    this.db
+      .prepare('DELETE FROM settings WHERE key = ?')
+      .run(`user_telegram_username:${username}`);
+    const tg = this.getData().telegram;
+    let changed = false;
+    if (tg.enabledUsers.includes(username)) {
+      tg.enabledUsers = tg.enabledUsers.filter((u) => u !== username);
+      changed = true;
+    }
+    if (prev && !this.isTelegramUsernameInUse(prev) && tg.linkedChatIds?.[prev]) {
+      delete tg.linkedChatIds[prev];
+      changed = true;
+    }
+    if (changed) this.save();
   }
 
   getPublicFastApiInstance(

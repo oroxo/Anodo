@@ -260,11 +260,23 @@ def default_services() -> list[dict[str, Any]]:
     ]
 
 
+def normalize_telegram_username(raw: str) -> str:
+    return (raw or "").strip().lstrip("@").lower()
+
+
+def is_valid_telegram_username(username: str) -> bool:
+    import re
+
+    return bool(re.fullmatch(r"[a-z][a-z0-9_]{4,31}", username))
+
+
 def default_telegram() -> dict[str, Any]:
     return {
         "enabled": False,
         "botToken": "",
         "chatId": "",
+        "enabledUsers": [],
+        "linkedChatIds": {},
         "rules": {
             "cpuThresholdPercent": 85,
             "cpuSustainedSamples": 3,
@@ -795,6 +807,64 @@ class SQLiteStore:
         self.set_setting(f"user_file_prefs:{username}", current)
         return current
 
+    def get_user_telegram_username(self, username: str) -> str:
+        raw = self.get_setting(f"user_telegram_username:{username}", "")
+        return normalize_telegram_username(raw) if isinstance(raw, str) else ""
+
+    def is_telegram_username_in_use(self, tg_username: str) -> bool:
+        target = normalize_telegram_username(tg_username)
+        if not target:
+            return False
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT value_json FROM settings WHERE key LIKE 'user_telegram_username:%'"
+            ).fetchall()
+        for row in rows:
+            val = _safe_json(row["value_json"], "")
+            if isinstance(val, str) and normalize_telegram_username(val) == target:
+                return True
+        return False
+
+    def set_user_telegram_username(self, username: str, raw_tg_username: str) -> str:
+        previous = self.get_user_telegram_username(username)
+        normalized = normalize_telegram_username(raw_tg_username)
+        if normalized and not is_valid_telegram_username(normalized):
+            raise ValueError(
+                "Nombre de usuario de Telegram inválido (5-32 caracteres, inicia con letra, solo letras, números y _)."
+            )
+        if normalized:
+            self.set_setting(f"user_telegram_username:{username}", normalized)
+        else:
+            with self._lock, self.conn:
+                self.conn.execute(
+                    "DELETE FROM settings WHERE key = ?",
+                    (f"user_telegram_username:{username}",),
+                )
+        if previous and previous != normalized and not self.is_telegram_username_in_use(previous):
+            tg = self.get_telegram()
+            if previous in tg["linkedChatIds"]:
+                tg["linkedChatIds"].pop(previous, None)
+                self.set_telegram(tg)
+        return normalized
+
+    def remove_user_telegram_data(self, username: str) -> None:
+        previous = self.get_user_telegram_username(username)
+        with self._lock, self.conn:
+            self.conn.execute(
+                "DELETE FROM settings WHERE key = ?",
+                (f"user_telegram_username:{username}",),
+            )
+        tg = self.get_telegram()
+        changed = False
+        if username in tg["enabledUsers"]:
+            tg["enabledUsers"] = [u for u in tg["enabledUsers"] if u != username]
+            changed = True
+        if previous and not self.is_telegram_username_in_use(previous) and previous in tg["linkedChatIds"]:
+            tg["linkedChatIds"].pop(previous, None)
+            changed = True
+        if changed:
+            self.set_telegram(tg)
+
     def delete_admin(self, username: str) -> bool:
         with self._lock, self.conn:
             cur = self.conn.execute("DELETE FROM admins WHERE username = ?", (username,))
@@ -1072,7 +1142,15 @@ class SQLiteStore:
         base = default_telegram()
         stored = self.get_setting("telegram", {})
         if isinstance(stored, dict):
-            base.update({k: v for k, v in stored.items() if k != "rules"})
+            base.update({k: v for k, v in stored.items() if k not in ("rules", "enabledUsers", "linkedChatIds")})
+            if isinstance(stored.get("enabledUsers"), list):
+                base["enabledUsers"] = [str(u) for u in stored["enabledUsers"] if isinstance(u, str) and u.strip()]
+            if isinstance(stored.get("linkedChatIds"), dict):
+                base["linkedChatIds"] = {
+                    normalize_telegram_username(str(k)): str(v).strip()
+                    for k, v in stored["linkedChatIds"].items()
+                    if isinstance(k, str) and str(v).strip()
+                }
             if isinstance(stored.get("rules"), dict):
                 base["rules"].update(stored["rules"])
         return base
