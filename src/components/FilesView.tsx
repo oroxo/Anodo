@@ -2,10 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
+  ChevronLeft,
+  ChevronRight,
   Code2,
   Copy,
   Download,
   Eye,
+  FileArchive,
   FileCode2,
   FileText,
   Film,
@@ -18,8 +21,8 @@ import {
   Lock,
   LockOpen,
   Maximize2,
-  Minimize2,
   MoreVertical,
+  PackageOpen,
   Pencil,
   RefreshCw,
   Save,
@@ -41,6 +44,7 @@ import { formatBytes, formatDateTime } from '../lib/format.ts';
 import { renderHighlightedCode } from '../lib/highlight.tsx';
 import { useI18n } from '../i18n/I18nContext.tsx';
 import { FileSortMenu } from './FileSortMenu.tsx';
+import { ImageLightbox } from './ImageLightbox.tsx';
 
 interface FilesViewProps {
   token: string;
@@ -52,15 +56,37 @@ interface FilesViewProps {
   onNotify: (message: string, tone?: 'info' | 'error') => void;
 }
 
+type ArchiveFormat = 'zip' | 'tar' | 'tar.gz';
+
 type ViewerState =
   | { kind: 'text'; data: FilePreviewResponse }
   | { kind: 'image'; entry: FileEntry; objectUrl: string }
-  | { kind: 'video'; entry: FileEntry; streamUrl: string };
+  | { kind: 'video'; entry: FileEntry; streamUrl: string }
+  | { kind: 'archive'; entry: FileEntry };
+
+const ARCHIVE_EXTS = ['.tar.gz', '.tgz', '.tar.bz2', '.tbz2', '.tar.xz', '.txz', '.tar', '.zip'];
+
+function isArchiveEntry(entry: FileEntry): boolean {
+  if (entry.isDir) return false;
+  if (entry.mediaKind === 'archive') return true;
+  const low = entry.name.toLowerCase();
+  return ARCHIVE_EXTS.some((ext) => low.endsWith(ext));
+}
+
+function getArchiveLabel(entry: FileEntry): string {
+  if (entry.archiveFormat) return entry.archiveFormat.toUpperCase();
+  const low = entry.name.toLowerCase();
+  for (const ext of ARCHIVE_EXTS) {
+    if (low.endsWith(ext)) return ext.slice(1).toUpperCase();
+  }
+  return 'ARCHIVE';
+}
 
 function renderEntryIcon(entry: FileEntry, sizeClass = 'w-4 h-4') {
   if (entry.isDir) return <Folder className={`${sizeClass} text-[#14B8A6] shrink-0`} />;
   if (entry.mediaKind === 'image') return <ImageIcon className={`${sizeClass} text-[#60A5FA] shrink-0`} />;
   if (entry.mediaKind === 'video') return <Film className={`${sizeClass} text-[#C084FC] shrink-0`} />;
+  if (isArchiveEntry(entry)) return <FileArchive className={`${sizeClass} text-[#F59E0B] shrink-0`} />;
   if (
     entry.language &&
     entry.language !== 'Texto plano' &&
@@ -101,7 +127,14 @@ export function FilesView({
   const [editMode, setEditMode] = useState(false);
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
-  const [imageZoomed, setImageZoomed] = useState(false);
+  const [imageFullscreen, setImageFullscreen] = useState(false);
+
+  // Multi-selection & archive operations
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
+  const [compressTargets, setCompressTargets] = useState<FileEntry[] | null>(null);
+  const [compressName, setCompressName] = useState('');
+  const [compressFormat, setCompressFormat] = useState<ArchiveFormat>('zip');
+  const [archiving, setArchiving] = useState(false);
 
   const [showMkdir, setShowMkdir] = useState(false);
   const [folderName, setFolderName] = useState('');
@@ -119,6 +152,7 @@ export function FilesView({
   const [renameValue, setRenameValue] = useState('');
 
   const imageUrlRef = useRef<string | null>(null);
+  const mediaReqSeqRef = useRef(0);
   const gutterRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -126,6 +160,7 @@ export function FilesView({
   const viewerPanelRef = useRef<HTMLDivElement | null>(null);
 
   const clearViewer = useCallback(() => {
+    mediaReqSeqRef.current += 1;
     if (imageUrlRef.current) {
       URL.revokeObjectURL(imageUrlRef.current);
       imageUrlRef.current = null;
@@ -133,7 +168,7 @@ export function FilesView({
     setViewer(null);
     setEditMode(false);
     setDraft('');
-    setImageZoomed(false);
+    setImageFullscreen(false);
   }, []);
 
   useEffect(() => {
@@ -167,6 +202,7 @@ export function FilesView({
         setData(res);
         setCurrentPath(res.currentPath);
         setAddressInput(res.absolutePath || res.currentPath || '/');
+        setSelectedPaths(new Set());
       } catch (err) {
         onNotify(err instanceof Error ? err.message : dict.files.errReadDir, 'error');
       } finally {
@@ -364,81 +400,229 @@ export function FilesView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [editMode, viewer, saving, draft, handleSave]);
 
-  async function handleOpenFile(entry: FileEntry, startInEdit = false) {
-    if (entry.isDir) {
-      clearViewer();
-      navigateTo(entry.relativePath);
-      return;
-    }
+  const handleOpenFile = useCallback(
+    async (entry: FileEntry, startInEdit = false, preserveFullscreen = false) => {
+      if (entry.isDir) {
+        clearViewer();
+        navigateTo(entry.relativePath);
+        return;
+      }
 
-    if (entry.mediaKind === 'image') {
-      clearViewer();
-      setViewerLoading(true);
-      setOpenSeq((n) => n + 1);
-      try {
-        const response = await fetch(
-          `/api/files/download?path=${encodeURIComponent(entry.relativePath)}`,
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
-        if (!response.ok) {
-          const body = (await response.json().catch(() => ({}))) as { error?: string };
-          throw new Error(body.error || dict.files.errImage);
+      if (entry.mediaKind === 'image') {
+        const reqId = ++mediaReqSeqRef.current;
+        if (!preserveFullscreen) {
+          setImageFullscreen(false);
+          setOpenSeq((n) => n + 1);
         }
-        const blob = await response.blob();
-        const objectUrl = URL.createObjectURL(blob);
-        imageUrlRef.current = objectUrl;
-        setViewer({ kind: 'image', entry, objectUrl });
-      } catch (err) {
-        onNotify(err instanceof Error ? err.message : dict.files.errImage, 'error');
-      } finally {
-        setViewerLoading(false);
+        setEditMode(false);
+        setDraft('');
+        setViewerLoading(true);
+        try {
+          const response = await fetch(
+            `/api/files/download?path=${encodeURIComponent(entry.relativePath)}`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!response.ok) {
+            const body = (await response.json().catch(() => ({}))) as { error?: string };
+            throw new Error(body.error || dict.files.errImage);
+          }
+          const blob = await response.blob();
+          const objectUrl = URL.createObjectURL(blob);
+          if (reqId !== mediaReqSeqRef.current) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          if (imageUrlRef.current) {
+            URL.revokeObjectURL(imageUrlRef.current);
+          }
+          imageUrlRef.current = objectUrl;
+          setViewer({ kind: 'image', entry, objectUrl });
+        } catch (err) {
+          if (reqId === mediaReqSeqRef.current) {
+            onNotify(err instanceof Error ? err.message : dict.files.errImage, 'error');
+          }
+        } finally {
+          if (reqId === mediaReqSeqRef.current) {
+            setViewerLoading(false);
+          }
+        }
+        return;
       }
-      return;
-    }
 
-    if (entry.mediaKind === 'video') {
+      if (entry.mediaKind === 'video') {
+        const reqId = ++mediaReqSeqRef.current;
+        if (imageUrlRef.current) {
+          URL.revokeObjectURL(imageUrlRef.current);
+          imageUrlRef.current = null;
+        }
+        setImageFullscreen(false);
+        setEditMode(false);
+        setDraft('');
+        setViewerLoading(true);
+        if (!preserveFullscreen) {
+          setOpenSeq((n) => n + 1);
+        }
+        try {
+          const res = await apiFetch<{ ticket: string }>('/api/files/media-ticket', {
+            method: 'POST',
+            token,
+            body: { path: entry.relativePath },
+          });
+          if (reqId !== mediaReqSeqRef.current) return;
+          setViewer({
+            kind: 'video',
+            entry,
+            streamUrl: `/api/files/stream?ticket=${encodeURIComponent(res.ticket)}`,
+          });
+        } catch (err) {
+          if (reqId === mediaReqSeqRef.current) {
+            onNotify(err instanceof Error ? err.message : dict.files.errVideo, 'error');
+          }
+        } finally {
+          if (reqId === mediaReqSeqRef.current) {
+            setViewerLoading(false);
+          }
+        }
+        return;
+      }
+
+      if (isArchiveEntry(entry)) {
+        clearViewer();
+        setViewer({ kind: 'archive', entry });
+        setOpenSeq((n) => n + 1);
+        return;
+      }
+
+      if (!entry.previewable) {
+        onNotify(dict.files.binaryNotice, 'info');
+        return;
+      }
+
+      const reqId = ++mediaReqSeqRef.current;
       clearViewer();
+      mediaReqSeqRef.current = reqId;
       setViewerLoading(true);
       setOpenSeq((n) => n + 1);
       try {
-        const res = await apiFetch<{ ticket: string }>('/api/files/media-ticket', {
-          method: 'POST',
-          token,
-          body: { path: entry.relativePath },
-        });
-        setViewer({
-          kind: 'video',
-          entry,
-          streamUrl: `/api/files/stream?ticket=${encodeURIComponent(res.ticket)}`,
-        });
+        const res = await apiFetch<FilePreviewResponse>(
+          `/api/files/preview?path=${encodeURIComponent(entry.relativePath)}`,
+          { token }
+        );
+        if (reqId !== mediaReqSeqRef.current) return;
+        setViewer({ kind: 'text', data: res });
+        setDraft(res.content);
+        setEditMode(Boolean(startInEdit && canManage && res.editable));
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : dict.files.errVideo, 'error');
+        if (reqId === mediaReqSeqRef.current) {
+          onNotify(err instanceof Error ? err.message : dict.files.errPreview, 'error');
+        }
       } finally {
-        setViewerLoading(false);
+        if (reqId === mediaReqSeqRef.current) {
+          setViewerLoading(false);
+        }
       }
-      return;
-    }
+    },
+    [
+      clearViewer,
+      navigateTo,
+      token,
+      onNotify,
+      canManage,
+      dict.files.errImage,
+      dict.files.errVideo,
+      dict.files.binaryNotice,
+      dict.files.errPreview,
+    ]
+  );
 
-    if (!entry.previewable) {
-      onNotify(dict.files.binaryNotice, 'info');
-      return;
-    }
+  function toggleSelectPath(relPath: string) {
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(relPath)) next.delete(relPath);
+      else next.add(relPath);
+      return next;
+    });
+  }
 
-    clearViewer();
-    setViewerLoading(true);
-    setOpenSeq((n) => n + 1);
+  function openCompressForm(targets: FileEntry[]) {
+    if (!canManage || targets.length === 0) return;
+    const defaultName =
+      targets.length === 1
+        ? targets[0].name
+        : `${data?.currentPath.split('/').filter(Boolean).pop() || 'archivo'}`;
+    setCompressTargets(targets);
+    setCompressName(defaultName);
+    setCompressFormat('zip');
+    setShowMkdir(false);
+    setRenameTarget(null);
+  }
+
+  async function handleCompressSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!compressTargets || compressTargets.length === 0) return;
+    setArchiving(true);
     try {
-      const res = await apiFetch<FilePreviewResponse>(
-        `/api/files/preview?path=${encodeURIComponent(entry.relativePath)}`,
-        { token }
+      const res = await apiFetch<{
+        ok: boolean;
+        archive: { name: string; entryCount: number };
+        listing: FileListResponse;
+      }>('/api/files/compress', {
+        method: 'POST',
+        token,
+        body: {
+          paths: compressTargets.map((t) => t.relativePath),
+          format: compressFormat,
+          name: compressName.trim(),
+          destDir: currentPath,
+        },
+      });
+      setData(res.listing);
+      setCompressTargets(null);
+      setCompressName('');
+      setSelectedPaths(new Set());
+      onNotify(
+        fmt(dict.files.compressedToast, {
+          name: res.archive.name,
+          count: res.archive.entryCount,
+        }),
+        'info'
       );
-      setViewer({ kind: 'text', data: res });
-      setDraft(res.content);
-      setEditMode(Boolean(startInEdit && canManage && res.editable));
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : dict.files.errPreview, 'error');
+      onNotify(err instanceof Error ? err.message : dict.files.errCompress, 'error');
     } finally {
-      setViewerLoading(false);
+      setArchiving(false);
+    }
+  }
+
+  async function handleExtract(entry: FileEntry, createSubfolder: boolean) {
+    if (!canManage) return;
+    setArchiving(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        destination: string;
+        extractedCount: number;
+        listing: FileListResponse;
+      }>('/api/files/extract', {
+        method: 'POST',
+        token,
+        body: {
+          path: entry.relativePath,
+          createSubfolder,
+        },
+      });
+      setData(res.listing);
+      onNotify(
+        fmt(dict.files.extractedToast, {
+          count: res.extractedCount,
+          dest: res.destination,
+        }),
+        'info'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : dict.files.errExtract, 'error');
+    } finally {
+      setArchiving(false);
     }
   }
 
@@ -496,7 +680,7 @@ export function FilesView({
       });
       if (
         (viewer?.kind === 'text' && viewer.data.relativePath === entry.relativePath) ||
-        ((viewer?.kind === 'image' || viewer?.kind === 'video') &&
+        ((viewer?.kind === 'image' || viewer?.kind === 'video' || viewer?.kind === 'archive') &&
           viewer.entry.relativePath === entry.relativePath)
       ) {
         clearViewer();
@@ -603,6 +787,68 @@ export function FilesView({
     [data, filePrefs, search]
   );
 
+  const selectedEntries = useMemo(
+    () => filteredEntries.filter((e) => selectedPaths.has(e.relativePath)),
+    [filteredEntries, selectedPaths]
+  );
+
+  const allVisibleSelected =
+    filteredEntries.length > 0 && selectedEntries.length === filteredEntries.length;
+
+  function toggleSelectAll() {
+    if (allVisibleSelected) {
+      setSelectedPaths(new Set());
+    } else {
+      setSelectedPaths(new Set(filteredEntries.map((e) => e.relativePath)));
+    }
+  }
+
+  const mediaEntries = useMemo(
+    () =>
+      filteredEntries.filter(
+        (e) => !e.isDir && (e.mediaKind === 'image' || e.mediaKind === 'video')
+      ),
+    [filteredEntries]
+  );
+
+  const activeMediaEntry =
+    viewer?.kind === 'image' || viewer?.kind === 'video' ? viewer.entry : null;
+
+  const currentMediaIndex = useMemo(() => {
+    if (!activeMediaEntry) return -1;
+    return mediaEntries.findIndex((e) => e.relativePath === activeMediaEntry.relativePath);
+  }, [activeMediaEntry, mediaEntries]);
+
+  const canNavigateMedia = currentMediaIndex >= 0 && mediaEntries.length > 1;
+
+  const navigateMedia = useCallback(
+    (delta: number, preserveFullscreen = false) => {
+      if (mediaEntries.length < 2 || currentMediaIndex < 0) return;
+      const nextIdx = (currentMediaIndex + delta + mediaEntries.length) % mediaEntries.length;
+      const nextEntry = mediaEntries[nextIdx];
+      void handleOpenFile(nextEntry, false, preserveFullscreen && nextEntry.mediaKind === 'image');
+    },
+    [mediaEntries, currentMediaIndex, handleOpenFile]
+  );
+
+  // Keyboard navigation for inline media viewer (disabled while lightbox handles keys)
+  useEffect(() => {
+    if (!canNavigateMedia || imageFullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        navigateMedia(-1, false);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        navigateMedia(1, false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [canNavigateMedia, imageFullscreen, navigateMedia]);
+
   const isDirty = viewer?.kind === 'text' && draft !== viewer.data.content;
   const lineCount = useMemo(() => draft.split('\n').length, [draft]);
   const hasViewerPanel = Boolean(viewer || viewerLoading);
@@ -610,14 +856,14 @@ export function FilesView({
   const activeViewerName =
     viewer?.kind === 'text'
       ? viewer.data.name
-      : viewer?.kind === 'image' || viewer?.kind === 'video'
+      : viewer?.kind === 'image' || viewer?.kind === 'video' || viewer?.kind === 'archive'
         ? viewer.entry.name
         : dict.common.loading;
 
   const activeViewerRelPath =
     viewer?.kind === 'text'
       ? viewer.data.relativePath
-      : viewer?.kind === 'image' || viewer?.kind === 'video'
+      : viewer?.kind === 'image' || viewer?.kind === 'video' || viewer?.kind === 'archive'
         ? viewer.entry.relativePath
         : null;
 
@@ -825,6 +1071,62 @@ export function FilesView({
         </form>
       )}
 
+      {compressTargets && canManage && (
+        <form
+          onSubmit={handleCompressSubmit}
+          className="surface-card rounded-xl p-4 flex flex-wrap gap-3 items-end border-[#F59E0B]/40"
+        >
+          <div className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px]">
+            <label className="block text-xs text-[#8A96A8] mb-1.5">
+              {dict.files.compressTitle} ·{' '}
+              <span className="text-[#FBBF24]">
+                {fmt(dict.files.compressItemsHint, { count: compressTargets.length })}
+              </span>
+            </label>
+            <input
+              required
+              autoFocus
+              value={compressName}
+              onChange={(e) => setCompressName(e.target.value)}
+              placeholder={dict.files.archiveNamePlaceholder}
+              className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#F59E0B]"
+            />
+          </div>
+          <div className="w-full sm:w-36">
+            <label className="block text-xs text-[#8A96A8] mb-1.5">
+              {dict.files.archiveFormatLabel}
+            </label>
+            <select
+              value={compressFormat}
+              onChange={(e) => setCompressFormat(e.target.value as ArchiveFormat)}
+              className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#F59E0B]"
+            >
+              <option value="zip">.zip</option>
+              <option value="tar">.tar</option>
+              <option value="tar.gz">.tar.gz</option>
+            </select>
+          </div>
+          <button
+            type="submit"
+            disabled={archiving}
+            className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#F59E0B] text-[#1A1200] hover:bg-[#FBBF24] disabled:opacity-60 whitespace-nowrap"
+          >
+            <FileArchive className="w-3.5 h-3.5" />
+            {archiving ? dict.files.compressing : dict.files.compressBtn}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setCompressTargets(null);
+              setCompressName('');
+            }}
+            className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-700/70 text-[#CBD5E1] hover:text-white whitespace-nowrap"
+          >
+            {dict.common.cancel}
+          </button>
+        </form>
+      )}
+
       {showMkdir && canManage && (
         <form onSubmit={handleMkdir} className="surface-card rounded-xl p-4 flex flex-wrap gap-3 items-end">
           <div className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px]">
@@ -954,6 +1256,33 @@ export function FilesView({
         </div>
       </div>
 
+      {/* Multi-select action bar */}
+      {canManage && selectedEntries.length > 0 && (
+        <div className="surface-card rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 border-[#14B8A6]/40 bg-[#14B8A6]/8">
+          <div className="text-xs font-medium text-[#5EEAD4]">
+            {fmt(dict.files.selectedCount, { count: selectedEntries.length })}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={archiving}
+              onClick={() => openCompressForm(selectedEntries)}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-[#F59E0B]/15 border border-[#F59E0B]/45 text-[#FBBF24] hover:bg-[#F59E0B]/25 disabled:opacity-50 transition-colors"
+            >
+              <FileArchive className="w-3.5 h-3.5" />
+              {dict.files.compressSelected}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedPaths(new Set())}
+              className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700/70 text-[#CBD5E1] hover:text-white transition-colors"
+            >
+              {dict.files.clearSelection}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Responsive Layout */}
       <div className={`grid gap-5 ${hasViewerPanel ? 'grid-cols-1 xl:grid-cols-12' : 'grid-cols-1'}`}>
         <div
@@ -974,17 +1303,32 @@ export function FilesView({
             <div className="p-4 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
               {filteredEntries.map((entry) => {
                 const selected = activeViewerRelPath === entry.relativePath;
+                const isChecked = selectedPaths.has(entry.relativePath);
                 return (
-                  <button
+                  <div
                     key={entry.relativePath}
                     onClick={() => void handleOpenFile(entry)}
                     onContextMenu={(e) => openEntryContextMenu(e, entry)}
-                    className={`text-left p-3.5 rounded-lg border transition-colors flex flex-col gap-2 min-w-0 ${
-                      selected
+                    className={`group/card relative text-left p-3.5 rounded-lg border transition-colors flex flex-col gap-2 min-w-0 cursor-pointer ${
+                      selected || isChecked
                         ? 'bg-[#14B8A6]/12 border-[#14B8A6]/70'
                         : 'bg-[#0D1117] border-slate-800/80 hover:border-[#14B8A6]/45 hover:bg-[#141D2A]'
                     }`}
                   >
+                    {canManage && (
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() => toggleSelectPath(entry.relativePath)}
+                        onClick={(e) => e.stopPropagation()}
+                        aria-label={entry.name}
+                        className={`absolute top-2.5 right-2.5 w-3.5 h-3.5 accent-[#14B8A6] transition-opacity ${
+                          isChecked || selectedPaths.size > 0
+                            ? 'opacity-100'
+                            : 'opacity-0 group-hover/card:opacity-100'
+                        }`}
+                      />
+                    )}
                     {renderEntryIcon(entry, 'w-5 h-5')}
                     <div
                       className={`text-xs truncate w-full ${
@@ -996,13 +1340,15 @@ export function FilesView({
                     <div className="text-[11px] font-mono tabular-nums text-[#7C8BA1] truncate">
                       {entry.isDir
                         ? dict.files.folder
-                        : entry.language &&
-                            entry.language !== 'Texto plano' &&
-                            entry.language !== 'Plain text'
-                          ? `${entry.language} · ${formatBytes(entry.sizeBytes)}`
-                          : formatBytes(entry.sizeBytes)}
+                        : isArchiveEntry(entry)
+                          ? `${getArchiveLabel(entry)} · ${formatBytes(entry.sizeBytes)}`
+                          : entry.language &&
+                              entry.language !== 'Texto plano' &&
+                              entry.language !== 'Plain text'
+                            ? `${entry.language} · ${formatBytes(entry.sizeBytes)}`
+                            : formatBytes(entry.sizeBytes)}
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -1011,6 +1357,17 @@ export function FilesView({
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-slate-800/80 text-xs text-[#8A96A8] bg-[#0D1117]/60">
+                    {canManage && (
+                      <th className="w-9 pl-4 pr-1 py-2.5">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleSelected}
+                          onChange={toggleSelectAll}
+                          aria-label={dict.files.selectAll}
+                          className="w-3.5 h-3.5 accent-[#14B8A6] align-middle"
+                        />
+                      </th>
+                    )}
                     <th className="text-left font-medium px-4 py-2.5">{dict.files.colName}</th>
                     <th className="text-right font-medium px-3 py-2.5 hidden sm:table-cell">
                       {dict.files.colSize}
@@ -1031,18 +1388,36 @@ export function FilesView({
                 <tbody className="divide-y divide-slate-800/50">
                   {filteredEntries.map((entry) => {
                     const selected = activeViewerRelPath === entry.relativePath;
+                    const isChecked = selectedPaths.has(entry.relativePath);
+                    const archive = isArchiveEntry(entry);
                     return (
                       <tr
                         key={entry.relativePath}
                         onClick={() => void handleOpenFile(entry)}
                         onContextMenu={(e) => openEntryContextMenu(e, entry)}
-                        aria-selected={selected}
+                        aria-selected={selected || isChecked}
                         className={`group/row cursor-pointer transition-colors duration-150 ${
                           selected
                             ? 'bg-[#14B8A6]/16 hover:bg-[#14B8A6]/22'
-                            : 'hover:bg-[#1A2433]'
+                            : isChecked
+                              ? 'bg-[#14B8A6]/10 hover:bg-[#14B8A6]/16'
+                              : 'hover:bg-[#1A2433]'
                         }`}
                       >
+                        {canManage && (
+                          <td
+                            className="w-9 pl-4 pr-1 py-2.5"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleSelectPath(entry.relativePath)}
+                              aria-label={entry.name}
+                              className="w-3.5 h-3.5 accent-[#14B8A6] align-middle"
+                            />
+                          </td>
+                        )}
                         <td
                           className={`px-4 py-2.5 transition-shadow duration-150 ${
                             selected
@@ -1090,7 +1465,9 @@ export function FilesView({
                                   ? dict.files.image
                                   : entry.mediaKind === 'video'
                                     ? dict.files.video
-                                    : entry.language || dict.files.binary}
+                                    : archive
+                                      ? getArchiveLabel(entry)
+                                      : entry.language || dict.files.binary}
                             </td>
                             <td
                               className={`px-3 py-2.5 font-mono text-[11px] tabular-nums hidden lg:table-cell whitespace-nowrap ${
@@ -1106,6 +1483,21 @@ export function FilesView({
                           onClick={(e) => e.stopPropagation()}
                         >
                           <div className="flex items-center justify-end gap-1">
+                            {archive && canManage && (
+                              <button
+                                type="button"
+                                disabled={archiving}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleExtract(entry, false);
+                                }}
+                                title={dict.files.extractHere}
+                                aria-label={dict.files.extractHere}
+                                className="p-1.5 rounded-md text-[#FBBF24] hover:bg-[#F59E0B]/15 transition-colors disabled:opacity-40"
+                              >
+                                <PackageOpen className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             {!entry.isDir && (
                               <button
                                 type="button"
@@ -1168,6 +1560,11 @@ export function FilesView({
                   <span className="text-xs font-semibold text-white truncate">
                     {activeViewerName}
                   </span>
+                  {canNavigateMedia && (
+                    <span className="text-[11px] font-mono tabular-nums text-[#5EEAD4] bg-[#14B8A6]/15 border border-[#14B8A6]/30 px-1.5 py-0.5 rounded-full shrink-0">
+                      {currentMediaIndex + 1} / {mediaEntries.length}
+                    </span>
+                  )}
                   {isDirty && (
                     <span className="text-[11px] font-medium text-[#FBBF24] whitespace-nowrap">
                       {dict.files.unsaved}
@@ -1190,6 +1587,12 @@ export function FilesView({
                   {viewer?.kind === 'video' && (
                     <>
                       {dict.files.video} · {viewer.entry.mimeType || 'video'} ·{' '}
+                      {formatBytes(viewer.entry.sizeBytes)}
+                    </>
+                  )}
+                  {viewer?.kind === 'archive' && (
+                    <>
+                      {dict.files.archive} · {getArchiveLabel(viewer.entry)} ·{' '}
                       {formatBytes(viewer.entry.sizeBytes)}
                     </>
                   )}
@@ -1242,15 +1645,12 @@ export function FilesView({
 
                 {viewer?.kind === 'image' && (
                   <button
-                    onClick={() => setImageZoomed((z) => !z)}
+                    onClick={() => setImageFullscreen(true)}
                     className="p-1.5 rounded-md text-[#94A3B8] hover:text-white hover:bg-slate-800/70"
-                    title={imageZoomed ? dict.files.fitScreen : dict.files.actualSize}
+                    title={dict.files.fullscreen}
+                    aria-label={dict.files.fullscreen}
                   >
-                    {imageZoomed ? (
-                      <Minimize2 className="w-4 h-4" />
-                    ) : (
-                      <Maximize2 className="w-4 h-4" />
-                    )}
+                    <Maximize2 className="w-4 h-4" />
                   </button>
                 )}
 
@@ -1278,35 +1678,123 @@ export function FilesView({
               </div>
             </div>
 
-            <div className="flex-1 overflow-auto bg-[#070A0F]">
+            <div className="relative flex-1 overflow-auto bg-[#070A0F]">
               {viewerLoading ? (
                 <div className="p-6 text-xs text-[#8A96A8]">{dict.files.loadingContent}</div>
               ) : viewer?.kind === 'image' ? (
-                <div
-                  className={`min-h-[320px] p-4 flex ${
-                    imageZoomed ? 'overflow-auto items-start justify-start' : 'items-center justify-center'
-                  }`}
-                >
+                <div className="relative min-h-[320px] h-full p-4 flex items-center justify-center">
                   <img
                     src={viewer.objectUrl}
                     alt={viewer.entry.name}
                     referrerPolicy="no-referrer"
-                    className={
-                      imageZoomed
-                        ? 'max-w-none rounded'
-                        : 'max-h-[560px] max-w-full object-contain rounded'
-                    }
+                    onClick={() => setImageFullscreen(true)}
+                    title={dict.files.fullscreen}
+                    className="max-h-[560px] max-w-full object-contain rounded cursor-zoom-in"
                   />
+                  {canNavigateMedia && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => navigateMedia(-1, false)}
+                        title={dict.files.prevMedia}
+                        aria-label={dict.files.prevMedia}
+                        className="absolute left-3 top-1/2 -translate-y-1/2 p-2 rounded-full bg-[#0B0F17]/75 border border-slate-700/70 text-white hover:bg-[#14B8A6]/25 hover:border-[#14B8A6]/70 backdrop-blur-md transition-colors shadow-lg"
+                      >
+                        <ChevronLeft className="w-5 h-5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => navigateMedia(1, false)}
+                        title={dict.files.nextMedia}
+                        aria-label={dict.files.nextMedia}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 p-2 rounded-full bg-[#0B0F17]/75 border border-slate-700/70 text-white hover:bg-[#14B8A6]/25 hover:border-[#14B8A6]/70 backdrop-blur-md transition-colors shadow-lg"
+                      >
+                        <ChevronRight className="w-5 h-5" />
+                      </button>
+                    </>
+                  )}
                 </div>
               ) : viewer?.kind === 'video' ? (
-                <div className="min-h-[320px] p-4 flex items-center justify-center bg-black">
+                <div className="relative min-h-[320px] h-full p-4 flex items-center justify-center bg-black">
                   <video
+                    key={viewer.streamUrl}
                     controls
                     playsInline
                     preload="metadata"
                     src={viewer.streamUrl}
                     className="w-full max-h-[560px] rounded bg-black outline-none"
                   />
+                  {canNavigateMedia && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => navigateMedia(-1, false)}
+                        title={dict.files.prevMedia}
+                        aria-label={dict.files.prevMedia}
+                        className="absolute left-3 top-1/2 -translate-y-1/2 p-2 rounded-full bg-[#0B0F17]/75 border border-slate-700/70 text-white hover:bg-[#14B8A6]/25 hover:border-[#14B8A6]/70 backdrop-blur-md transition-colors shadow-lg z-10"
+                      >
+                        <ChevronLeft className="w-5 h-5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => navigateMedia(1, false)}
+                        title={dict.files.nextMedia}
+                        aria-label={dict.files.nextMedia}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 p-2 rounded-full bg-[#0B0F17]/75 border border-slate-700/70 text-white hover:bg-[#14B8A6]/25 hover:border-[#14B8A6]/70 backdrop-blur-md transition-colors shadow-lg z-10"
+                      >
+                        <ChevronRight className="w-5 h-5" />
+                      </button>
+                    </>
+                  )}
+                </div>
+              ) : viewer?.kind === 'archive' ? (
+                <div className="min-h-[320px] p-8 flex flex-col items-center justify-center text-center gap-4">
+                  <div className="w-14 h-14 rounded-2xl bg-[#F59E0B]/12 border border-[#F59E0B]/30 flex items-center justify-center">
+                    <FileArchive className="w-7 h-7 text-[#F59E0B]" />
+                  </div>
+                  <div className="space-y-1 max-w-md">
+                    <div className="text-sm font-semibold text-white break-all">
+                      {viewer.entry.name}
+                    </div>
+                    <div className="text-xs font-mono text-[#8A96A8]">
+                      {getArchiveLabel(viewer.entry)} · {formatBytes(viewer.entry.sizeBytes)}
+                    </div>
+                    <p className="text-xs text-[#7C8BA1] pt-1 leading-relaxed">
+                      {dict.files.archiveInfoHint}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                    {canManage && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={archiving}
+                          onClick={() => void handleExtract(viewer.entry, false)}
+                          className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60 transition-colors"
+                        >
+                          <PackageOpen className="w-4 h-4" />
+                          {archiving ? dict.files.extracting : dict.files.extractHere}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={archiving}
+                          onClick={() => void handleExtract(viewer.entry, true)}
+                          className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg border border-[#F59E0B]/45 bg-[#F59E0B]/12 text-[#FBBF24] hover:bg-[#F59E0B]/22 disabled:opacity-60 transition-colors"
+                        >
+                          <FolderPlus className="w-4 h-4" />
+                          {dict.files.extractToFolder}
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleDownload(viewer.entry)}
+                      className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg border border-slate-700/70 text-[#CBD5E1] hover:text-white transition-colors"
+                    >
+                      <Download className="w-4 h-4" />
+                      {dict.files.download}
+                    </button>
+                  </div>
                 </div>
               ) : viewer?.kind === 'text' ? (
                 editMode ? (
@@ -1473,6 +1961,56 @@ export function FilesView({
               {contextMenu.entry && (
                 <>
                   <div className="my-1 border-t border-slate-800/80" />
+                  {isArchiveEntry(contextMenu.entry) && (
+                    <>
+                      <button
+                        role="menuitem"
+                        disabled={archiving}
+                        onClick={() => {
+                          const target = contextMenu.entry!;
+                          setContextMenu(null);
+                          void handleExtract(target, false);
+                        }}
+                        className="w-full px-3 py-2 flex items-center gap-2 text-[#FBBF24] hover:bg-[#F59E0B]/12 text-left disabled:opacity-50"
+                      >
+                        <PackageOpen className="w-3.5 h-3.5" />
+                        <span>{dict.files.extractHere}</span>
+                      </button>
+                      <button
+                        role="menuitem"
+                        disabled={archiving}
+                        onClick={() => {
+                          const target = contextMenu.entry!;
+                          setContextMenu(null);
+                          void handleExtract(target, true);
+                        }}
+                        className="w-full px-3 py-2 flex items-center gap-2 text-[#E2E8F0] hover:bg-slate-800/70 hover:text-white text-left disabled:opacity-50"
+                      >
+                        <FolderPlus className="w-3.5 h-3.5 text-[#F59E0B]" />
+                        <span>{dict.files.extractToFolder}</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    role="menuitem"
+                    disabled={archiving}
+                    onClick={() => {
+                      const target = contextMenu.entry!;
+                      const multi =
+                        selectedEntries.length > 1 && selectedPaths.has(target.relativePath);
+                      setContextMenu(null);
+                      openCompressForm(multi ? selectedEntries : [target]);
+                    }}
+                    className="w-full px-3 py-2 flex items-center gap-2 text-[#E2E8F0] hover:bg-slate-800/70 hover:text-white text-left disabled:opacity-50"
+                  >
+                    <FileArchive className="w-3.5 h-3.5 text-[#F59E0B]" />
+                    <span>
+                      {selectedEntries.length > 1 &&
+                      selectedPaths.has(contextMenu.entry.relativePath)
+                        ? fmt(dict.files.ctxCompressSelected, { count: selectedEntries.length })
+                        : dict.files.ctxCompress}
+                    </span>
+                  </button>
                   <button
                     role="menuitem"
                     onClick={() => {
@@ -1503,6 +2041,22 @@ export function FilesView({
             </>
           )}
         </div>
+      )}
+
+      {/* Fullscreen Image Lightbox with Zoom & Pan */}
+      {imageFullscreen && viewer?.kind === 'image' && (
+        <ImageLightbox
+          src={viewer.objectUrl}
+          name={viewer.entry.name}
+          mimeType={viewer.entry.mimeType}
+          sizeBytes={viewer.entry.sizeBytes}
+          mediaIndex={currentMediaIndex >= 0 ? currentMediaIndex : 0}
+          mediaCount={mediaEntries.length > 0 ? mediaEntries.length : 1}
+          onPrev={() => navigateMedia(-1, true)}
+          onNext={() => navigateMedia(1, true)}
+          onDownload={() => void handleDownload(viewer.entry)}
+          onClose={() => setImageFullscreen(false)}
+        />
       )}
     </div>
   );

@@ -321,7 +321,7 @@ export interface ServerEvent {
   detail: string;
 }
 
-export type FileMediaKind = 'text' | 'image' | 'video' | 'other';
+export type FileMediaKind = 'text' | 'image' | 'video' | 'archive' | 'other';
 
 export interface FileEntry {
   name: string;
@@ -334,6 +334,7 @@ export interface FileEntry {
   mediaKind: FileMediaKind;
   language?: string;
   mimeType?: string;
+  archiveFormat?: string;
 }
 
 export interface FileListResponse {

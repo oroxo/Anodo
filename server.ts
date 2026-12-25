@@ -739,6 +739,7 @@ async function startServer(): Promise<void> {
       }
       try {
         store.setUserTelegramUsername(authUser.username, body.telegramUsername);
+        telegram.refreshPolling();
       } catch (err) {
         res.status(400).json({
           error: err instanceof Error ? err.message : 'Nombre de usuario de Telegram inválido.',
@@ -1149,6 +1150,7 @@ async function startServer(): Promise<void> {
     admins.splice(idx, 1);
     store.removeUserTelegramData(username);
     store.save();
+    telegram.refreshPolling();
     const evt = store.addEvent(
       'warning',
       'usuarios',
@@ -1582,6 +1584,89 @@ async function startServer(): Promise<void> {
         }
       });
     });
+  });
+
+  app.post('/api/files/compress', requireAuth, requirePermission('files:manage'), (req, res) => {
+    try {
+      const paths = Array.isArray(req.body?.paths)
+        ? (req.body.paths as unknown[]).filter((p): p is string => typeof p === 'string')
+        : [];
+      const format = typeof req.body?.format === 'string' ? req.body.format : 'zip';
+      const name = typeof req.body?.name === 'string' ? req.body.name : '';
+      const destDir = typeof req.body?.destDir === 'string' ? req.body.destDir : '';
+      const access = makeFileAccess(req.authUser!.username);
+      const info = fileBrowser.compressEntries(
+        paths,
+        format,
+        name,
+        destDir,
+        access,
+        req.authUser!.username
+      );
+      const evt = store.addEvent(
+        'info',
+        'archivos',
+        req.authUser!.username,
+        req.authUser!.roleName,
+        `Archivo comprimido: ${info.name}`,
+        `${info.entryCount} elemento(s) · ${info.format} · ${info.relativePath}`
+      );
+      emitEvent(evt);
+      res.status(201).json({
+        ok: true,
+        archive: {
+          name: info.name,
+          relativePath: info.relativePath,
+          sizeBytes: info.sizeBytes,
+          entryCount: info.entryCount,
+          format: info.format,
+        },
+        listing: fileBrowser.listDirectory(info.destDir, access, {
+          username: req.authUser!.username,
+          defaultToHome: true,
+        }),
+      });
+    } catch (err) {
+      handleFileRouteError(res, err, 'No se pudo comprimir.');
+    }
+  });
+
+  app.post('/api/files/extract', requireAuth, requirePermission('files:manage'), (req, res) => {
+    try {
+      const archivePath = typeof req.body?.path === 'string' ? req.body.path : '';
+      const createSubfolder = Boolean(req.body?.createSubfolder);
+      const destDir = typeof req.body?.destDir === 'string' ? req.body.destDir : '';
+      const access = makeFileAccess(req.authUser!.username);
+      const info = fileBrowser.extractArchive(
+        archivePath,
+        createSubfolder,
+        destDir,
+        access,
+        req.authUser!.username
+      );
+      const evt = store.addEvent(
+        'info',
+        'archivos',
+        req.authUser!.username,
+        req.authUser!.roleName,
+        `Archivo descomprimido: ${path.basename(archivePath)}`,
+        `${info.extractedCount} archivo(s) en ${info.destination}`
+      );
+      emitEvent(evt);
+      const listTarget =
+        createSubfolder && !destDir ? path.posix.dirname(archivePath) : info.destination;
+      res.json({
+        ok: true,
+        destination: info.destination,
+        extractedCount: info.extractedCount,
+        listing: fileBrowser.listDirectory(listTarget, access, {
+          username: req.authUser!.username,
+          defaultToHome: true,
+        }),
+      });
+    } catch (err) {
+      handleFileRouteError(res, err, 'No se pudo descomprimir.');
+    }
   });
 
   app.delete('/api/files', requireAuth, requirePermission('files:manage'), (req, res) => {

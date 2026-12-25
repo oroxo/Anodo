@@ -320,15 +320,6 @@ class VaultManager:
             )
         v["lastOpenedAt"] = now_iso()
         self.store.upsert_vault(v)
-        evt = self.store.add_event(
-            "info",
-            "baul",
-            actor,
-            actor_role,
-            f"Baúl abierto: {v['name']}",
-            "Montaje EncFS activo." + (" (baúl inicializado)" if is_new else ""),
-        )
-        self.on_event(evt)
         return self._public_view(v)
 
     def close_vault(self, vault_id: str, actor: str, actor_role: str) -> dict[str, Any]:
@@ -356,10 +347,6 @@ class VaultManager:
             raise RuntimeError("No se pudo desmontar el baúl cifrado (¿hay archivos en uso?).")
         v["lastClosedAt"] = now_iso()
         self.store.upsert_vault(v)
-        evt = self.store.add_event(
-            "info", "baul", actor, actor_role, f"Baúl cerrado: {v['name']}", "Montaje EncFS cerrado."
-        )
-        self.on_event(evt)
         return self._public_view(v)
 
     def delete_vault(self, vault_id: str, actor: str, actor_role: str) -> bool:

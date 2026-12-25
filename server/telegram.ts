@@ -130,7 +130,7 @@ export class TelegramNotifier {
     const stored = this.store.getData().telegram;
     const creds = this.getEffectiveCredentials();
     const hasRecipients = this.getAuthorizedRecipients().length > 0;
-    return Boolean(stored.enabled && stored.rules.enableCommands && creds.token.length > 0 && hasRecipients);
+    return Boolean(stored.rules.enableCommands && creds.token.length > 0 && hasRecipients);
   }
 
   startPolling(): void {
@@ -155,137 +155,86 @@ export class TelegramNotifier {
     }, delayMs);
   }
 
-  private async pollOnce(): Promise<void> {
-    if (this.pollingStopped || this.pollingInFlight) {
-      this.scheduleNextPoll(4000);
-      return;
-    }
+  refreshPolling(): void {
+    if (this.pollingStopped) return;
+    if (this.pollingInFlight) return;
+    this.scheduleNextPoll(150);
+  }
 
+  private async processUpdates(
+    updates: TelegramUpdate[],
+    allowCommands: boolean
+  ): Promise<void> {
     const stored = this.store.getData().telegram;
-    const { token } = this.getEffectiveCredentials();
-    const recipients = this.getAuthorizedRecipients();
+    const currentRecipients = this.getAuthorizedRecipients();
+    const nowSec = Math.floor(Date.now() / 1000);
 
-    if (!stored.enabled || !stored.rules.enableCommands || !token || recipients.length === 0 || !this.commandHandler) {
-      if (!stored.rules.enableCommands) {
-        this.commandsStatus = 'Comandos desactivados por el administrador';
-      } else if (!stored.enabled || !token) {
-        this.commandsStatus = 'En pausa (activa Telegram y configura el token del bot)';
-      } else {
-        this.commandsStatus = 'En pausa (habilita al menos un usuario con @usuario de Telegram)';
+    for (const update of updates) {
+      if (update.update_id > this.lastUpdateId) {
+        this.lastUpdateId = update.update_id;
       }
-      this.offsetInitialized = false;
-      this.scheduleNextPoll(5000);
-      return;
-    }
+      const msg = update.message;
+      const chatType = msg?.chat?.type || '';
+      const incomingChatId = String(msg?.chat?.id ?? '').trim();
+      const fromUsername = normalizeTelegramUsername(msg?.from?.username || '');
+      const text = (msg?.text || '').trim();
+      const msgDate = msg?.date;
+      const isFresh = typeof msgDate !== 'number' || nowSec - msgDate <= 600;
 
-    this.pollingInFlight = true;
+      if (!incomingChatId || chatType !== 'private') continue;
 
-    try {
-      // On first poll, skip historical backlog so stale commands (e.g. /apagar confirmar) never replay on boot.
-      const offsetParam = this.offsetInitialized ? `&offset=${this.lastUpdateId + 1}` : '&offset=-1';
-      const url = `https://api.telegram.org/bot${encodeURIComponent(token)}/getUpdates?timeout=0&limit=10${offsetParam}`;
-      const response = await fetch(url, {
-        method: 'GET',
-        signal: AbortSignal.timeout(8000),
-      });
+      // Match strictly against enabled + active panel users by normalized Telegram @username
+      const matched = fromUsername
+        ? currentRecipients.filter((r) => r.telegramUsername === fromUsername)
+        : [];
 
-      if (!response.ok) {
-        this.commandsStatus = `Error consultando updates (HTTP ${response.status})`;
-        this.scheduleNextPoll(10_000);
-        return;
-      }
-
-      const body = (await response.json().catch(() => ({}))) as {
-        ok?: boolean;
-        result?: TelegramUpdate[];
-      };
-
-      if (!body.ok || !Array.isArray(body.result)) {
-        this.commandsStatus = 'Respuesta inválida de api.telegram.org';
-        this.scheduleNextPoll(10_000);
-        return;
-      }
-
-      const linkedCount = recipients.filter((r) => Boolean(r.chatId)).length;
-      this.commandsStatus =
-        linkedCount > 0
-          ? `Escuchando comandos (${linkedCount}/${recipients.length} usuario(s) vinculados)`
-          : `Esperando /start de ${recipients.length} usuario(s) habilitado(s)`;
-
-      if (!this.offsetInitialized) {
-        if (body.result.length > 0) {
-          this.lastUpdateId = body.result[body.result.length - 1].update_id;
-        }
-        this.offsetInitialized = true;
-        this.scheduleNextPoll(3500);
-        return;
-      }
-
-      const currentRecipients = this.getAuthorizedRecipients();
-
-      for (const update of body.result) {
-        if (update.update_id > this.lastUpdateId) {
-          this.lastUpdateId = update.update_id;
-        }
-        const msg = update.message;
-        const chatType = msg?.chat?.type || '';
-        const incomingChatId = String(msg?.chat?.id ?? '').trim();
-        const fromUsername = normalizeTelegramUsername(msg?.from?.username || '');
-        const text = (msg?.text || '').trim();
-
-        if (!incomingChatId || chatType !== 'private') continue;
-
-        // Match strictly against enabled + active panel users by normalized Telegram @username
-        const matched = fromUsername
-          ? currentRecipients.filter((r) => r.telegramUsername === fromUsername)
-          : [];
-
-        if (matched.length === 0) {
-          if (text.startsWith('/')) {
-            const warnKey = `tg_unauth_${fromUsername || incomingChatId}`;
-            const lastWarn = this.cooldowns.get(warnKey) || 0;
-            if (Date.now() - lastWarn > 5 * 60_000) {
-              this.cooldowns.set(warnKey, Date.now());
-              const evt = this.store.addEvent(
-                'warning',
-                'seguridad',
-                fromUsername ? `@${fromUsername}` : 'telegram-desconocido',
-                'Telegram',
-                'Comando Telegram no autorizado bloqueado',
-                'El usuario de Telegram no está habilitado o no coincide con ningún perfil activo.'
-              );
-              this.onEvent(evt);
-            }
+      if (matched.length === 0) {
+        if (allowCommands && isFresh && text.startsWith('/')) {
+          const warnKey = `tg_unauth_${fromUsername || incomingChatId}`;
+          const lastWarn = this.cooldowns.get(warnKey) || 0;
+          if (Date.now() - lastWarn > 5 * 60_000) {
+            this.cooldowns.set(warnKey, Date.now());
+            const evt = this.store.addEvent(
+              'warning',
+              'seguridad',
+              fromUsername ? `@${fromUsername}` : 'telegram-desconocido',
+              'Telegram',
+              'Comando Telegram no autorizado bloqueado',
+              'El usuario de Telegram no está habilitado o no coincide con ningún perfil activo.'
+            );
+            this.onEvent(evt);
           }
-          continue;
         }
+        continue;
+      }
 
-        // Auto-link / refresh chat_id for the authorized Telegram username
-        if (!stored.linkedChatIds || typeof stored.linkedChatIds !== 'object') {
-          stored.linkedChatIds = {};
-        }
-        if (stored.linkedChatIds[fromUsername] !== incomingChatId) {
-          stored.linkedChatIds[fromUsername] = incomingChatId;
-          this.store.save();
-          const evt = this.store.addEvent(
-            'info',
-            'telegram',
-            matched[0].panelUsername,
-            'Bot Telegram',
-            `Usuario de Telegram vinculado: @${fromUsername}`,
-            `Chat privado enlazado para alertas y comandos.`
-          );
-          this.onEvent(evt);
-        }
+      // Auto-link / refresh chat_id for the authorized Telegram username
+      if (!stored.linkedChatIds || typeof stored.linkedChatIds !== 'object') {
+        stored.linkedChatIds = {};
+      }
+      if (stored.linkedChatIds[fromUsername] !== incomingChatId) {
+        stored.linkedChatIds[fromUsername] = incomingChatId;
+        this.store.save();
+        const evt = this.store.addEvent(
+          'info',
+          'telegram',
+          matched[0].panelUsername,
+          'Bot Telegram',
+          `Usuario de Telegram vinculado: @${fromUsername}`,
+          `Chat privado enlazado para alertas y comandos.`
+        );
+        this.onEvent(evt);
+      }
 
-        if (!text.startsWith('/')) continue;
+      if (!text.startsWith('/')) continue;
 
-        const spaceIdx = text.indexOf(' ');
-        const rawCmd = (spaceIdx === -1 ? text : text.slice(0, spaceIdx)).toLowerCase();
-        const command = rawCmd.split('@')[0];
-        const args = spaceIdx === -1 ? '' : text.slice(spaceIdx + 1).trim();
+      const spaceIdx = text.indexOf(' ');
+      const rawCmd = (spaceIdx === -1 ? text : text.slice(0, spaceIdx)).toLowerCase();
+      const command = rawCmd.split('@')[0];
+      const args = spaceIdx === -1 ? '' : text.slice(spaceIdx + 1).trim();
 
-        if (command === '/start') {
+      if (command === '/start') {
+        if (allowCommands || isFresh) {
           const welcome = [
             `✅ Vinculado correctamente a Ánodo.`,
             `Cuenta: ${matched[0].panelUsername} (@${fromUsername})`,
@@ -296,37 +245,133 @@ export class TelegramNotifier {
             targetChatId: incomingChatId,
             actor: 'telegram-bot',
           });
-          continue;
         }
+        continue;
+      }
 
-        const evt = this.store.addEvent(
-          'info',
-          'telegram',
-          `${matched[0].panelUsername} (@${fromUsername})`,
-          'Bot Telegram',
-          `Comando recibido: ${command}`,
-          args ? `Parámetros: ${args.slice(0, 80)}` : 'Sin parámetros'
-        );
-        this.onEvent(evt);
+      if (!allowCommands || !this.commandHandler) continue;
 
-        try {
-          const reply = await this.commandHandler(command, args, incomingChatId);
-          if (reply) {
-            await this.sendMessage(reply, {
-              force: true,
-              targetChatId: incomingChatId,
-              actor: 'telegram-bot',
-            });
-          }
-        } catch (err) {
-          const errText = err instanceof Error ? err.message : 'Error ejecutando comando.';
-          await this.sendMessage(`⚠️ Error ejecutando ${command}: ${errText}`, {
+      const evt = this.store.addEvent(
+        'info',
+        'telegram',
+        `${matched[0].panelUsername} (@${fromUsername})`,
+        'Bot Telegram',
+        `Comando recibido: ${command}`,
+        args ? `Parámetros: ${args.slice(0, 80)}` : 'Sin parámetros'
+      );
+      this.onEvent(evt);
+
+      try {
+        const reply = await this.commandHandler(command, args, incomingChatId);
+        if (reply) {
+          await this.sendMessage(reply, {
             force: true,
             targetChatId: incomingChatId,
             actor: 'telegram-bot',
           });
         }
+      } catch (err) {
+        const errText = err instanceof Error ? err.message : 'Error ejecutando comando.';
+        await this.sendMessage(`⚠️ Error ejecutando ${command}: ${errText}`, {
+          force: true,
+          targetChatId: incomingChatId,
+          actor: 'telegram-bot',
+        });
       }
+    }
+  }
+
+  private async syncPendingLinks(token: string): Promise<void> {
+    if (this.pollingInFlight) return;
+    this.pollingInFlight = true;
+    try {
+      const offsetParam = this.offsetInitialized && this.lastUpdateId > 0 ? `&offset=${this.lastUpdateId + 1}` : '';
+      const url = `https://api.telegram.org/bot${encodeURIComponent(token)}/getUpdates?timeout=0&limit=100${offsetParam}`;
+      const response = await fetch(url, {
+        method: 'GET',
+        signal: AbortSignal.timeout(8000),
+      });
+      const body = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error_code?: number;
+        description?: string;
+        result?: TelegramUpdate[];
+      };
+      if (!response.ok || !body.ok || !Array.isArray(body.result)) {
+        const desc = body.description || `HTTP ${response.status}`;
+        this.commandsStatus = `Error de Telegram: ${desc} (HTTP ${body.error_code || response.status})`;
+        return;
+      }
+      if (body.result.length > 0) {
+        await this.processUpdates(body.result, false);
+      }
+      this.offsetInitialized = true;
+    } catch {
+      this.commandsStatus = 'Sin conexión con api.telegram.org';
+    } finally {
+      this.pollingInFlight = false;
+    }
+  }
+
+  private async pollOnce(): Promise<void> {
+    if (this.pollingStopped || this.pollingInFlight) {
+      this.scheduleNextPoll(4000);
+      return;
+    }
+
+    const stored = this.store.getData().telegram;
+    const { token } = this.getEffectiveCredentials();
+    const recipients = this.getAuthorizedRecipients();
+
+    if (!stored.rules.enableCommands || !token || recipients.length === 0 || !this.commandHandler) {
+      if (!stored.rules.enableCommands) {
+        this.commandsStatus = 'Comandos desactivados por el administrador';
+      } else if (!token) {
+        this.commandsStatus = 'En pausa (configura el token del bot)';
+      } else {
+        this.commandsStatus = 'En pausa (habilita al menos un usuario con @usuario de Telegram)';
+      }
+      this.scheduleNextPoll(5000);
+      return;
+    }
+
+    this.pollingInFlight = true;
+
+    try {
+      const isInitial = !this.offsetInitialized;
+      const offsetParam = isInitial ? '' : `&offset=${this.lastUpdateId + 1}`;
+      const limit = isInitial ? 100 : 20;
+      const url = `https://api.telegram.org/bot${encodeURIComponent(token)}/getUpdates?timeout=0&limit=${limit}${offsetParam}`;
+      const response = await fetch(url, {
+        method: 'GET',
+        signal: AbortSignal.timeout(8000),
+      });
+
+      const body = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error_code?: number;
+        description?: string;
+        result?: TelegramUpdate[];
+      };
+
+      if (!response.ok || !body.ok || !Array.isArray(body.result)) {
+        const desc = body.description || `HTTP ${response.status}`;
+        this.commandsStatus = `Error de Telegram: ${desc} (HTTP ${body.error_code || response.status})`;
+        this.scheduleNextPoll(10_000);
+        return;
+      }
+
+      if (body.result.length > 0) {
+        await this.processUpdates(body.result, !isInitial);
+      }
+      this.offsetInitialized = true;
+
+      const updatedRecipients = this.getAuthorizedRecipients();
+      const linkedCount = updatedRecipients.filter((r) => Boolean(r.chatId)).length;
+      this.commandsStatus =
+        linkedCount > 0
+          ? `Escuchando comandos (${linkedCount}/${updatedRecipients.length} usuario(s) vinculados)`
+          : `Esperando /start de ${updatedRecipients.length} usuario(s) habilitado(s)`;
 
       this.scheduleNextPoll(3500);
     } catch {
@@ -372,8 +417,13 @@ export class TelegramNotifier {
     const tg = this.store.getData().telegram;
     if (typeof patch.enabled === 'boolean') tg.enabled = patch.enabled;
     if (typeof patch.botToken === 'string' && patch.botToken.trim().length > 0) {
-      tg.botToken = patch.botToken.trim();
-      this.offsetInitialized = false;
+      const nextToken = patch.botToken.trim();
+      const prevToken = tg.botToken.trim();
+      tg.botToken = nextToken;
+      if (nextToken !== prevToken) {
+        this.offsetInitialized = false;
+        this.lastUpdateId = 0;
+      }
     }
     if (Array.isArray(patch.enabledUsers)) {
       const allowedUsernames = new Set(this.buildAuthorizedUsersView().map((u) => u.username));
@@ -386,7 +436,6 @@ export class TelegramNotifier {
         )
       );
       tg.enabledUsers = cleanList;
-      this.offsetInitialized = false;
     }
     if (patch.rules) {
       const r = patch.rules;
@@ -443,6 +492,7 @@ export class TelegramNotifier {
       }
     }
     this.store.save();
+    this.refreshPolling();
     return this.getConfigView();
   }
 
@@ -492,20 +542,45 @@ export class TelegramNotifier {
     }
 
     let targets: string[];
+    const missingTgUsers: string[] = [];
+    const pendingStartUsers: string[] = [];
     if (options?.targetChatId) {
       targets = [options.targetChatId];
     } else {
-      const recipients = this.getAuthorizedRecipients();
+      for (const u of this.buildAuthorizedUsersView()) {
+        if (u.accountEnabled && u.enabledInTelegram && !u.telegramUsername) {
+          missingTgUsers.push(u.username);
+        }
+      }
+      let recipients = this.getAuthorizedRecipients();
       if (recipients.length === 0) {
-        const msg = 'No hay usuarios habilitados con nombre de usuario de Telegram configurado.';
+        const msg =
+          missingTgUsers.length > 0
+            ? `Los usuarios habilitados no tienen @usuario de Telegram configurado (${missingTgUsers.join(', ')}). Configúralo en Parámetros de usuario.`
+            : 'No hay usuarios habilitados con nombre de usuario de Telegram configurado.';
         stored.lastStatus = msg;
         this.store.save();
         return { ok: false, statusText: msg };
       }
-      targets = Array.from(new Set(recipients.map((r) => r.chatId).filter(Boolean)));
+      if (options?.force && recipients.some((r) => !r.chatId)) {
+        await this.syncPendingLinks(token);
+        recipients = this.getAuthorizedRecipients();
+      }
+      const seenIds = new Set<string>();
+      targets = [];
+      for (const r of recipients) {
+        if (r.chatId) {
+          if (!seenIds.has(r.chatId)) {
+            seenIds.add(r.chatId);
+            targets.push(r.chatId);
+          }
+        } else {
+          pendingStartUsers.push(`@${r.telegramUsername}`);
+        }
+      }
       if (targets.length === 0) {
-        const msg =
-          'Ningún usuario habilitado ha enviado /start al bot todavía. Abre el bot en Telegram y envía /start desde tu cuenta.';
+        const pendingLabel = Array.from(new Set(pendingStartUsers)).join(', ');
+        const msg = `Ningún usuario habilitado ha enviado /start al bot todavía (${pendingLabel}). Abre el bot en Telegram y envía /start desde tu cuenta.`;
         stored.lastStatus = msg;
         this.store.save();
         return { ok: false, statusText: msg };
@@ -550,10 +625,18 @@ export class TelegramNotifier {
         return { ok: false, statusText };
       }
 
-      const statusText =
+      const baseStatus =
         sentOk === targets.length
           ? `Enviado correctamente a ${sentOk} usuario(s).`
-          : `Enviado a ${sentOk}/${targets.length} usuario(s).`;
+          : `Enviado a ${sentOk}/${targets.length} usuario(s) (${lastError}).`;
+      const notes: string[] = [];
+      if (pendingStartUsers.length > 0) {
+        notes.push(`pendientes de /start: ${Array.from(new Set(pendingStartUsers)).join(', ')}`);
+      }
+      if (missingTgUsers.length > 0) {
+        notes.push(`sin @usuario: ${missingTgUsers.join(', ')}`);
+      }
+      const statusText = notes.length > 0 ? `${baseStatus} (${notes.join('; ')})` : baseStatus;
       stored.lastStatus = statusText;
       this.store.save();
 

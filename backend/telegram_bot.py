@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -15,6 +16,7 @@ from .db import SQLiteStore, normalize_telegram_username, now_iso
 from .security import mask_secret
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
+logger = logging.getLogger("anodo.telegram")
 
 
 class TelegramNotifier:
@@ -26,7 +28,10 @@ class TelegramNotifier:
         self._command_handler: Callable[[str, list[str]], Awaitable[str]] | None = None
         self._polling_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
-        self._update_offset = -1
+        self._wakeup_event = threading.Event()
+        self._cfg_lock = threading.RLock()
+        self._get_updates_lock = threading.Lock()
+        self._update_offset = 0
         self._initialized_offset = False
         self.commands_active = False
         self.commands_status: str | None = "En espera de configuración"
@@ -134,57 +139,60 @@ class TelegramNotifier:
         }
 
     def update_config(self, payload: dict[str, Any]) -> dict[str, Any]:
-        cfg = self.store.get_telegram()
-        if isinstance(payload.get("enabled"), bool):
-            cfg["enabled"] = payload["enabled"]
-        if isinstance(payload.get("botToken"), str):
-            token = payload["botToken"].strip()
-            if token and not token.startswith("••••"):
-                cfg["botToken"] = token
-                self._initialized_offset = False
-        if isinstance(payload.get("enabledUsers"), list):
-            valid_users = {u["username"] for u in self._build_authorized_users_view()}
-            clean_users: list[str] = []
-            seen: set[str] = set()
-            for item in payload["enabledUsers"]:
-                if isinstance(item, str):
-                    u = item.strip()
-                    if u and u in valid_users and u not in seen:
-                        clean_users.append(u)
-                        seen.add(u)
-            cfg["enabledUsers"] = clean_users
-            self._initialized_offset = False
+        with self._cfg_lock:
+            cfg = self.store.get_telegram()
+            if isinstance(payload.get("enabled"), bool):
+                cfg["enabled"] = payload["enabled"]
+            if isinstance(payload.get("botToken"), str):
+                token = payload["botToken"].strip()
+                if token and not token.startswith("••••"):
+                    previous_token = str(cfg.get("botToken") or "").strip()
+                    cfg["botToken"] = token
+                    if token != previous_token:
+                        self._initialized_offset = False
+                        self._update_offset = 0
+            if isinstance(payload.get("enabledUsers"), list):
+                valid_users = {u["username"] for u in self._build_authorized_users_view()}
+                clean_users: list[str] = []
+                seen: set[str] = set()
+                for item in payload["enabledUsers"]:
+                    if isinstance(item, str):
+                        u = item.strip()
+                        if u and u in valid_users and u not in seen:
+                            clean_users.append(u)
+                            seen.add(u)
+                cfg["enabledUsers"] = clean_users
 
-        rules = payload.get("rules")
-        if isinstance(rules, dict):
-            current = cfg["rules"]
-            for int_key, lo, hi in (
-                ("cpuThresholdPercent", 20, 100),
-                ("cpuSustainedSamples", 1, 30),
-                ("memoryThresholdPercent", 20, 100),
-                ("diskThresholdPercent", 20, 100),
-                ("cooldownMinutes", 1, 120),
-                ("batteryLowThresholdPercent", 5, 95),
-                ("batteryCriticalThresholdPercent", 2, 50),
-            ):
-                if isinstance(rules.get(int_key), (int, float)):
-                    current[int_key] = int(max(lo, min(hi, round(rules[int_key]))))
-            if current["batteryCriticalThresholdPercent"] >= current["batteryLowThresholdPercent"]:
-                current["batteryCriticalThresholdPercent"] = max(
-                    2, current["batteryLowThresholdPercent"] - 1
-                )
-            for bool_key in (
-                "alertOnServiceEvent",
-                "alertOnFastApiEvent",
-                "alertOnAuthFailure",
-                "alertOnPowerDisconnect",
-                "autoShutdownOnCriticalBattery",
-                "enableCommands",
-            ):
-                if isinstance(rules.get(bool_key), bool):
-                    current[bool_key] = rules[bool_key]
+            rules = payload.get("rules")
+            if isinstance(rules, dict):
+                current = cfg["rules"]
+                for int_key, lo, hi in (
+                    ("cpuThresholdPercent", 20, 100),
+                    ("cpuSustainedSamples", 1, 30),
+                    ("memoryThresholdPercent", 20, 100),
+                    ("diskThresholdPercent", 20, 100),
+                    ("cooldownMinutes", 1, 120),
+                    ("batteryLowThresholdPercent", 5, 95),
+                    ("batteryCriticalThresholdPercent", 2, 50),
+                ):
+                    if isinstance(rules.get(int_key), (int, float)):
+                        current[int_key] = int(max(lo, min(hi, round(rules[int_key]))))
+                if current["batteryCriticalThresholdPercent"] >= current["batteryLowThresholdPercent"]:
+                    current["batteryCriticalThresholdPercent"] = max(
+                        2, current["batteryLowThresholdPercent"] - 1
+                    )
+                for bool_key in (
+                    "alertOnServiceEvent",
+                    "alertOnFastApiEvent",
+                    "alertOnAuthFailure",
+                    "alertOnPowerDisconnect",
+                    "autoShutdownOnCriticalBattery",
+                    "enableCommands",
+                ):
+                    if isinstance(rules.get(bool_key), bool):
+                        current[bool_key] = rules[bool_key]
 
-        self.store.set_telegram(cfg)
+            self.store.set_telegram(cfg)
         self.restart_polling()
         return self.get_config_view()
 
@@ -199,8 +207,175 @@ class TelegramNotifier:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw_body = ""
+            try:
+                raw_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            if raw_body:
+                try:
+                    parsed = json.loads(raw_body)
+                    if isinstance(parsed, dict):
+                        parsed.setdefault("ok", False)
+                        parsed.setdefault("error_code", exc.code)
+                        return parsed
+                except ValueError:
+                    pass
+            return {
+                "ok": False,
+                "error_code": exc.code,
+                "description": f"HTTP {exc.code}: {exc.reason or 'Error de Telegram'}",
+            }
+
+    def _describe_tg_error(self, res: dict[str, Any]) -> str:
+        code = res.get("error_code")
+        desc = str(res.get("description") or "Error de Telegram").strip()
+        if code:
+            return f"{desc} (HTTP {code})"
+        return desc
+
+    def _process_updates(self, updates: list[dict[str, Any]], *, allow_commands: bool) -> int:
+        linked_now = 0
+        current_recipients = self._get_authorized_recipients()
+        now_ts = time.time()
+
+        for upd in updates:
+            upd_id = int(upd.get("update_id", 0))
+            if upd_id >= self._update_offset:
+                self._update_offset = upd_id + 1
+            msg = upd.get("message") or {}
+            chat = msg.get("chat") or {}
+            if chat.get("type") != "private":
+                continue
+            incoming_chat = str(chat.get("id", "")).strip()
+            from_username = normalize_telegram_username(
+                str((msg.get("from") or {}).get("username") or "")
+            )
+            text = str(msg.get("text") or "").strip()
+            msg_date = msg.get("date")
+            is_fresh = not isinstance(msg_date, (int, float)) or (now_ts - float(msg_date) <= 600)
+            if not incoming_chat:
+                continue
+
+            matched = (
+                [r for r in current_recipients if r["telegramUsername"] == from_username]
+                if from_username
+                else []
+            )
+            if not matched:
+                if allow_commands and is_fresh and text.startswith("/"):
+                    warn_key = f"tg_unauth_{from_username or incoming_chat}"
+                    last_warn = self._last_sent.get(warn_key, 0.0)
+                    if time.time() - last_warn > 300:
+                        self._last_sent[warn_key] = time.time()
+                        evt = self.store.add_event(
+                            "warning",
+                            "seguridad",
+                            f"@{from_username}" if from_username else "telegram",
+                            "Externo",
+                            "Comando Telegram bloqueado",
+                            "El usuario de Telegram no está habilitado o no coincide con ningún perfil activo.",
+                        )
+                        self.on_event(evt)
+                continue
+
+            with self._cfg_lock:
+                latest_cfg = self.store.get_telegram()
+                if latest_cfg["linkedChatIds"].get(from_username) != incoming_chat:
+                    latest_cfg["linkedChatIds"][from_username] = incoming_chat
+                    self.store.set_telegram(latest_cfg)
+                    linked_now += 1
+                    evt = self.store.add_event(
+                        "info",
+                        "telegram",
+                        matched[0]["panelUsername"],
+                        "Bot Telegram",
+                        f"Usuario de Telegram vinculado: @{from_username}",
+                        "Chat privado enlazado para alertas y comandos.",
+                    )
+                    self.on_event(evt)
+
+            if not text.startswith("/"):
+                continue
+
+            parts = text.split()
+            cmd = parts[0].split("@", 1)[0].lower()
+            args = parts[1:]
+
+            if cmd == "/start":
+                if allow_commands or is_fresh:
+                    welcome = (
+                        "✅ Vinculado correctamente a Ánodo.\n"
+                        f"Cuenta: {matched[0]['panelUsername']} (@{from_username})\n"
+                        "Envía /ayuda para ver los comandos disponibles."
+                    )
+                    self.send_message(welcome, force=True, target_chat_id=incoming_chat)
+                continue
+
+            if not allow_commands:
+                continue
+
+            evt = self.store.add_event(
+                "info",
+                "telegram",
+                f"{matched[0]['panelUsername']} (@{from_username})",
+                "Bot Telegram",
+                f"Comando recibido: {cmd}",
+                f"Parámetros: {' '.join(args)[:80]}" if args else "Sin parámetros",
+            )
+            self.on_event(evt)
+
+            if self._command_handler and self._loop_runner:
+                try:
+                    reply = self._loop_runner(self._command_handler(cmd, args))
+                except Exception as exc:
+                    logger.warning("Error ejecutando comando Telegram %s: %s", cmd, exc)
+                    err_text = str(exc)[:180] or type(exc).__name__
+                    reply = f"⚠️ Ocurrió un error al ejecutar {cmd}: {err_text}"
+                if reply:
+                    send_res = self.send_message(reply, force=True, target_chat_id=incoming_chat)
+                    if not send_res.get("ok"):
+                        logger.warning(
+                            "No se pudo responder comando Telegram %s a %s: %s",
+                            cmd,
+                            incoming_chat,
+                            send_res.get("detail"),
+                        )
+            else:
+                logger.warning("Comando Telegram %s recibido sin command_handler configurado.", cmd)
+
+        return linked_now
+
+    def _sync_pending_links(self, token: str) -> None:
+        if not self._get_updates_lock.acquire(timeout=6.0):
+            return
+        try:
+            recipients = self._get_authorized_recipients()
+            if not any(not r["chatId"] for r in recipients):
+                return
+            body: dict[str, Any] = {
+                "timeout": 0,
+                "limit": 100,
+                "allowed_updates": ["message"],
+            }
+            if self._initialized_offset and self._update_offset > 0:
+                body["offset"] = self._update_offset
+            data = self._tg_request(token, "getUpdates", body, timeout=8)
+            if not data.get("ok"):
+                self.commands_status = f"Error de Telegram: {self._describe_tg_error(data)}"
+                return
+            updates = data.get("result") or []
+            if updates:
+                self._process_updates(updates, allow_commands=False)
+            self._initialized_offset = True
+        except Exception as exc:
+            self.commands_status = f"Error consultando updates ({type(exc).__name__}: {exc})."
+        finally:
+            self._get_updates_lock.release()
 
     def send_message(
         self,
@@ -214,34 +389,69 @@ class TelegramNotifier:
         if not force and not enabled:
             return {"ok": False, "detail": "Alertas de Telegram deshabilitadas."}
         if not token:
-            return {"ok": False, "detail": "Falta configurar el token del bot de Telegram."}
+            msg = "Falta configurar el token del bot de Telegram."
+            with self._cfg_lock:
+                cfg = self.store.get_telegram()
+                cfg["lastStatus"] = msg
+                self.store.set_telegram(cfg)
+            return {"ok": False, "detail": msg}
 
-        cfg = self.store.get_telegram()
+        missing_tg_users: list[str] = []
+        pending_start_users: list[str] = []
+
         if target_chat_id:
             targets = [target_chat_id]
         else:
+            auth_users = self._build_authorized_users_view()
+            missing_tg_users = [
+                u["username"]
+                for u in auth_users
+                if u["accountEnabled"] and u["enabledInTelegram"] and not u["telegramUsername"]
+            ]
             recipients = self._get_authorized_recipients()
             if not recipients:
-                msg = "No hay usuarios habilitados con nombre de usuario de Telegram configurado."
-                cfg["lastStatus"] = msg
-                self.store.set_telegram(cfg)
+                if missing_tg_users:
+                    msg = (
+                        "Los usuarios habilitados no tienen @usuario de Telegram configurado "
+                        f"({', '.join(missing_tg_users)}). Configúralo en Parámetros de usuario."
+                    )
+                else:
+                    msg = "No hay usuarios habilitados con nombre de usuario de Telegram configurado."
+                with self._cfg_lock:
+                    cfg = self.store.get_telegram()
+                    cfg["lastStatus"] = msg
+                    self.store.set_telegram(cfg)
                 return {"ok": False, "detail": msg}
+
+            has_unlinked = any(not r["chatId"] for r in recipients)
+            if force and has_unlinked:
+                self._sync_pending_links(token)
+                recipients = self._get_authorized_recipients()
+
             seen_ids: set[str] = set()
             targets = []
             for r in recipients:
                 cid = r["chatId"]
-                if cid and cid not in seen_ids:
-                    seen_ids.add(cid)
-                    targets.append(cid)
+                if cid:
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        targets.append(cid)
+                else:
+                    pending_start_users.append(f"@{r['telegramUsername']}")
+
             if not targets:
+                pending_label = ", ".join(dict.fromkeys(pending_start_users))
                 msg = (
-                    "Ningún usuario habilitado ha enviado /start al bot todavía. "
+                    f"Ningún usuario habilitado ha enviado /start al bot todavía ({pending_label}). "
                     "Abre el bot en Telegram y envía /start desde tu cuenta."
                 )
-                cfg["lastStatus"] = msg
-                self.store.set_telegram(cfg)
+                with self._cfg_lock:
+                    cfg = self.store.get_telegram()
+                    cfg["lastStatus"] = msg
+                    self.store.set_telegram(cfg)
                 return {"ok": False, "detail": msg}
 
+        cfg = self.store.get_telegram()
         cooldown_sec = max(60, int(cfg["rules"].get("cooldownMinutes", 5)) * 60)
         if not force and cooldown_key:
             last = self._last_sent.get(cooldown_key, 0.0)
@@ -261,26 +471,36 @@ class TelegramNotifier:
                 if res.get("ok"):
                     sent_ok += 1
                 else:
-                    last_err = str(res.get("description") or "Error de Telegram")
+                    last_err = self._describe_tg_error(res)
             except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError) as exc:
-                last_err = type(exc).__name__
+                reason = getattr(exc, "reason", None)
+                last_err = str(reason or exc or type(exc).__name__)
 
         if cooldown_key and sent_ok > 0:
             self._last_sent[cooldown_key] = time.time()
 
-        cfg["lastSentAt"] = now_iso()
-        if sent_ok == 0:
-            cfg["lastStatus"] = f"Error al enviar: {last_err or 'Sin respuesta'}"
-            self.store.set_telegram(cfg)
-            return {"ok": False, "detail": cfg["lastStatus"]}
+        with self._cfg_lock:
+            cfg = self.store.get_telegram()
+            cfg["lastSentAt"] = now_iso()
+            if sent_ok == 0:
+                cfg["lastStatus"] = f"Error al enviar: {last_err or 'Sin respuesta'}"
+                self.store.set_telegram(cfg)
+                return {"ok": False, "detail": cfg["lastStatus"]}
 
-        detail = (
-            f"Enviado correctamente a {sent_ok} usuario(s)."
-            if sent_ok == len(targets)
-            else f"Enviado a {sent_ok}/{len(targets)} usuario(s)."
-        )
-        cfg["lastStatus"] = detail
-        self.store.set_telegram(cfg)
+            detail = (
+                f"Enviado correctamente a {sent_ok} usuario(s)."
+                if sent_ok == len(targets)
+                else f"Enviado a {sent_ok}/{len(targets)} usuario(s) ({last_err})."
+            )
+            notes: list[str] = []
+            if pending_start_users:
+                notes.append(f"pendientes de /start: {', '.join(dict.fromkeys(pending_start_users))}")
+            if missing_tg_users:
+                notes.append(f"sin @usuario: {', '.join(missing_tg_users)}")
+            if notes:
+                detail = f"{detail} ({'; '.join(notes)})"
+            cfg["lastStatus"] = detail
+            self.store.set_telegram(cfg)
         return {"ok": True, "detail": detail}
 
     def notify_event(self, kind: str, title: str, detail: str, cooldown_key: str | None = None) -> None:
@@ -327,147 +547,116 @@ class TelegramNotifier:
                 cooldown_key="metric_disk",
             )
 
-    def start_polling(self) -> None:
-        if self._polling_thread and self._polling_thread.is_alive():
-            return
+    def _check_polling_state(self, *, update_status: bool = True) -> tuple[bool, str, list[dict[str, str]], str]:
         cfg = self.store.get_telegram()
-        enabled, token, _ = self._effective_credentials()
+        _enabled, token, _ = self._effective_credentials()
         recipients = self._get_authorized_recipients()
         if not cfg["rules"].get("enableCommands", True):
             self.commands_active = False
             self.commands_status = "Comandos desactivados por el administrador."
-            return
-        if not enabled or not token:
+            return False, token, recipients, self.commands_status
+        if not token:
             self.commands_active = False
-            self.commands_status = "En pausa (activa Telegram y configura el token del bot)."
-            return
+            self.commands_status = "En pausa (configura el token del bot)."
+            return False, token, recipients, self.commands_status
         if not recipients:
             self.commands_active = False
             self.commands_status = "En pausa (habilita al menos un usuario con @usuario de Telegram)."
-            return
+            return False, token, recipients, self.commands_status
+        linked_count = sum(1 for r in recipients if r["chatId"])
+        status_text = (
+            f"Escuchando comandos ({linked_count}/{len(recipients)} usuario(s) vinculados)"
+            if linked_count > 0
+            else f"Esperando /start de {len(recipients)} usuario(s) habilitado(s)"
+        )
+        if update_status:
+            self.commands_active = True
+            self.commands_status = status_text
+        return True, token, recipients, status_text
+
+    def start_polling(self) -> None:
         self._stop_event.clear()
-        self._initialized_offset = False
+        self._check_polling_state(update_status=False)
+        if self._polling_thread and self._polling_thread.is_alive():
+            self._wakeup_event.set()
+            return
+        self._wakeup_event.clear()
         self._polling_thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._polling_thread.start()
 
     def stop_polling(self) -> None:
         self._stop_event.set()
+        self._wakeup_event.set()
         self.commands_active = False
         self.commands_status = "Bot detenido."
 
     def restart_polling(self) -> None:
-        self.stop_polling()
+        self._stop_event.clear()
+        self._check_polling_state(update_status=False)
         if self._polling_thread and self._polling_thread.is_alive():
-            self._polling_thread.join(timeout=1.0)
-        self.start_polling()
+            self._wakeup_event.set()
+            return
+        self._wakeup_event.clear()
+        self._polling_thread = threading.Thread(target=self._poll_loop, daemon=True)
+        self._polling_thread.start()
 
     def _poll_loop(self) -> None:
-        self.commands_active = True
         while not self._stop_event.is_set():
-            cfg = self.store.get_telegram()
-            enabled, token, _ = self._effective_credentials()
-            recipients = self._get_authorized_recipients()
-            if not enabled or not token or not recipients or not cfg["rules"].get("enableCommands", True):
-                self.commands_active = False
-                self.commands_status = "Bot interactivo deshabilitado."
-                break
+            self._wakeup_event.clear()
+            ready, token, _recipients, status_text = self._check_polling_state(update_status=False)
+            if not ready:
+                self._wakeup_event.wait(timeout=3.0)
+                continue
 
-            linked_count = sum(1 for r in recipients if r["chatId"])
-            self.commands_status = (
-                f"Escuchando comandos ({linked_count}/{len(recipients)} usuario(s) vinculados)"
-                if linked_count > 0
-                else f"Esperando /start de {len(recipients)} usuario(s) habilitado(s)"
-            )
+            if not self._get_updates_lock.acquire(timeout=1.0):
+                self._wakeup_event.wait(timeout=1.0)
+                continue
 
             try:
-                body: dict[str, Any] = {"timeout": 15, "allowed_updates": ["message"]}
-                if not self._initialized_offset:
-                    body["offset"] = -1
-                else:
+                is_initial = not self._initialized_offset
+                body: dict[str, Any] = {
+                    "timeout": 0 if is_initial else 5,
+                    "limit": 100 if is_initial else 20,
+                    "allowed_updates": ["message"],
+                }
+                if not is_initial and self._update_offset > 0:
                     body["offset"] = self._update_offset
-                data = self._tg_request(token, "getUpdates", body, timeout=22)
-                updates = data.get("result") or []
-                if not self._initialized_offset:
-                    if updates:
-                        self._update_offset = int(updates[-1]["update_id"]) + 1
-                    self._initialized_offset = True
+
+                data = self._tg_request(token, "getUpdates", body, timeout=15)
+                if not data.get("ok"):
+                    err_desc = self._describe_tg_error(data)
+                    self.commands_active = False
+                    self.commands_status = f"Error de Telegram: {err_desc}"
+                    logger.warning("Telegram getUpdates falló: %s", err_desc)
+                    self._wakeup_event.wait(timeout=8.0)
                     continue
 
-                current_recipients = self._get_authorized_recipients()
-                for upd in updates:
-                    upd_id = int(upd.get("update_id", 0))
-                    if upd_id >= self._update_offset:
-                        self._update_offset = upd_id + 1
-                    msg = upd.get("message") or {}
-                    chat = msg.get("chat") or {}
-                    if chat.get("type") != "private":
-                        continue
-                    incoming_chat = str(chat.get("id", "")).strip()
-                    from_username = normalize_telegram_username(
-                        str((msg.get("from") or {}).get("username") or "")
+                updates = data.get("result") or []
+                if is_initial:
+                    if updates:
+                        self._process_updates(updates, allow_commands=False)
+                    self._initialized_offset = True
+                elif updates:
+                    self._process_updates(updates, allow_commands=True)
+
+                updated_recipients = self._get_authorized_recipients()
+                linked_count = sum(1 for r in updated_recipients if r["chatId"])
+                self.commands_active = True
+                self.commands_status = (
+                    f"Escuchando comandos ({linked_count}/{len(updated_recipients)} usuario(s) vinculados)"
+                    if linked_count > 0
+                    else (
+                        f"Esperando /start de {len(updated_recipients)} usuario(s) habilitado(s)"
+                        if updated_recipients
+                        else status_text
                     )
-                    text = str(msg.get("text") or "").strip()
-                    if not incoming_chat:
-                        continue
-
-                    matched = (
-                        [r for r in current_recipients if r["telegramUsername"] == from_username]
-                        if from_username
-                        else []
-                    )
-                    if not matched:
-                        if text.startswith("/"):
-                            warn_key = f"tg_unauth_{from_username or incoming_chat}"
-                            last_warn = self._last_sent.get(warn_key, 0.0)
-                            if time.time() - last_warn > 300:
-                                self._last_sent[warn_key] = time.time()
-                                evt = self.store.add_event(
-                                    "warning",
-                                    "seguridad",
-                                    f"@{from_username}" if from_username else "telegram",
-                                    "Externo",
-                                    "Comando Telegram bloqueado",
-                                    "El usuario de Telegram no está habilitado o no coincide con ningún perfil activo.",
-                                )
-                                self.on_event(evt)
-                        continue
-
-                    latest_cfg = self.store.get_telegram()
-                    if latest_cfg["linkedChatIds"].get(from_username) != incoming_chat:
-                        latest_cfg["linkedChatIds"][from_username] = incoming_chat
-                        self.store.set_telegram(latest_cfg)
-                        evt = self.store.add_event(
-                            "info",
-                            "telegram",
-                            matched[0]["panelUsername"],
-                            "Bot Telegram",
-                            f"Usuario de Telegram vinculado: @{from_username}",
-                            "Chat privado enlazado para alertas y comandos.",
-                        )
-                        self.on_event(evt)
-
-                    if not text.startswith("/"):
-                        continue
-
-                    parts = text.split()
-                    cmd = parts[0].split("@", 1)[0].lower()
-                    args = parts[1:]
-
-                    if cmd == "/start":
-                        welcome = (
-                            "✅ Vinculado correctamente a Ánodo.\n"
-                            f"Cuenta: {matched[0]['panelUsername']} (@{from_username})\n"
-                            "Envía /ayuda para ver los comandos disponibles."
-                        )
-                        self.send_message(welcome, force=True, target_chat_id=incoming_chat)
-                        continue
-
-                    if self._command_handler and self._loop_runner:
-                        try:
-                            reply = self._loop_runner(self._command_handler(cmd, args))
-                        except Exception:
-                            reply = "Ocurrió un error al ejecutar el comando."
-                        self.send_message(reply, force=True, target_chat_id=incoming_chat)
+                )
             except Exception as exc:
-                self.commands_status = f"Reconectando polling ({type(exc).__name__})."
-                self._stop_event.wait(4.0)
+                reason = getattr(exc, "reason", None)
+                detail = str(reason or exc or type(exc).__name__)
+                self.commands_active = False
+                self.commands_status = f"Reconectando polling ({detail})."
+                logger.warning("Error en polling de Telegram: %s", detail)
+                self._wakeup_event.wait(timeout=4.0)
+            finally:
+                self._get_updates_lock.release()

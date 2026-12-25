@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,6 +12,44 @@ import type {
 const MAX_PREVIEW_BYTES = 512 * 1024;
 const MAX_EDIT_BYTES = 1024 * 1024;
 export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES = 10_000;
+const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
+
+const ARCHIVE_EXTENSIONS: Array<[string, string]> = [
+  ['.tar.gz', 'tar.gz'],
+  ['.tgz', 'tar.gz'],
+  ['.tar.bz2', 'tar.bz2'],
+  ['.tbz2', 'tar.bz2'],
+  ['.tar.xz', 'tar.xz'],
+  ['.txz', 'tar.xz'],
+  ['.tar', 'tar'],
+  ['.zip', 'zip'],
+];
+
+const COMPRESS_FORMATS: Record<string, { ext: string; canonical: 'zip' | 'tar' | 'tar.gz' }> = {
+  zip: { ext: '.zip', canonical: 'zip' },
+  tar: { ext: '.tar', canonical: 'tar' },
+  'tar.gz': { ext: '.tar.gz', canonical: 'tar.gz' },
+  tgz: { ext: '.tar.gz', canonical: 'tar.gz' },
+};
+
+export function detectArchiveFormat(filename: string): string | undefined {
+  const lower = (filename || '').toLowerCase();
+  for (const [ext, fmt] of ARCHIVE_EXTENSIONS) {
+    if (lower.endsWith(ext)) return fmt;
+  }
+  return undefined;
+}
+
+export function stripArchiveExtension(filename: string): string {
+  const lower = (filename || '').toLowerCase();
+  for (const [ext] of ARCHIVE_EXTENSIONS) {
+    if (lower.endsWith(ext) && filename.length > ext.length) {
+      return filename.slice(0, -ext.length);
+    }
+  }
+  return `${filename}_extracted`;
+}
 
 export interface FileAccessOptions {
   isForbiddenPath?: (absPath: string) => boolean;
@@ -118,6 +157,7 @@ export function getMediaKind(name: string): FileMediaKind {
   const ext = path.extname(lower);
   if (IMAGE_MIME_TYPES[ext]) return 'image';
   if (VIDEO_MIME_TYPES[ext]) return 'video';
+  if (detectArchiveFormat(lower)) return 'archive';
   if (
     EXTENSION_LANGUAGE_MAP[ext] ||
     lower === 'dockerfile' ||
@@ -337,6 +377,7 @@ export class FileBrowserService {
             !isDir && (effectiveKind === 'image' || effectiveKind === 'video')
               ? getMimeType(dirent.name)
               : undefined,
+          archiveFormat: !isDir && effectiveKind === 'archive' ? detectArchiveFormat(dirent.name) : undefined,
         });
       } catch {
         // Skip unreadable entries
@@ -517,6 +558,354 @@ export class FileBrowserService {
       throw new FileAccessError('Ya existe un archivo o carpeta con ese nombre.', 409);
     }
     fs.mkdirSync(targetFull, { recursive: false });
+  }
+
+  private runPythonArchiveHelper(payload: Record<string, unknown>, pyScript: string): Record<string, unknown> {
+    try {
+      const stdout = execFileSync('python3', ['-c', pyScript], {
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+        maxBuffer: 1024 * 1024,
+        timeout: 180_000,
+      });
+      return JSON.parse(stdout) as Record<string, unknown>;
+    } catch (err) {
+      const execErr = err as { stderr?: string; stdout?: string; message?: string };
+      const raw = (execErr.stderr || execErr.stdout || '').trim();
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as { error?: string; status?: number };
+          if (parsed.error) {
+            throw new FileAccessError(parsed.error, parsed.status || 400);
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof FileAccessError) throw parseErr;
+        }
+      }
+      throw new FileAccessError(
+        raw || execErr.message || 'No se pudo procesar el archivo comprimido.',
+        400
+      );
+    }
+  }
+
+  compressEntries(
+    rawPaths: string[],
+    format = 'zip',
+    archiveName = '',
+    destDirRaw = '',
+    accessOptions?: FileAccessOptions,
+    username?: string
+  ): {
+    name: string;
+    relativePath: string;
+    sizeBytes: number;
+    entryCount: number;
+    format: string;
+    destDir: string;
+  } {
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
+      throw new FileAccessError('Selecciona al menos un archivo o carpeta para comprimir.', 400);
+    }
+    const fmtCfg = COMPRESS_FORMATS[(format || 'zip').trim().toLowerCase()];
+    if (!fmtCfg) {
+      throw new FileAccessError('Formato inválido. Usa zip, tar o tar.gz.', 400);
+    }
+
+    const sources: string[] = [];
+    const seen = new Set<string>();
+    for (const rp of rawPaths) {
+      if (typeof rp !== 'string' || !rp.trim()) continue;
+      const resolved = this.resolveSafe(rp, true, accessOptions, { username });
+      if (!fs.existsSync(resolved)) {
+        throw new FileAccessError(`No se encontró: ${path.basename(rp)}`, 404);
+      }
+      const posix = resolved.split(path.sep).join('/');
+      if (PROTECTED_SYSTEM_DIRS.has(posix)) {
+        throw new FileAccessError('No se puede comprimir un directorio protegido del sistema.', 403);
+      }
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        sources.push(resolved);
+      }
+    }
+    if (sources.length === 0) {
+      throw new FileAccessError('No hay rutas válidas para comprimir.', 400);
+    }
+
+    const destDir = destDirRaw.trim()
+      ? this.resolveSafe(destDirRaw, true, accessOptions, { username, defaultToHome: true })
+      : path.dirname(sources[0]);
+    if (!fs.existsSync(destDir) || !fs.statSync(destDir).isDirectory()) {
+      throw new FileAccessError('La carpeta de destino no existe.', 404);
+    }
+
+    let name = archiveName.trim();
+    if (!name) {
+      const base = sources.length === 1 ? path.basename(sources[0]) : path.basename(destDir) || 'archivo';
+      name = `${base}${fmtCfg.ext}`;
+    }
+    if (name.includes('/') || name.includes('\\') || name.includes('\0') || name === '.' || name === '..') {
+      throw new FileAccessError('Nombre de archivo comprimido inválido.', 400);
+    }
+    const low = name.toLowerCase();
+    if (!low.endsWith(fmtCfg.ext)) {
+      for (const [ext] of ARCHIVE_EXTENSIONS) {
+        if (low.endsWith(ext)) {
+          name = name.slice(0, -ext.length);
+          break;
+        }
+      }
+      name = `${name}${fmtCfg.ext}`;
+    }
+    if (Buffer.byteLength(name, 'utf8') > 255) {
+      throw new FileAccessError('El nombre del archivo comprimido es demasiado largo.', 400);
+    }
+
+    const outputPath = path.resolve(destDir, name);
+    this.assertAllowed(outputPath, accessOptions);
+    if (fs.existsSync(outputPath)) {
+      throw new FileAccessError('Ya existe un archivo o carpeta con ese nombre.', 409);
+    }
+
+    const tmpPath = path.join(destDir, `.anodo-archive-${crypto.randomBytes(8).toString('hex')}.tmp`);
+    const script = [
+      'import json, os, stat, sys, tarfile, zipfile',
+      'from pathlib import Path',
+      'p = json.load(sys.stdin)',
+      'base_dir = Path(p["baseDir"]).resolve()',
+      'sources = [Path(s) for s in p["sources"]]',
+      'fmt = p["format"]',
+      'out_path = Path(p["outputPath"])',
+      'tmp_path = Path(p["tmpPath"])',
+      'max_entries = int(p["maxEntries"])',
+      'max_bytes = int(p["maxBytes"])',
+      'def protected(path_obj):',
+      '    try:',
+      '        rel = path_obj.relative_to(base_dir)',
+      '    except ValueError:',
+      '        return False',
+      '    parts = rel.parts',
+      '    if not parts: return False',
+      '    if parts[0] == ".anodo": return True',
+      '    n = parts[-1]',
+      '    return (n == ".env" or n.startswith(".env.")) and n != ".env.example"',
+      'count = 0; total = 0; items = []; used = set()',
+      'def add_item(fp, arc):',
+      '    if arc in used and fp.is_file():',
+      '        q = Path(arc); i = 1',
+      '        while arc in used:',
+      '            arc = str(q.with_name(f"{q.stem}_{i}{q.suffix}")); i += 1',
+      '    used.add(arc); items.append((fp, arc))',
+      'for src in sources:',
+      '    if src.is_file() and not src.is_symlink():',
+      '        st = src.stat(); count += 1; total += st.st_size',
+      '        if count > max_entries or total > max_bytes:',
+      '            print(json.dumps({"error":"Límite de compresión excedido.","status":400}), file=sys.stderr); sys.exit(1)',
+      '        add_item(src, src.name)',
+      '    elif src.is_dir() and not src.is_symlink():',
+      '        add_item(src, src.name); count += 1',
+      '        for root, dirs, files in os.walk(src, followlinks=False):',
+      '            rp = Path(root)',
+      '            dirs[:] = [d for d in sorted(dirs) if not (rp/d).is_symlink() and not protected(rp/d)]',
+      '            if rp != src:',
+      '                count += 1',
+      '                if count > max_entries:',
+      '                    print(json.dumps({"error":"Límite de entradas excedido.","status":400}), file=sys.stderr); sys.exit(1)',
+      '                add_item(rp, rp.relative_to(src.parent).as_posix())',
+      '            for fn in sorted(files):',
+      '                fp = rp/fn',
+      '                if fp.is_symlink() or protected(fp) or fp == tmp_path: continue',
+      '                st = fp.lstat()',
+      '                if not stat.S_ISREG(st.st_mode): continue',
+      '                count += 1; total += st.st_size',
+      '                if count > max_entries or total > max_bytes:',
+      '                    print(json.dumps({"error":"Límite de compresión excedido.","status":400}), file=sys.stderr); sys.exit(1)',
+      '                add_item(fp, fp.relative_to(src.parent).as_posix())',
+      'if not items:',
+      '    print(json.dumps({"error":"No se encontraron archivos para comprimir.","status":400}), file=sys.stderr); sys.exit(1)',
+      'try:',
+      '    if fmt == "zip":',
+      '        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:',
+      '            for fp, arc in items:',
+      '                if fp.is_dir(): zf.writestr(arc.rstrip("/") + "/", b"")',
+      '                else: zf.write(fp, arcname=arc)',
+      '    else:',
+      '        mode = "w:gz" if fmt == "tar.gz" else "w"',
+      '        with tarfile.open(tmp_path, mode) as tf:',
+      '            for fp, arc in items:',
+      '                tf.add(fp, arcname=arc, recursive=False)',
+      '    os.replace(str(tmp_path), str(out_path))',
+      'except Exception as e:',
+      '    tmp_path.unlink(missing_ok=True)',
+      '    print(json.dumps({"error":f"Error al comprimir: {e}","status":500}), file=sys.stderr); sys.exit(1)',
+      'print(json.dumps({"sizeBytes": out_path.stat().st_size, "entryCount": len(items)}))',
+    ].join('\n');
+
+    const out = this.runPythonArchiveHelper(
+      {
+        baseDir: this.baseDir,
+        sources,
+        format: fmtCfg.canonical,
+        outputPath,
+        tmpPath,
+        maxEntries: MAX_ARCHIVE_ENTRIES,
+        maxBytes: MAX_ARCHIVE_BYTES,
+      },
+      script
+    );
+
+    return {
+      name,
+      relativePath: outputPath.split(path.sep).join('/'),
+      sizeBytes: Number(out.sizeBytes || 0),
+      entryCount: Number(out.entryCount || 0),
+      format: fmtCfg.canonical,
+      destDir: destDir.split(path.sep).join('/'),
+    };
+  }
+
+  extractArchive(
+    archivePathRaw: string,
+    createSubfolder = false,
+    destDirRaw = '',
+    accessOptions?: FileAccessOptions,
+    username?: string
+  ): { destination: string; extractedCount: number; format: string } {
+    const archivePath = this.resolveSafe(archivePathRaw, true, accessOptions, { username });
+    if (!fs.existsSync(archivePath) || !fs.statSync(archivePath).isFile()) {
+      throw new FileAccessError('El archivo comprimido no existe.', 404);
+    }
+    const fmt = detectArchiveFormat(path.basename(archivePath));
+    if (!fmt) {
+      throw new FileAccessError(
+        'Formato no soportado. Admite .zip, .tar, .tar.gz, .tgz, .tar.bz2 y .tar.xz.',
+        400
+      );
+    }
+
+    const baseDest = destDirRaw.trim()
+      ? this.resolveSafe(destDirRaw, true, accessOptions, { username, defaultToHome: true })
+      : path.dirname(archivePath);
+    if (!fs.existsSync(baseDest) || !fs.statSync(baseDest).isDirectory()) {
+      throw new FileAccessError('La carpeta de destino no existe.', 404);
+    }
+
+    let destDir = baseDest;
+    if (createSubfolder) {
+      const stem = stripArchiveExtension(path.basename(archivePath));
+      destDir = path.join(baseDest, stem);
+      let idx = 1;
+      while (fs.existsSync(destDir)) {
+        destDir = path.join(baseDest, `${stem} (${idx})`);
+        idx += 1;
+      }
+      this.assertAllowed(destDir, accessOptions);
+      fs.mkdirSync(destDir, { recursive: true });
+    }
+
+    const script = [
+      'import json, os, shutil, stat, sys, tarfile, zipfile',
+      'from pathlib import Path',
+      'p = json.load(sys.stdin)',
+      'archive_path = Path(p["archivePath"])',
+      'dest_dir = Path(p["destDir"]).resolve()',
+      'base_dir = Path(p["baseDir"]).resolve()',
+      'fmt = p["format"]',
+      'max_entries = int(p["maxEntries"])',
+      'max_bytes = int(p["maxBytes"])',
+      'prefix = "/" if dest_dir.as_posix() == "/" else dest_dir.as_posix() + os.sep',
+      'def fail(msg, code=400):',
+      '    print(json.dumps({"error": msg, "status": code}), file=sys.stderr); sys.exit(1)',
+      'def protected(path_obj):',
+      '    try:',
+      '        rel = path_obj.relative_to(base_dir)',
+      '    except ValueError:',
+      '        return False',
+      '    parts = rel.parts',
+      '    if not parts: return False',
+      '    if parts[0] == ".anodo": return True',
+      '    n = parts[-1]',
+      '    return (n == ".env" or n.startswith(".env.")) and n != ".env.example"',
+      'def clean_rel(raw):',
+      '    norm = (raw or "").replace("\\\\", "/")',
+      '    if not norm or "\\x00" in norm: fail("Ruta inválida en el archivo.")',
+      '    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"): fail("Rutas absolutas no permitidas.")',
+      '    parts = []',
+      '    for part in norm.split("/"):',
+      '        if part in ("", "."): continue',
+      '        if part == "..": fail("Ruta peligrosa (..) detectada.")',
+      '        parts.append(part)',
+      '    return Path(*parts) if parts else None',
+      'def safe_target(rel):',
+      '    cand = Path(os.path.normpath(str(dest_dir / rel)))',
+      '    if not cand.as_posix().startswith(prefix): fail("Intento de extracción fuera del destino.")',
+      '    if protected(cand): fail("No se puede sobrescribir un archivo protegido.", 403)',
+      '    if cand.exists():',
+      '        rc = cand.resolve()',
+      '        if not rc.as_posix().startswith(prefix): fail("Intento de extracción fuera del destino.")',
+      '        if protected(rc): fail("No se puede sobrescribir un archivo protegido.", 403)',
+      '    return cand',
+      'extracted = 0; total = 0',
+      'try:',
+      '    if fmt == "zip":',
+      '        with zipfile.ZipFile(archive_path, "r") as zf:',
+      '            infos = zf.infolist()',
+      '            if len(infos) > max_entries: fail("Demasiadas entradas en el archivo.")',
+      '            for info in infos:',
+      '                rel = clean_rel(info.filename)',
+      '                if rel is None: continue',
+      '                if stat.S_ISLNK(info.external_attr >> 16): fail("Enlaces simbólicos no permitidos.")',
+      '                total += info.file_size',
+      '                if total > max_bytes: fail("El contenido descomprimido excede el límite (1 GB).")',
+      '                tgt = safe_target(rel)',
+      '                if info.is_dir(): tgt.mkdir(parents=True, exist_ok=True)',
+      '                else:',
+      '                    tgt.parent.mkdir(parents=True, exist_ok=True)',
+      '                    with zf.open(info, "r") as sf, open(tgt, "wb") as df:',
+      '                        shutil.copyfileobj(sf, df)',
+      '                    extracted += 1',
+      '    else:',
+      '        with tarfile.open(archive_path, "r:*") as tf:',
+      '            members = tf.getmembers()',
+      '            if len(members) > max_entries: fail("Demasiadas entradas en el archivo.")',
+      '            for m in members:',
+      '                rel = clean_rel(m.name)',
+      '                if rel is None: continue',
+      '                if m.issym() or m.islnk() or m.isdev() or m.isfifo(): fail("Enlaces o archivos especiales no permitidos.")',
+      '                total += m.size',
+      '                if total > max_bytes: fail("El contenido descomprimido excede el límite (1 GB).")',
+      '                tgt = safe_target(rel)',
+      '                if m.isdir(): tgt.mkdir(parents=True, exist_ok=True)',
+      '                elif m.isfile():',
+      '                    tgt.parent.mkdir(parents=True, exist_ok=True)',
+      '                    sf = tf.extractfile(m)',
+      '                    if sf is not None:',
+      '                        with sf, open(tgt, "wb") as df:',
+      '                            shutil.copyfileobj(sf, df)',
+      '                        extracted += 1',
+      'except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError) as e:',
+      '    fail(f"Archivo comprimido corrupto o inválido: {e}")',
+      'print(json.dumps({"extractedCount": extracted}))',
+    ].join('\n');
+
+    const out = this.runPythonArchiveHelper(
+      {
+        archivePath,
+        destDir,
+        baseDir: this.baseDir,
+        format: fmt,
+        maxEntries: MAX_ARCHIVE_ENTRIES,
+        maxBytes: MAX_ARCHIVE_BYTES,
+      },
+      script
+    );
+
+    return {
+      destination: destDir.split(path.sep).join('/'),
+      extractedCount: Number(out.extractedCount || 0),
+      format: fmt,
+    };
   }
 
   prepareUploadTarget(

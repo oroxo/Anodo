@@ -445,15 +445,6 @@ export class VaultManager {
 
     def.lastOpenedAt = new Date().toISOString();
     this.store.save();
-    const evt = this.store.addEvent(
-      'info',
-      'baul',
-      actor,
-      actorRole,
-      `Baúl cifrado abierto: ${def.name}`,
-      `Punto de montaje: ${def.mountDir}${isNew ? ' (baúl inicializado)' : ''}`
-    );
-    this.onEvent(evt);
 
     return {
       ok: true,
@@ -492,15 +483,6 @@ export class VaultManager {
       }
       def.lastClosedAt = new Date().toISOString();
       this.store.save();
-      const evt = this.store.addEvent(
-        'info',
-        'baul',
-        actor,
-        actorRole,
-        `Baúl cifrado cerrado: ${def.name}`,
-        'Carpeta desmontada correctamente.'
-      );
-      this.onEvent(evt);
       return {
         ok: true,
         message: `Baúl cifrado "${def.name}" cerrado y desmontado.`,

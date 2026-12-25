@@ -144,6 +144,11 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
       onNotify(res.statusText, 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : dict.telegram.errTest, 'error');
+      loadConfig()
+        .then((cfg) => setConfig(cfg))
+        .catch(() => {
+          // ignore refresh error
+        });
     } finally {
       setTesting(false);
     }

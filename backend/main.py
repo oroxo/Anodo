@@ -198,13 +198,15 @@ async def _handle_telegram_command(cmd: str, args: list[str]) -> str:
         return "\n".join(
             [
                 f"Comandos disponibles — Ánodo ({host})",
-                "/estado — CPU, RAM, disco y batería",
+                "/estado — CPU, RAM, disco, uptime y batería",
                 "/energia — Perfil de energía y estado de batería",
                 "/perfil <ahorro|equilibrado|rendimiento>",
                 "/servicios — Estado de servicios",
                 "/reiniciar <id_o_unidad>",
                 "/fastapi — Backends FastAPI",
+                "/restartapi <slug> — Reiniciar backend FastAPI",
                 "/openvpn — Clientes VPN activos",
+                "/baules — Resumen de baúles cifrados",
                 "/apagar confirmar — Apagado controlado",
             ]
         )
@@ -213,11 +215,15 @@ async def _handle_telegram_command(cmd: str, args: list[str]) -> str:
         bat_line = (
             f"Batería: {bat['percent']}% ({bat['state']})" if bat.get("detected") else "Energía: AC (sin batería)"
         )
+        uptime_sec = int(latest["host"].get("uptimeSeconds") or 0)
+        up_hours = uptime_sec // 3600
+        up_mins = (uptime_sec % 3600) // 60
         return (
             f"Estado — {host}\n"
             f"CPU: {latest['cpu']['usagePercent']}%\n"
             f"RAM: {latest['memory']['usagePercent']}%\n"
             f"Disco: {latest['primaryDiskPercent']}%\n"
+            f"Uptime: {up_hours}h {up_mins}m\n"
             f"{bat_line}"
         )
     if cmd == "/energia":
@@ -244,12 +250,14 @@ async def _handle_telegram_command(cmd: str, args: list[str]) -> str:
     if cmd == "/reiniciar":
         if not args:
             return "Uso: /reiniciar <id_o_unidad>"
-        target = args[0].lower()
+        target = " ".join(args).strip().lower()
         match = next(
             (
                 s
                 for s in process_manager.list_services()
-                if s["id"].lower() == target or s["unitName"].lower() == target
+                if s["id"].lower() == target
+                or s["unitName"].lower() == target
+                or s["name"].lower() == target
             ),
             None,
         )
@@ -260,15 +268,44 @@ async def _handle_telegram_command(cmd: str, args: list[str]) -> str:
     if cmd == "/fastapi":
         apps = process_manager.list_fastapi_apps()
         return (
-            "\n".join(f"• {a['name']} (:{a['port']}): {a['state']}" for a in apps)
+            "\n".join(f"• {a['name']} ({a['slug']}, :{a['port']}): {a['state']}" for a in apps)
             or "Sin backends FastAPI registrados."
         )
+    if cmd == "/restartapi":
+        if not args:
+            return "Uso: /restartapi <slug>"
+        target = " ".join(args).strip().lower()
+        match = next(
+            (
+                a
+                for a in process_manager.list_fastapi_apps()
+                if a["slug"].lower() == target or a["name"].lower() == target
+            ),
+            None,
+        )
+        if not match:
+            return f'Backend FastAPI "{target}" no encontrado. Consulta /fastapi.'
+        ok, msg = process_manager.control_fastapi(match["id"], "restart", "telegram", "Bot autorizado")
+        return f"✅ {msg}" if ok else f"⚠️ {msg}"
     if cmd == "/openvpn":
         st = openvpn_manager.get_status()
         lines = [f"OpenVPN: {st['serviceState']} · Activos: {len(st['activeClients'])}"]
         for c in st["activeClients"][:15]:
             lines.append(f"• {c['commonName']} ({c['virtualAddress'] or c['realAddress']})")
         return "\n".join(lines)
+    if cmd == "/baules":
+        all_vaults = store.list_vaults()
+        mounted_count = sum(
+            1
+            for v in all_vaults
+            if v.get("lastOpenedAt")
+            and (not v.get("lastClosedAt") or v["lastOpenedAt"] > v["lastClosedAt"])
+        )
+        return (
+            f"🔐 Baúles cifrados registrados: {len(all_vaults)} "
+            f"(último estado abierto aprox.: {mounted_count}). "
+            "Para abrir/cerrar usa el panel web por seguridad."
+        )
     if cmd == "/apagar":
         if len(args) < 1 or args[0].lower() != "confirmar":
             return "Para confirmar el apagado envía: /apagar confirmar"
@@ -719,8 +756,17 @@ async def put_telegram(request: Request, user: dict[str, Any] = Depends(require_
 
 
 @app.post("/api/telegram/test")
-def test_telegram(_user: dict[str, Any] = Depends(require_permission("telegram:manage"))):
-    res = telegram.send_message("Ánodo — Mensaje de prueba enviado correctamente desde FastAPI.", force=True)
+def test_telegram(user: dict[str, Any] = Depends(require_permission("telegram:manage"))):
+    latest = telemetry.get_latest()
+    message = "\n".join(
+        [
+            "✅ Prueba de alerta — Panel Ánodo",
+            f"Host: {latest['host']['hostname']}",
+            f"CPU: {latest['cpu']['usagePercent']}% · RAM: {latest['memory']['usagePercent']}% · Disco: {latest['primaryDiskPercent']}%",
+            f"Enviado por: {user['username']} ({user['roleName']})",
+        ]
+    )
+    res = telegram.send_message(message, force=True)
     if not res["ok"]:
         raise HTTPException(status_code=400, detail=res["detail"])
     return {
@@ -1114,6 +1160,90 @@ async def upload_file(
             target_dir.as_posix(), checker, username=user["username"], default_to_home=True
         ),
     }
+
+
+@app.post("/api/files/compress", status_code=201)
+async def compress_files(request: Request, user: dict[str, Any] = Depends(require_permission("files:manage"))):
+    body = await request.json()
+    raw_paths = body.get("paths")
+    if not isinstance(raw_paths, list):
+        raise HTTPException(status_code=400, detail="Debes enviar una lista de rutas en 'paths'.")
+    archive_format = str(body.get("format") or "zip")
+    archive_name = str(body.get("name") or "")
+    dest_dir = str(body.get("destDir") or "")
+    checker = _make_forbidden_checker(user["username"])
+    try:
+        info = file_browser.compress_entries(
+            [str(p) for p in raw_paths if isinstance(p, str)],
+            archive_format=archive_format,
+            archive_name=archive_name,
+            dest_dir_raw=dest_dir,
+            is_forbidden=checker,
+            username=user["username"],
+        )
+        emit_event(
+            store.add_event(
+                "info",
+                "archivos",
+                user["username"],
+                user["roleName"],
+                f"Archivo comprimido: {info['name']}",
+                f"{info['entryCount']} elemento(s) · {info['format']} · {info['relativePath']}",
+            )
+        )
+        return {
+            "ok": True,
+            "archive": {
+                "name": info["name"],
+                "relativePath": info["relativePath"],
+                "sizeBytes": info["sizeBytes"],
+                "entryCount": info["entryCount"],
+                "format": info["format"],
+            },
+            "listing": file_browser.list_directory(
+                info["destDir"], checker, username=user["username"], default_to_home=True
+            ),
+        }
+    except FileAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@app.post("/api/files/extract")
+async def extract_file(request: Request, user: dict[str, Any] = Depends(require_permission("files:manage"))):
+    body = await request.json()
+    archive_path = str(body.get("path") or "")
+    create_subfolder = bool(body.get("createSubfolder"))
+    dest_dir = str(body.get("destDir") or "")
+    checker = _make_forbidden_checker(user["username"])
+    try:
+        info = file_browser.extract_archive(
+            archive_path,
+            create_subfolder=create_subfolder,
+            dest_dir_raw=dest_dir,
+            is_forbidden=checker,
+            username=user["username"],
+        )
+        emit_event(
+            store.add_event(
+                "info",
+                "archivos",
+                user["username"],
+                user["roleName"],
+                f"Archivo descomprimido: {Path(archive_path).name}",
+                f"{info['extractedCount']} archivo(s) en {info['destination']}",
+            )
+        )
+        list_target = Path(archive_path).parent.as_posix() if create_subfolder and not dest_dir else info["destination"]
+        return {
+            "ok": True,
+            "destination": info["destination"],
+            "extractedCount": info["extractedCount"],
+            "listing": file_browser.list_directory(
+                list_target, checker, username=user["username"], default_to_home=True
+            ),
+        }
+    except FileAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
 
 @app.delete("/api/files")
