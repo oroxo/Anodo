@@ -641,7 +641,14 @@ export function OverviewView({
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              systemd {host.systemctlAvailable ? dict.common.available : dict.common.unavailable}
+              {host.initSystem === 'sysvinit'
+                ? 'SysVinit'
+                : host.initSystem === 'openrc'
+                  ? 'OpenRC'
+                  : 'systemd'}{' '}
+              {host.serviceManagerAvailable ?? host.systemctlAvailable
+                ? dict.common.available
+                : dict.common.unavailable}
             </span>
             <span aria-hidden="true">·</span>
             <span>

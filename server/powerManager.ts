@@ -370,8 +370,12 @@ export class PowerManager {
 
     // Schedule graceful poweroff 2s later so HTTP/Telegram responses flush cleanly
     setTimeout(() => {
-      execFile('shutdown', ['-h', 'now', `Apagado solicitado por ${actor}`], { timeout: 5000 }, () => {
-        execFile('systemctl', ['poweroff'], { timeout: 5000 }, () => {});
+      execFile('shutdown', ['-h', 'now', `Apagado solicitado por ${actor}`], { timeout: 5000 }, (err) => {
+        if (!err) return;
+        execFile('systemctl', ['poweroff'], { timeout: 5000 }, (err2) => {
+          if (!err2) return;
+          execFile('poweroff', [], { timeout: 5000 }, () => {});
+        });
       });
     }, 2000);
 

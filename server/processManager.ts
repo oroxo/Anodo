@@ -22,6 +22,7 @@ import {
   resolveConfinedPath,
 } from './security.ts';
 import type { StoredFastApiDef, StoredServiceDef, StateStore } from './store.ts';
+import { controlUnit, probeUnitStatus } from './serviceControl.ts';
 import type { TelemetryCollector } from './telemetry.ts';
 import type { TelegramNotifier } from './telegram.ts';
 
@@ -144,60 +145,28 @@ export class ProcessManager {
         ? `Puerto local ${def.port} aceptando conexiones`
         : `Puerto local ${def.port} sin respuesta`;
     } else if (def.kind === 'systemd') {
-      if (caps.systemctlAvailable && isValidSystemdUnit(def.unitName)) {
-        try {
-          const { stdout } = await execFileAsync('systemctl', ['is-active', def.unitName], {
-            timeout: 2500,
-          });
-          const status = stdout.trim();
-          if (status === 'active') {
+      const mgrOk = caps.serviceManagerAvailable ?? caps.systemctlAvailable;
+      if (mgrOk && isValidSystemdUnit(def.unitName)) {
+        const probed = await probeUnitStatus(def.unitName);
+        state = probed.state;
+        stateDetail = probed.detail;
+        pid = probed.pid;
+        memoryBytes = probed.memoryBytes;
+        if (state === 'unavailable' && def.port) {
+          const open = await this.checkTcpPort(def.port);
+          if (open) {
             state = 'active';
-            stateDetail = 'activo (systemd)';
-            try {
-              const show = await execFileAsync(
-                'systemctl',
-                ['show', '--property=MainPID,MemoryCurrent', '--value', def.unitName],
-                { timeout: 2000 }
-              );
-              const lines = show.stdout.trim().split('\n');
-              const parsedPid = Number(lines[0]);
-              const parsedMem = Number(lines[1]);
-              if (parsedPid > 0) pid = parsedPid;
-              if (parsedMem > 0 && Number.isFinite(parsedMem)) memoryBytes = parsedMem;
-            } catch {
-              // Optional metadata
-            }
-          } else if (status === 'failed') {
-            state = 'failed';
-            stateDetail = 'falló en systemd';
-          } else {
-            state = 'inactive';
-            stateDetail = `${status || 'inactivo'} (systemd)`;
-          }
-        } catch (err) {
-          const out =
-            err && typeof err === 'object' && 'stdout' in err
-              ? String((err as { stdout: unknown }).stdout).trim()
-              : '';
-          if (out === 'failed') {
-            state = 'failed';
-            stateDetail = 'falló en systemd';
-          } else if (out === 'inactive' || out === 'unknown') {
-            state = 'inactive';
-            stateDetail = `${out} (systemd)`;
-          } else {
-            state = 'unavailable';
-            stateDetail = 'unidad no instalada o sin permisos';
+            stateDetail = `Puerto ${def.port} activo`;
           }
         }
       } else if (def.port) {
         const open = await this.checkTcpPort(def.port);
         if (open) {
           state = 'active';
-          stateDetail = `Puerto ${def.port} activo (sin systemd)`;
+          stateDetail = `Puerto ${def.port} activo (sin gestor init)`;
         } else {
           state = 'unavailable';
-          stateDetail = `Sin systemd · puerto ${def.port} cerrado`;
+          stateDetail = `Sin gestor init · puerto ${def.port} cerrado`;
         }
       }
     }
@@ -342,30 +311,31 @@ export class ProcessManager {
     }
 
     const caps = this.telemetry.getCapabilities();
-    if (!caps.systemctlAvailable) {
+    const mgrOk = caps.serviceManagerAvailable ?? caps.systemctlAvailable;
+    if (!mgrOk) {
       const evt = this.store.addEvent(
         'warning',
         'servicios',
         actor,
         actorRole,
         `Control ${action} omitido en ${def.unitName}`,
-        'Este entorno no cuenta con systemctl. Despliega el panel en un servidor Linux con systemd para ejecutar reinicios remotos.'
+        'Este entorno no cuenta con systemd, SysVinit ni OpenRC.'
       );
       this.onEvent(evt);
       return {
         ok: false,
         message:
-          'systemctl no está disponible en este entorno contenedor. Los servicios systemd se controlan automáticamente al desplegar en un host Linux.',
+          'No hay un gestor de servicios (systemd, SysVinit u OpenRC) disponible en este entorno.',
         service: await this.probeService(def),
       };
     }
 
     if (!isValidSystemdUnit(def.unitName)) {
-      return { ok: false, message: 'Nombre de unidad systemd inválido.' };
+      return { ok: false, message: 'Nombre de unidad inválido.' };
     }
 
-    try {
-      await execFileAsync('systemctl', [action, def.unitName], { timeout: 15000 });
+    const result = await controlUnit(def.unitName, action);
+    if (result.ok) {
       def.lastActionAt = nowIso;
       if (action === 'restart') def.restartCount += 1;
       this.store.save();
@@ -375,42 +345,41 @@ export class ProcessManager {
         actor,
         actorRole,
         `Servicio ${def.unitName}: ${action}`,
-        `Acción ejecutada mediante systemctl por ${actor}.`
+        `Acción ejecutada mediante ${result.initSystem} por ${actor}.`
       );
       this.onEvent(evt);
       this.onServicesChange();
       this.telegram.notifyEvent(
         'service',
         `Servicio ${def.name}: ${action}`,
-        `Unidad: ${def.unitName} · Ejecutado por ${actor} (${actorRole})`
+        `Unidad: ${def.unitName} (${result.initSystem}) · Ejecutado por ${actor} (${actorRole})`
       );
       return {
         ok: true,
-        message: `Acción "${action}" ejecutada en ${def.name}.`,
-        service: await this.probeService(def),
-      };
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : 'Error ejecutando systemctl';
-      const evt = this.store.addEvent(
-        'error',
-        'servicios',
-        actor,
-        actorRole,
-        `Fallo al ejecutar ${action} en ${def.unitName}`,
-        detail.slice(0, 300)
-      );
-      this.onEvent(evt);
-      this.telegram.notifyEvent(
-        'service',
-        `Fallo de servicio: ${def.name}`,
-        `Acción: ${action} · ${detail.slice(0, 200)}`
-      );
-      return {
-        ok: false,
-        message: `No se pudo ejecutar "${action}" en ${def.name}: verifica permisos del usuario del servicio para systemctl.`,
+        message: `Acción "${action}" ejecutada en ${def.name} (${result.initSystem}).`,
         service: await this.probeService(def),
       };
     }
+
+    const evt = this.store.addEvent(
+      'error',
+      'servicios',
+      actor,
+      actorRole,
+      `Fallo al ejecutar ${action} en ${def.unitName}`,
+      result.message.slice(0, 300)
+    );
+    this.onEvent(evt);
+    this.telegram.notifyEvent(
+      'service',
+      `Fallo de servicio: ${def.name}`,
+      `Acción: ${action} (${result.initSystem}) · ${result.message.slice(0, 200)}`
+    );
+    return {
+      ok: false,
+      message: `No se pudo ejecutar "${action}" en ${def.name} (${result.initSystem}): verifica permisos del servicio.`,
+      service: await this.probeService(def),
+    };
   }
 
   private getVenvBins(venvPath: string): { python: string; pip: string; uvicorn: string } {

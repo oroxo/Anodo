@@ -833,7 +833,12 @@ def delete_role(role_id: str, user: dict[str, Any] = Depends(require_permission(
 @app.get("/api/files")
 def list_files(path: str = Query(default=""), user: dict[str, Any] = Depends(require_permission("files:read"))):
     try:
-        return file_browser.list_directory(path, _make_forbidden_checker(user["username"]))
+        return file_browser.list_directory(
+            path,
+            _make_forbidden_checker(user["username"]),
+            username=user["username"],
+            default_to_home=True,
+        )
     except FileAccessError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
@@ -841,7 +846,9 @@ def list_files(path: str = Query(default=""), user: dict[str, Any] = Depends(req
 @app.get("/api/files/preview")
 def preview_file(path: str = Query(default=""), user: dict[str, Any] = Depends(require_permission("files:read"))):
     try:
-        return file_browser.preview_file(path, _make_forbidden_checker(user["username"]))
+        return file_browser.preview_file(
+            path, _make_forbidden_checker(user["username"]), username=user["username"]
+        )
     except FileAccessError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
@@ -854,6 +861,7 @@ async def save_file(request: Request, user: dict[str, Any] = Depends(require_per
             str(body.get("path") or ""),
             str(body.get("content") or ""),
             _make_forbidden_checker(user["username"]),
+            username=user["username"],
         )
         emit_event(store.add_event("info", "archivos", user["username"], user["roleName"], f"Archivo editado: {res['name']}", res["relativePath"]))
         return res
@@ -866,7 +874,9 @@ async def media_ticket(request: Request, user: dict[str, Any] = Depends(require_
     body = await request.json()
     rel = str(body.get("path") or "")
     try:
-        info = file_browser.get_media_info(rel, _make_forbidden_checker(user["username"]))
+        info = file_browser.get_media_info(
+            rel, _make_forbidden_checker(user["username"]), username=user["username"]
+        )
         ticket = sign_media_ticket(user["username"], rel, user["authSource"])
         return {
             "ticket": ticket,
@@ -894,7 +904,9 @@ def stream_media(ticket: str = Query(default=""), range_hdr: str | None = Header
             raise HTTPException(status_code=403, detail="Permiso revocado.")
 
     try:
-        info = file_browser.get_media_info(payload["path"], _make_forbidden_checker(payload["sub"]))
+        info = file_browser.get_media_info(
+            payload["path"], _make_forbidden_checker(payload["sub"]), username=payload["sub"]
+        )
     except FileAccessError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
@@ -937,7 +949,9 @@ def stream_media(ticket: str = Query(default=""), range_hdr: str | None = Header
 @app.get("/api/files/download")
 def download_file(path: str = Query(default=""), user: dict[str, Any] = Depends(require_permission("files:read"))):
     try:
-        full, name = file_browser.get_download_path(path, _make_forbidden_checker(user["username"]))
+        full, name = file_browser.get_download_path(
+            path, _make_forbidden_checker(user["username"]), username=user["username"]
+        )
         return FileResponse(full, filename=name, media_type="application/octet-stream")
     except FileAccessError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
@@ -950,9 +964,11 @@ async def mkdir(request: Request, user: dict[str, Any] = Depends(require_permiss
     name = str(body.get("name") or "")
     checker = _make_forbidden_checker(user["username"])
     try:
-        file_browser.create_directory(parent_path, name, checker)
-        emit_event(store.add_event("info", "archivos", user["username"], user["roleName"], f"Carpeta creada: {name}", f"/{parent_path}"))
-        return file_browser.list_directory(parent_path, checker)
+        file_browser.create_directory(parent_path, name, checker, username=user["username"])
+        emit_event(store.add_event("info", "archivos", user["username"], user["roleName"], f"Carpeta creada: {name}", f"{parent_path or '~'}"))
+        return file_browser.list_directory(
+            parent_path, checker, username=user["username"], default_to_home=True
+        )
     except FileAccessError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
     except FileExistsError:
@@ -962,8 +978,10 @@ async def mkdir(request: Request, user: dict[str, Any] = Depends(require_permiss
 @app.delete("/api/files")
 def delete_file(path: str = Query(default=""), user: dict[str, Any] = Depends(require_permission("files:manage"))):
     try:
-        file_browser.delete_entry(path, _make_forbidden_checker(user["username"]))
-        emit_event(store.add_event("warning", "archivos", user["username"], user["roleName"], "Elemento eliminado", f"/{path}"))
+        file_browser.delete_entry(
+            path, _make_forbidden_checker(user["username"]), username=user["username"]
+        )
+        emit_event(store.add_event("warning", "archivos", user["username"], user["roleName"], "Elemento eliminado", path))
         return {"ok": True}
     except FileAccessError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
@@ -977,6 +995,7 @@ async def rename_file(request: Request, user: dict[str, Any] = Depends(require_p
             str(body.get("path") or ""),
             str(body.get("newName") or ""),
             _make_forbidden_checker(user["username"]),
+            username=user["username"],
         )
         emit_event(store.add_event("info", "archivos", user["username"], user["roleName"], f"Renombrado: {entry['name']}", entry["relativePath"]))
         return {"ok": True, "entry": entry}
@@ -1073,16 +1092,26 @@ def download_openvpn_profile(username: str, _user: dict[str, Any] = Depends(requ
 
 
 # ---- Encrypted Vaults (per-user isolated) ----
+def _vaults_meta(username: str) -> dict[str, Any]:
+    caps = telemetry.get_capabilities()
+    return {
+        "vaults": vault_manager.list_vaults(username),
+        "baseDir": str(vault_manager.vault_base_dir),
+        "encfsAvailable": bool(caps.get("encfsAvailable")),
+        "fusermountAvailable": bool(caps.get("fusermountAvailable")),
+    }
+
+
 @app.get("/api/vaults")
 def list_vaults(user: dict[str, Any] = Depends(require_permission("metrics:read"))):
-    return {"vaults": vault_manager.list_vaults(user["username"])}
+    return _vaults_meta(user["username"])
 
 
 @app.post("/api/vaults", status_code=201)
 async def create_vault(request: Request, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
     try:
         vault = vault_manager.register_vault(await request.json(), user["username"], user["roleName"])
-        return {"vault": vault, "vaults": vault_manager.list_vaults(user["username"])}
+        return {"vault": vault, **_vaults_meta(user["username"])}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1090,9 +1119,15 @@ async def create_vault(request: Request, user: dict[str, Any] = Depends(require_
 @app.post("/api/vaults/{vault_id}/open")
 async def open_vault(vault_id: str, request: Request, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
     body = await request.json()
+    secret = str(body.get("passphrase") or body.get("password") or "")
     try:
-        vault = vault_manager.open_vault(vault_id, str(body.get("password") or ""), user["username"], user["roleName"])
-        return {"vault": vault, "vaults": vault_manager.list_vaults(user["username"])}
+        vault = vault_manager.open_vault(vault_id, secret, user["username"], user["roleName"])
+        return {
+            "ok": True,
+            "message": f"Baúl \"{vault['name']}\" abierto correctamente.",
+            "vault": vault,
+            **_vaults_meta(user["username"]),
+        }
     except VaultOwnershipError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except LookupError as exc:
@@ -1105,7 +1140,12 @@ async def open_vault(vault_id: str, request: Request, user: dict[str, Any] = Dep
 def close_vault(vault_id: str, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
     try:
         vault = vault_manager.close_vault(vault_id, user["username"], user["roleName"])
-        return {"vault": vault, "vaults": vault_manager.list_vaults(user["username"])}
+        return {
+            "ok": True,
+            "message": f"Baúl \"{vault['name']}\" cerrado correctamente.",
+            "vault": vault,
+            **_vaults_meta(user["username"]),
+        }
     except VaultOwnershipError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except LookupError as exc:
@@ -1119,7 +1159,7 @@ def delete_vault(vault_id: str, user: dict[str, Any] = Depends(require_permissio
     try:
         if not vault_manager.delete_vault(vault_id, user["username"], user["roleName"]):
             raise HTTPException(status_code=404, detail="Baúl cifrado no encontrado.")
-        return {"ok": True, "vaults": vault_manager.list_vaults(user["username"])}
+        return {"ok": True, **_vaults_meta(user["username"])}
     except VaultOwnershipError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
@@ -1159,7 +1199,14 @@ async def websocket_endpoint(ws: WebSocket):
             )
         )
         while True:
-            await ws.receive_text()
+            incoming = await ws.receive_text()
+            if len(incoming) <= 1024:
+                try:
+                    frame = json.loads(incoming)
+                    if frame.get("type") == "ping":
+                        await ws.send_text('{"type":"pong"}')
+                except ValueError:
+                    pass
     except (asyncio.TimeoutError, WebSocketDisconnect, ValueError, RuntimeError):
         pass
     finally:

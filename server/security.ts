@@ -438,15 +438,34 @@ export async function verifyOsCredentials(
   return { ok: false, method: 'none' };
 }
 
+const FALLBACK_BIN_DIRS = [
+  '/usr/local/sbin',
+  '/usr/local/bin',
+  '/usr/sbin',
+  '/usr/bin',
+  '/sbin',
+  '/bin',
+];
+
 export async function commandExists(bin: string): Promise<string | null> {
   if (!/^[a-zA-Z0-9_-]+$/.test(bin)) return null;
   try {
     const { stdout } = await execFileAsync('which', [bin], { timeout: 2000 });
     const found = stdout.trim().split('\n')[0];
-    return found || null;
+    if (found) return found;
   } catch {
-    return null;
+    // Fall through to standard system binary directories
   }
+  for (const dir of FALLBACK_BIN_DIRS) {
+    const candidate = path.join(dir, bin);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // continue
+    }
+  }
+  return null;
 }
 
 export function generateId(prefix: string): string {

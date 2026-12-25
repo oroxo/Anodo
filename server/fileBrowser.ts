@@ -138,6 +138,51 @@ export function getMimeType(name: string): string {
   return 'application/octet-stream';
 }
 
+const PROTECTED_SYSTEM_DIRS = new Set([
+  '/',
+  '/bin',
+  '/boot',
+  '/dev',
+  '/etc',
+  '/home',
+  '/lib',
+  '/lib32',
+  '/lib64',
+  '/opt',
+  '/proc',
+  '/root',
+  '/run',
+  '/sbin',
+  '/srv',
+  '/sys',
+  '/tmp',
+  '/usr',
+  '/var',
+]);
+
+export function getUserHomeDir(username: string | undefined, fallbackDir: string): string {
+  if (username) {
+    try {
+      const raw = fs.readFileSync('/etc/passwd', 'utf8');
+      for (const line of raw.split('\n')) {
+        if (!line || line.startsWith('#')) continue;
+        const parts = line.split(':');
+        if (parts.length >= 6 && parts[0] === username && parts[5]) {
+          const home = path.resolve(parts[5]);
+          if (fs.existsSync(home) && fs.statSync(home).isDirectory()) {
+            fs.accessSync(home, fs.constants.R_OK | fs.constants.X_OK);
+            return fs.realpathSync(home);
+          }
+          break;
+        }
+      }
+    } catch {
+      // fall back to baseDir
+    }
+  }
+  return path.resolve(fallbackDir);
+}
+
 export class FileBrowserService {
   private baseDir: string;
 
@@ -150,6 +195,10 @@ export class FileBrowserService {
 
   getRootDir(): string {
     return this.baseDir;
+  }
+
+  getHomeDir(username?: string): string {
+    return getUserHomeDir(username, this.baseDir);
   }
 
   private isProtectedInternalPath(absPath: string): boolean {
@@ -181,29 +230,39 @@ export class FileBrowserService {
   }
 
   private resolveSafe(
-    relativePath: string,
+    rawPath: string,
     verifyRealPath = true,
-    accessOptions?: FileAccessOptions
+    accessOptions?: FileAccessOptions,
+    options?: { username?: string; defaultToHome?: boolean }
   ): string {
-    const cleanRel = (relativePath || '').replace(/\0/g, '').replace(/^\/+/, '');
+    if (rawPath && rawPath.includes('\0')) {
+      throw new FileAccessError('Ruta inválida.', 400);
+    }
+    const clean = (rawPath || '').trim();
+    const homeDir = getUserHomeDir(options?.username, this.baseDir);
     const normalizedBase = path.resolve(this.baseDir);
-    const candidate = cleanRel ? path.resolve(normalizedBase, cleanRel) : normalizedBase;
 
-    if (candidate !== normalizedBase && !candidate.startsWith(normalizedBase + path.sep)) {
-      throw new FileAccessError('Acceso denegado: ruta fuera del directorio permitido.', 403);
+    let candidate: string;
+    if (!clean) {
+      candidate = options?.defaultToHome ? homeDir : normalizedBase;
+    } else if (clean === '~') {
+      candidate = homeDir;
+    } else if (clean.startsWith('~/')) {
+      candidate = path.resolve(homeDir, clean.slice(2));
+    } else if (clean.startsWith('/')) {
+      candidate = path.resolve(clean);
+    } else {
+      // Backward-compatible relative path resolved inside baseDir
+      candidate = path.resolve(normalizedBase, clean);
+      if (candidate !== normalizedBase && !candidate.startsWith(normalizedBase + path.sep)) {
+        throw new FileAccessError('Acceso denegado: ruta fuera del directorio permitido.', 403);
+      }
     }
 
     this.assertAllowed(candidate, accessOptions);
 
     if (verifyRealPath && fs.existsSync(candidate)) {
-      const realBase = fs.realpathSync(normalizedBase);
       const realTarget = fs.realpathSync(candidate);
-      if (realTarget !== realBase && !realTarget.startsWith(realBase + path.sep)) {
-        throw new FileAccessError(
-          'Acceso denegado: enlace simbólico fuera del directorio permitido.',
-          403
-        );
-      }
       this.assertAllowed(realTarget, accessOptions);
       return realTarget;
     }
@@ -219,15 +278,27 @@ export class FileBrowserService {
     return sizeBytes <= 64 * 1024 && ext === '';
   }
 
-  listDirectory(relativePath = '', accessOptions?: FileAccessOptions): FileListResponse {
-    const targetDir = this.resolveSafe(relativePath, true, accessOptions);
-    const realBase = fs.realpathSync(this.baseDir);
+  listDirectory(
+    targetPath = '',
+    accessOptions?: FileAccessOptions,
+    options?: { username?: string; defaultToHome?: boolean }
+  ): FileListResponse {
+    const targetDir = this.resolveSafe(targetPath, true, accessOptions, options);
+    if (!fs.existsSync(targetDir)) {
+      throw new FileAccessError('La carpeta indicada no existe.', 404);
+    }
     const stat = fs.statSync(targetDir);
     if (!stat.isDirectory()) {
-      throw new Error('La ruta indicada no es un directorio.');
+      throw new FileAccessError('La ruta indicada no es un directorio.', 400);
     }
 
-    const rawEntries = fs.readdirSync(targetDir, { withFileTypes: true });
+    let rawEntries: fs.Dirent[];
+    try {
+      rawEntries = fs.readdirSync(targetDir, { withFileTypes: true });
+    } catch {
+      throw new FileAccessError('Permiso denegado para leer este directorio.', 403);
+    }
+
     const entries: FileEntry[] = [];
 
     for (const dirent of rawEntries) {
@@ -237,8 +308,14 @@ export class FileBrowserService {
       }
       try {
         const st = fs.lstatSync(fullPath);
-        const rel = path.relative(realBase, fullPath).split(path.sep).join('/');
-        const isDir = dirent.isDirectory();
+        let isDir = dirent.isDirectory();
+        if (dirent.isSymbolicLink()) {
+          try {
+            isDir = fs.statSync(fullPath).isDirectory();
+          } catch {
+            // keep false
+          }
+        }
         const mediaKind: FileMediaKind = isDir ? 'other' : getMediaKind(dirent.name);
         const effectiveKind: FileMediaKind =
           !isDir && mediaKind === 'other' && st.size <= 64 * 1024 && path.extname(dirent.name) === ''
@@ -247,7 +324,7 @@ export class FileBrowserService {
 
         entries.push({
           name: dirent.name,
-          relativePath: rel,
+          relativePath: fullPath.split(path.sep).join('/'),
           isDir,
           sizeBytes: isDir ? 0 : st.size,
           modifiedAt: st.mtime.toISOString(),
@@ -270,27 +347,29 @@ export class FileBrowserService {
       return a.name.localeCompare(b.name, 'es');
     });
 
-    const currentRel = path.relative(realBase, targetDir).split(path.sep).join('/');
-    let parentPath: string | null = null;
-    if (currentRel) {
-      const parent = path.posix.dirname(currentRel);
-      parentPath = parent === '.' ? '' : parent;
-    }
+    const currentStr = targetDir.split(path.sep).join('/');
+    const parentPath = currentStr === '/' ? null : path.posix.dirname(currentStr);
+    const homeDir = this.getHomeDir(options?.username).split(path.sep).join('/');
 
     return {
-      rootLabel: path.basename(realBase) || '/',
-      currentPath: currentRel,
+      rootLabel: '/',
+      currentPath: currentStr,
+      absolutePath: currentStr,
+      homeDir,
       parentPath,
       entries,
     };
   }
 
-  previewFile(relativePath: string, accessOptions?: FileAccessOptions): FilePreviewResponse {
-    const fullPath = this.resolveSafe(relativePath, true, accessOptions);
-    const realBase = fs.realpathSync(this.baseDir);
+  previewFile(
+    targetPath: string,
+    accessOptions?: FileAccessOptions,
+    username?: string
+  ): FilePreviewResponse {
+    const fullPath = this.resolveSafe(targetPath, true, accessOptions, { username });
     const st = fs.statSync(fullPath);
     if (st.isDirectory()) {
-      throw new Error('No se puede previsualizar un directorio.');
+      throw new FileAccessError('No se puede previsualizar un directorio.', 400);
     }
 
     const readLen = Math.min(st.size, MAX_PREVIEW_BYTES);
@@ -303,14 +382,14 @@ export class FileBrowserService {
     }
 
     if (buffer.includes(0)) {
-      throw new Error('El archivo parece binario. Descárgalo para inspeccionarlo.');
+      throw new FileAccessError('El archivo parece binario. Descárgalo para inspeccionarlo.', 400);
     }
 
     const name = path.basename(fullPath);
     const truncated = st.size > MAX_PREVIEW_BYTES;
     return {
       name,
-      relativePath: path.relative(realBase, fullPath).split(path.sep).join('/'),
+      relativePath: fullPath.split(path.sep).join('/'),
       sizeBytes: st.size,
       modifiedAt: st.mtime.toISOString(),
       truncated,
@@ -321,31 +400,31 @@ export class FileBrowserService {
   }
 
   saveFile(
-    relativePath: string,
+    targetPath: string,
     content: string,
-    accessOptions?: FileAccessOptions
+    accessOptions?: FileAccessOptions,
+    username?: string
   ): FilePreviewResponse {
     if (typeof content !== 'string') {
-      throw new Error('Contenido de archivo inválido.');
+      throw new FileAccessError('Contenido de archivo inválido.', 400);
     }
     if (content.includes('\0')) {
-      throw new Error('El editor solo admite archivos de texto UTF-8 sin bytes binarios.');
+      throw new FileAccessError('El editor solo admite archivos de texto UTF-8 sin bytes binarios.', 400);
     }
     const byteLength = Buffer.byteLength(content, 'utf8');
     if (byteLength > MAX_EDIT_BYTES) {
-      throw new Error('El archivo supera el límite de edición de 1 MB.');
+      throw new FileAccessError('El archivo supera el límite de edición de 1 MB.', 400);
     }
 
-    const fullPath = this.resolveSafe(relativePath, true, accessOptions);
+    const fullPath = this.resolveSafe(targetPath, true, accessOptions, { username });
     if (!fs.existsSync(fullPath)) {
-      throw new Error('El archivo no existe.');
+      throw new FileAccessError('El archivo no existe.', 404);
     }
     const st = fs.statSync(fullPath);
     if (st.isDirectory()) {
-      throw new Error('No se puede guardar texto sobre un directorio.');
+      throw new FileAccessError('No se puede guardar texto sobre un directorio.', 400);
     }
 
-    // Atomic replacement preserving existing file permissions
     const dir = path.dirname(fullPath);
     const tmpPath = path.join(dir, `.anodo-edit-${crypto.randomBytes(6).toString('hex')}.tmp`);
     try {
@@ -361,11 +440,10 @@ export class FileBrowserService {
     }
 
     const updated = fs.statSync(fullPath);
-    const realBase = fs.realpathSync(this.baseDir);
     const name = path.basename(fullPath);
     return {
       name,
-      relativePath: path.relative(realBase, fullPath).split(path.sep).join('/'),
+      relativePath: fullPath.split(path.sep).join('/'),
       sizeBytes: updated.size,
       modifiedAt: updated.mtime.toISOString(),
       truncated: updated.size > MAX_PREVIEW_BYTES,
@@ -376,8 +454,9 @@ export class FileBrowserService {
   }
 
   getMediaInfo(
-    relativePath: string,
-    accessOptions?: FileAccessOptions
+    targetPath: string,
+    accessOptions?: FileAccessOptions,
+    username?: string
   ): {
     fullPath: string;
     name: string;
@@ -385,15 +464,15 @@ export class FileBrowserService {
     mimeType: string;
     mediaKind: FileMediaKind;
   } {
-    const fullPath = this.resolveSafe(relativePath, true, accessOptions);
+    const fullPath = this.resolveSafe(targetPath, true, accessOptions, { username });
     const st = fs.statSync(fullPath);
     if (st.isDirectory()) {
-      throw new Error('La ruta indicada es un directorio.');
+      throw new FileAccessError('La ruta indicada es un directorio.', 400);
     }
     const name = path.basename(fullPath);
     const mediaKind = getMediaKind(name);
     if (mediaKind !== 'image' && mediaKind !== 'video') {
-      throw new Error('Este archivo no es una imagen ni un video compatible.');
+      throw new FileAccessError('Este archivo no es una imagen ni un video compatible.', 400);
     }
     return {
       fullPath,
@@ -405,42 +484,45 @@ export class FileBrowserService {
   }
 
   getDownloadPath(
-    relativePath: string,
-    accessOptions?: FileAccessOptions
+    targetPath: string,
+    accessOptions?: FileAccessOptions,
+    username?: string
   ): { fullPath: string; name: string } {
-    const fullPath = this.resolveSafe(relativePath, true, accessOptions);
+    const fullPath = this.resolveSafe(targetPath, true, accessOptions, { username });
     const st = fs.statSync(fullPath);
     if (st.isDirectory()) {
-      throw new Error('No es posible descargar un directorio completo.');
+      throw new FileAccessError('No es posible descargar un directorio completo.', 400);
     }
     return { fullPath, name: path.basename(fullPath) };
   }
 
   createDirectory(
-    parentRelativePath: string,
+    parentPath: string,
     name: string,
-    accessOptions?: FileAccessOptions
+    accessOptions?: FileAccessOptions,
+    username?: string
   ): void {
     const cleanName = name.trim();
     if (!cleanName || cleanName.includes('/') || cleanName.includes('\\') || cleanName === '.' || cleanName === '..') {
-      throw new Error('Nombre de carpeta inválido.');
+      throw new FileAccessError('Nombre de carpeta inválido.', 400);
     }
-    const parentFull = this.resolveSafe(parentRelativePath, true, accessOptions);
-    const targetFull = this.resolveSafe(
-      path.join(path.relative(fs.realpathSync(this.baseDir), parentFull), cleanName),
-      false,
-      accessOptions
-    );
+    const parentFull = this.resolveSafe(parentPath, true, accessOptions, {
+      username,
+      defaultToHome: true,
+    });
+    const targetFull = path.join(parentFull, cleanName);
+    this.assertAllowed(targetFull, accessOptions);
     if (fs.existsSync(targetFull)) {
-      throw new Error('Ya existe un archivo o carpeta con ese nombre.');
+      throw new FileAccessError('Ya existe un archivo o carpeta con ese nombre.', 409);
     }
     fs.mkdirSync(targetFull, { recursive: false });
   }
 
   renameEntry(
-    relativePath: string,
+    targetPath: string,
     newName: string,
-    accessOptions?: FileAccessOptions
+    accessOptions?: FileAccessOptions,
+    username?: string
   ): { relativePath: string; name: string } {
     const cleanName = newName.trim();
     if (
@@ -451,31 +533,34 @@ export class FileBrowserService {
       cleanName === '.' ||
       cleanName === '..'
     ) {
-      throw new Error('Nombre inválido.');
+      throw new FileAccessError('Nombre inválido.', 400);
     }
-    const sourceFull = this.resolveSafe(relativePath, true, accessOptions);
-    const realBase = fs.realpathSync(this.baseDir);
-    if (sourceFull === realBase) {
-      throw new Error('No es posible renombrar el directorio raíz.');
+    const sourceFull = this.resolveSafe(targetPath, true, accessOptions, { username });
+    const sourcePosix = sourceFull.split(path.sep).join('/');
+    if (PROTECTED_SYSTEM_DIRS.has(sourcePosix) || sourceFull === path.resolve(this.baseDir)) {
+      throw new FileAccessError('No es posible renombrar un directorio protegido del sistema.', 403);
     }
-    const parentFull = path.dirname(sourceFull);
-    const targetRel = path.relative(realBase, path.join(parentFull, cleanName));
-    const targetFull = this.resolveSafe(targetRel, false, accessOptions);
+    const targetFull = path.join(path.dirname(sourceFull), cleanName);
+    this.assertAllowed(targetFull, accessOptions);
     if (fs.existsSync(targetFull)) {
-      throw new Error('Ya existe un archivo o carpeta con ese nombre.');
+      throw new FileAccessError('Ya existe un archivo o carpeta con ese nombre.', 409);
     }
     fs.renameSync(sourceFull, targetFull);
     return {
-      relativePath: path.relative(realBase, targetFull).split(path.sep).join('/'),
+      relativePath: targetFull.split(path.sep).join('/'),
       name: cleanName,
     };
   }
 
-  deleteEntry(relativePath: string, accessOptions?: FileAccessOptions): void {
-    const fullPath = this.resolveSafe(relativePath, true, accessOptions);
-    const realBase = fs.realpathSync(this.baseDir);
-    if (fullPath === realBase) {
-      throw new Error('No es posible eliminar el directorio raíz.');
+  deleteEntry(
+    targetPath: string,
+    accessOptions?: FileAccessOptions,
+    username?: string
+  ): void {
+    const fullPath = this.resolveSafe(targetPath, true, accessOptions, { username });
+    const posix = fullPath.split(path.sep).join('/');
+    if (PROTECTED_SYSTEM_DIRS.has(posix) || fullPath === path.resolve(this.baseDir)) {
+      throw new FileAccessError('No es posible eliminar un directorio protegido del sistema.', 403);
     }
     const st = fs.lstatSync(fullPath);
     if (st.isDirectory()) {

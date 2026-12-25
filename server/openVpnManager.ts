@@ -10,6 +10,7 @@ import type {
   ServiceState,
 } from '../src/shared/types.ts';
 import { isValidSystemdUnit, isValidVpnUsername, resolveConfinedPath } from './security.ts';
+import { controlUnit, detectInitSystem, probeUnitStatus } from './serviceControl.ts';
 import type { StateStore } from './store.ts';
 
 const execFileAsync = promisify(execFile);
@@ -320,28 +321,23 @@ export class OpenVpnManager {
     if (!this.systemctlAvailable) {
       return this.openvpnAvailable ? 'inactive' : 'unavailable';
     }
-    try {
-      const { stdout } = await execFileAsync('systemctl', ['is-active', this.serviceUnit], {
-        timeout: 3000,
-      });
-      const s = stdout.trim().toLowerCase();
-      if (s === 'active') return 'active';
-      if (s === 'failed') return 'failed';
-      return 'inactive';
-    } catch {
-      return 'inactive';
-    }
+    const probed = await probeUnitStatus(this.serviceUnit);
+    return probed.state;
   }
 
   async getStatus(): Promise<OpenVpnStatusResponse> {
     const { readable, clients } = this.parseStatusLog();
-    const serviceState = await this.getServiceState();
+    const [serviceState, initInfo] = await Promise.all([
+      this.getServiceState(),
+      detectInitSystem(),
+    ]);
     return {
       serviceState,
       serviceUnit: this.serviceUnit,
       openvpnAvailable: this.openvpnAvailable,
       easyrsaAvailable: this.easyrsaAvailable,
       systemctlAvailable: this.systemctlAvailable,
+      initSystem: initInfo.initSystem,
       statusLogPath: this.statusLogPath,
       statusLogReadable: readable,
       easyrsaDir: this.easyrsaDir,
@@ -359,12 +355,12 @@ export class OpenVpnManager {
     if (!this.systemctlAvailable) {
       return {
         ok: false,
-        message: 'systemctl no está disponible en este entorno para controlar OpenVPN.',
+        message: 'No hay gestor de servicios disponible en este entorno para controlar OpenVPN.',
         status: await this.getStatus(),
       };
     }
-    try {
-      await execFileAsync('systemctl', [action, this.serviceUnit], { timeout: 10_000 });
+    const res = await controlUnit(this.serviceUnit, action);
+    if (res.ok) {
       const labels = { start: 'iniciado', stop: 'detenido', restart: 'reiniciado' };
       const evt = this.store.addEvent(
         'info',
@@ -372,22 +368,20 @@ export class OpenVpnManager {
         actor,
         actorRole,
         `Servicio OpenVPN ${labels[action]}`,
-        `Unidad: ${this.serviceUnit}`
+        `Unidad: ${this.serviceUnit} (${res.initSystem})`
       );
       this.onEvent(evt);
       return {
         ok: true,
-        message: `OpenVPN (${this.serviceUnit}) ${labels[action]} correctamente.`,
-        status: await this.getStatus(),
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Error ejecutando systemctl.';
-      return {
-        ok: false,
-        message: `No se pudo ejecutar "${action}" sobre ${this.serviceUnit}: ${msg.slice(0, 160)}`,
+        message: `OpenVPN (${this.serviceUnit}) ${labels[action]} correctamente (${res.initSystem}).`,
         status: await this.getStatus(),
       };
     }
+    return {
+      ok: false,
+      message: `No se pudo ejecutar "${action}" sobre ${this.serviceUnit} (${res.initSystem}): ${res.message.slice(0, 160)}`,
+      status: await this.getStatus(),
+    };
   }
 
   async createUser(

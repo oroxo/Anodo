@@ -1220,8 +1220,13 @@ async function startServer(): Promise<void> {
 
   app.get('/api/files', requireAuth, requirePermission('files:read'), (req, res) => {
     try {
-      const rel = typeof req.query.path === 'string' ? req.query.path : '';
-      res.json(fileBrowser.listDirectory(rel, makeFileAccess(req.authUser!.username)));
+      const target = typeof req.query.path === 'string' ? req.query.path : '';
+      res.json(
+        fileBrowser.listDirectory(target, makeFileAccess(req.authUser!.username), {
+          username: req.authUser!.username,
+          defaultToHome: true,
+        })
+      );
     } catch (err) {
       handleFileRouteError(res, err, 'Error listando carpeta.');
     }
@@ -1229,8 +1234,10 @@ async function startServer(): Promise<void> {
 
   app.get('/api/files/preview', requireAuth, requirePermission('files:read'), (req, res) => {
     try {
-      const rel = typeof req.query.path === 'string' ? req.query.path : '';
-      res.json(fileBrowser.previewFile(rel, makeFileAccess(req.authUser!.username)));
+      const target = typeof req.query.path === 'string' ? req.query.path : '';
+      res.json(
+        fileBrowser.previewFile(target, makeFileAccess(req.authUser!.username), req.authUser!.username)
+      );
     } catch (err) {
       handleFileRouteError(res, err, 'Error abriendo archivo.');
     }
@@ -1238,16 +1245,21 @@ async function startServer(): Promise<void> {
 
   app.put('/api/files/save', requireAuth, requirePermission('files:manage'), (req, res) => {
     try {
-      const rel = typeof req.body?.path === 'string' ? req.body.path : '';
+      const target = typeof req.body?.path === 'string' ? req.body.path : '';
       const content = typeof req.body?.content === 'string' ? req.body.content : '';
-      const updated = fileBrowser.saveFile(rel, content, makeFileAccess(req.authUser!.username));
+      const updated = fileBrowser.saveFile(
+        target,
+        content,
+        makeFileAccess(req.authUser!.username),
+        req.authUser!.username
+      );
       const evt = store.addEvent(
         'info',
         'archivos',
         req.authUser!.username,
         req.authUser!.roleName,
         `Archivo editado: ${updated.name}`,
-        `Ruta: /${updated.relativePath} · Lenguaje: ${updated.language}`
+        `Ruta: ${updated.relativePath} · Lenguaje: ${updated.language}`
       );
       emitEvent(evt);
       res.json(updated);
@@ -1258,9 +1270,13 @@ async function startServer(): Promise<void> {
 
   app.post('/api/files/media-ticket', requireAuth, requirePermission('files:read'), (req, res) => {
     try {
-      const rel = typeof req.body?.path === 'string' ? req.body.path : '';
-      const info = fileBrowser.getMediaInfo(rel, makeFileAccess(req.authUser!.username));
-      const ticket = signMediaTicket(req.authUser!.username, rel, req.authUser!.authSource);
+      const target = typeof req.body?.path === 'string' ? req.body.path : '';
+      const info = fileBrowser.getMediaInfo(
+        target,
+        makeFileAccess(req.authUser!.username),
+        req.authUser!.username
+      );
+      const ticket = signMediaTicket(req.authUser!.username, target, req.authUser!.authSource);
       res.json({
         ticket,
         mimeType: info.mimeType,
@@ -1297,7 +1313,7 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      const info = fileBrowser.getMediaInfo(payload.path, makeFileAccess(payload.sub));
+      const info = fileBrowser.getMediaInfo(payload.path, makeFileAccess(payload.sub), payload.sub);
       const total = info.sizeBytes;
       const rangeHeader = req.headers.range;
 
@@ -1341,10 +1357,11 @@ async function startServer(): Promise<void> {
 
   app.get('/api/files/download', requireAuth, requirePermission('files:read'), (req, res) => {
     try {
-      const rel = typeof req.query.path === 'string' ? req.query.path : '';
+      const target = typeof req.query.path === 'string' ? req.query.path : '';
       const { fullPath, name } = fileBrowser.getDownloadPath(
-        rel,
-        makeFileAccess(req.authUser!.username)
+        target,
+        makeFileAccess(req.authUser!.username),
+        req.authUser!.username
       );
       res.download(fullPath, name);
     } catch (err) {
@@ -1357,17 +1374,22 @@ async function startServer(): Promise<void> {
       const parentPath = typeof req.body?.parentPath === 'string' ? req.body.parentPath : '';
       const name = typeof req.body?.name === 'string' ? req.body.name : '';
       const access = makeFileAccess(req.authUser!.username);
-      fileBrowser.createDirectory(parentPath, name, access);
+      fileBrowser.createDirectory(parentPath, name, access, req.authUser!.username);
       const evt = store.addEvent(
         'info',
         'archivos',
         req.authUser!.username,
         req.authUser!.roleName,
         `Carpeta creada: ${name}`,
-        `Ubicación: /${parentPath || ''}`
+        `Ubicación: ${parentPath || '~'}`
       );
       emitEvent(evt);
-      res.status(201).json(fileBrowser.listDirectory(parentPath, access));
+      res.status(201).json(
+        fileBrowser.listDirectory(parentPath, access, {
+          username: req.authUser!.username,
+          defaultToHome: true,
+        })
+      );
     } catch (err) {
       handleFileRouteError(res, err, 'No se pudo crear la carpeta.');
     }
@@ -1375,15 +1397,15 @@ async function startServer(): Promise<void> {
 
   app.delete('/api/files', requireAuth, requirePermission('files:manage'), (req, res) => {
     try {
-      const rel = typeof req.query.path === 'string' ? req.query.path : '';
-      fileBrowser.deleteEntry(rel, makeFileAccess(req.authUser!.username));
+      const target = typeof req.query.path === 'string' ? req.query.path : '';
+      fileBrowser.deleteEntry(target, makeFileAccess(req.authUser!.username), req.authUser!.username);
       const evt = store.addEvent(
         'warning',
         'archivos',
         req.authUser!.username,
         req.authUser!.roleName,
         'Elemento eliminado',
-        `Ruta: /${rel}`
+        `Ruta: ${target}`
       );
       emitEvent(evt);
       res.json({ ok: true });
@@ -1394,16 +1416,21 @@ async function startServer(): Promise<void> {
 
   app.post('/api/files/rename', requireAuth, requirePermission('files:manage'), (req, res) => {
     try {
-      const rel = typeof req.body?.path === 'string' ? req.body.path : '';
+      const target = typeof req.body?.path === 'string' ? req.body.path : '';
       const newName = typeof req.body?.newName === 'string' ? req.body.newName : '';
-      const renamed = fileBrowser.renameEntry(rel, newName, makeFileAccess(req.authUser!.username));
+      const renamed = fileBrowser.renameEntry(
+        target,
+        newName,
+        makeFileAccess(req.authUser!.username),
+        req.authUser!.username
+      );
       const evt = store.addEvent(
         'info',
         'archivos',
         req.authUser!.username,
         req.authUser!.roleName,
         `Elemento renombrado: ${renamed.name}`,
-        `Nueva ruta: /${renamed.relativePath}`
+        `Nueva ruta: ${renamed.relativePath}`
       );
       emitEvent(evt);
       res.json({ ok: true, entry: renamed });
@@ -1593,7 +1620,12 @@ async function startServer(): Promise<void> {
 
   app.post('/api/vaults/:id/open', requireAuth, requirePermission('vault:manage'), async (req, res) => {
     try {
-      const passphrase = typeof req.body?.passphrase === 'string' ? req.body.passphrase : '';
+      const passphrase =
+        typeof req.body?.passphrase === 'string'
+          ? req.body.passphrase
+          : typeof req.body?.password === 'string'
+            ? req.body.password
+            : '';
       const result = await vaultManager.openVault(
         req.params.id,
         passphrase,
@@ -1677,6 +1709,8 @@ async function startServer(): Promise<void> {
               },
             })
           );
+        } else if (msg.type === 'ping' && authenticated) {
+          ws.send('{"type":"pong"}');
         }
       } catch {
         // Ignore malformed packets

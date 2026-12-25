@@ -269,16 +269,19 @@ class PowerManager:
             }
 
         def _do_shutdown() -> None:
-            try:
-                subprocess.run(
-                    ["shutdown", "-h", "now"],
-                    shell=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                )
-            except OSError:
-                pass
+            for cmd in (["shutdown", "-h", "now"], ["poweroff"], ["halt", "-p"]):
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        shell=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        return
+                except OSError:
+                    continue
 
         timer = threading.Timer(1.0, _do_shutdown)
         timer.daemon = True

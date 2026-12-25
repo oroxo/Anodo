@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from .db import SQLiteStore, now_iso
 from .security import is_valid_systemd_unit, is_valid_vpn_username, resolve_confined_path
+from .service_control import control_unit, detect_init_system, probe_unit_status
 
 CANDIDATE_STATUS_LOGS = (
     "/var/log/openvpn/openvpn-status.log",
@@ -124,25 +125,7 @@ class OpenVpnManager:
     def _get_service_state(self) -> str:
         if not self.systemctl_available:
             return "unavailable"
-        try:
-            proc = subprocess.run(
-                ["systemctl", "is-active", self.service_unit],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                shell=False,
-                check=False,
-            )
-            val = proc.stdout.strip().lower()
-            if val == "active":
-                return "active"
-            if val == "failed":
-                return "failed"
-            if val in ("inactive", "dead"):
-                return "inactive"
-            return "degraded" if val else "unavailable"
-        except (OSError, subprocess.SubprocessError):
-            return "unavailable"
+        return probe_unit_status(self.service_unit)["state"]
 
     def _profile_path(self, username: str) -> Path | None:
         if not is_valid_vpn_username(username):
@@ -280,12 +263,14 @@ class OpenVpnManager:
             else:
                 merged[cert_user["username"]] = cert_user
 
+        init_sys, _ = detect_init_system()
         return {
             "serviceState": self._get_service_state(),
             "serviceUnit": self.service_unit,
             "openvpnAvailable": self.openvpn_available,
             "easyrsaAvailable": self.easyrsa_available,
             "systemctlAvailable": self.systemctl_available,
+            "initSystem": init_sys,
             "statusLogPath": self.status_log_path,
             "statusLogReadable": readable,
             "easyrsaDir": self.easyrsa_dir,
@@ -298,24 +283,17 @@ class OpenVpnManager:
         if action not in ("start", "stop", "restart"):
             raise ValueError("Acción OpenVPN no permitida.")
         if not self.systemctl_available:
-            raise RuntimeError("systemctl no está disponible en este entorno.")
-        proc = subprocess.run(
-            ["systemctl", action, self.service_unit],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            shell=False,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"No se pudo ejecutar '{action}' en {self.service_unit}.")
+            raise RuntimeError("No hay gestor de servicios disponible en este entorno.")
+        ok, detail_msg, init_sys = control_unit(self.service_unit, action)
+        if not ok:
+            raise RuntimeError(f"No se pudo ejecutar '{action}' en {self.service_unit} ({init_sys}): {detail_msg}")
         evt = self.store.add_event(
             "info",
             "openvpn",
             actor,
             actor_role,
             f"OpenVPN: {action}",
-            f"Unidad {self.service_unit}.",
+            f"Unidad {self.service_unit} ({init_sys}).",
         )
         self.on_event(evt)
         return self.get_status()

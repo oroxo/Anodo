@@ -158,13 +158,42 @@ export default function App() {
     [notify, dict.common.syncError]
   );
 
+  const userRef = useRef<AuthSessionUser | null>(user);
+  const loadInitialDataRef = useRef(loadInitialData);
+  const refreshBatteryRef = useRef(refreshBattery);
+
   useEffect(() => {
-    if (!token || !user) return;
-    void loadInitialData(token);
+    userRef.current = user;
+  }, [user]);
+
+  useEffect(() => {
+    loadInitialDataRef.current = loadInitialData;
+  }, [loadInitialData]);
+
+  useEffect(() => {
+    refreshBatteryRef.current = refreshBattery;
+  }, [refreshBattery]);
+
+  useEffect(() => {
+    if (!token) return;
+    void loadInitialDataRef.current(token);
 
     let disposed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    let pingTimer: number | null = null;
+    let retryDelayMs = 2000;
+
+    const clearTimers = () => {
+      if (reconnectTimer) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (pingTimer) {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+    };
 
     const connect = () => {
       if (disposed) return;
@@ -173,13 +202,23 @@ export default function App() {
       ws = new WebSocket(wsUrl);
 
       ws.onopen = () => {
+        retryDelayMs = 2000;
         ws?.send(JSON.stringify({ type: 'auth', token }));
         setWsState('connected');
+        if (pingTimer) window.clearInterval(pingTimer);
+        pingTimer = window.setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send('{"type":"ping"}');
+          }
+        }, 25000);
       };
 
       ws.onmessage = (event) => {
         try {
-          const msg = JSON.parse(String(event.data)) as { type: string; payload: unknown };
+          const msg = JSON.parse(String(event.data)) as { type: string; payload?: unknown };
+          if (msg.type === 'pong') return;
+          const activeUser = userRef.current;
+          const canReadEvents = Boolean(activeUser?.permissions.includes('events:read'));
           if (msg.type === 'init') {
             const p = msg.payload as {
               telemetry: TelemetrySnapshot;
@@ -190,7 +229,7 @@ export default function App() {
             setTelemetry(p.telemetry);
             setServices(p.services);
             setFastApiApps(p.fastapiApps);
-            if (Array.isArray(p.events) && user.permissions.includes('events:read')) {
+            if (Array.isArray(p.events) && canReadEvents) {
               setEvents(p.events);
             }
           } else if (msg.type === 'telemetry:tick') {
@@ -199,14 +238,14 @@ export default function App() {
             setServices(msg.payload as ServiceRecord[]);
           } else if (msg.type === 'fastapi:update') {
             setFastApiApps(msg.payload as FastApiInstance[]);
-          } else if (msg.type === 'event:new' && user.permissions.includes('events:read')) {
+          } else if (msg.type === 'event:new' && canReadEvents) {
             const incoming = msg.payload as ServerEvent;
             setEvents((prev) => {
               if (prev.some((e) => e.id === incoming.id)) return prev;
               return [incoming, ...prev].slice(0, 500);
             });
             if (incoming.category === 'energia') {
-              void refreshBattery();
+              void refreshBatteryRef.current();
             }
           }
         } catch {
@@ -215,6 +254,10 @@ export default function App() {
       };
 
       ws.onclose = (ev) => {
+        if (pingTimer) {
+          window.clearInterval(pingTimer);
+          pingTimer = null;
+        }
         if (disposed) return;
         if (ev.code === 4001) {
           setToken(null);
@@ -222,7 +265,9 @@ export default function App() {
           return;
         }
         setWsState('reconnecting');
-        reconnectTimer = window.setTimeout(connect, 2500);
+        const delay = retryDelayMs;
+        retryDelayMs = Math.min(retryDelayMs * 2, 15000);
+        reconnectTimer = window.setTimeout(connect, delay);
       };
 
       ws.onerror = () => {
@@ -234,10 +279,10 @@ export default function App() {
 
     return () => {
       disposed = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      clearTimers();
       ws?.close();
     };
-  }, [token, user, loadInitialData, refreshBattery]);
+  }, [token]);
 
   function handleAuthenticated(newToken: string, sessionUser: AuthSessionUser) {
     setToken(newToken);

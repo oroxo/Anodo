@@ -153,6 +153,8 @@ export interface TelemetryPoint {
   batteryPercent: number | null;
 }
 
+export type InitSystem = 'systemd' | 'sysvinit' | 'openrc' | 'none';
+
 export interface HostInfo {
   hostname: string;
   platform: string;
@@ -163,6 +165,8 @@ export interface HostInfo {
   pythonVersion: string | null;
   pythonPath: string | null;
   systemctlAvailable: boolean;
+  initSystem?: InitSystem;
+  serviceManagerAvailable?: boolean;
   pamtesterAvailable: boolean;
   fastapiBaseDir: string;
   primaryIp: string;
@@ -311,6 +315,8 @@ export interface FileEntry {
 export interface FileListResponse {
   rootLabel: string;
   currentPath: string;
+  absolutePath?: string;
+  homeDir?: string;
   parentPath: string | null;
   entries: FileEntry[];
 }
@@ -348,6 +354,8 @@ export interface SystemCapabilities {
   pythonPath: string | null;
   pythonVersion: string | null;
   systemctlAvailable: boolean;
+  initSystem?: InitSystem;
+  serviceManagerAvailable?: boolean;
   pamtesterAvailable: boolean;
   libpamAvailable: boolean;
   shadowReadable: boolean;
@@ -425,6 +433,7 @@ export interface OpenVpnStatusResponse {
   openvpnAvailable: boolean;
   easyrsaAvailable: boolean;
   systemctlAvailable: boolean;
+  initSystem?: InitSystem;
   statusLogPath: string;
   statusLogReadable: boolean;
   easyrsaDir: string;

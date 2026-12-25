@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowRight,
   Code2,
   Copy,
   Download,
@@ -10,6 +11,7 @@ import {
   Film,
   Folder,
   FolderPlus,
+  Home,
   Image as ImageIcon,
   LayoutGrid,
   List,
@@ -73,6 +75,7 @@ export function FilesView({
 }: FilesViewProps) {
   const { dict, locale, fmt } = useI18n();
   const [currentPath, setCurrentPath] = useState(initialPath);
+  const [addressInput, setAddressInput] = useState(initialPath);
   const [data, setData] = useState<FileListResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -150,6 +153,7 @@ export function FilesView({
         const res = await apiFetch<FileListResponse>(`/api/files${qs}`, { token });
         setData(res);
         setCurrentPath(res.currentPath);
+        setAddressInput(res.absolutePath || res.currentPath || '/');
       } catch (err) {
         onNotify(err instanceof Error ? err.message : dict.files.errReadDir, 'error');
       } finally {
@@ -159,9 +163,18 @@ export function FilesView({
     [token, onNotify, dict.files.errReadDir]
   );
 
+  const navigateTo = useCallback(
+    (target: string) => {
+      const clean = target.trim();
+      setAddressInput(clean || '~');
+      void loadDir(clean);
+    },
+    [loadDir]
+  );
+
   useEffect(() => {
-    void loadDir(currentPath);
-  }, [currentPath, loadDir]);
+    void loadDir(initialPath);
+  }, [initialPath, loadDir]);
 
   useEffect(() => {
     void loadVaults();
@@ -195,11 +208,12 @@ export function FilesView({
   }
 
   async function handleCopyPath(relPath: string) {
+    const formatted = relPath.startsWith('/') ? relPath : `/${relPath}`;
     try {
-      await navigator.clipboard.writeText(`/${relPath}`);
+      await navigator.clipboard.writeText(formatted);
       onNotify(dict.files.copiedPath, 'info');
     } catch {
-      onNotify(`/${relPath}`, 'info');
+      onNotify(formatted, 'info');
     }
   }
 
@@ -446,10 +460,12 @@ export function FilesView({
       if (
         vault.relativeMountPath &&
         (currentPath === vault.relativeMountPath ||
-          currentPath.startsWith(`${vault.relativeMountPath}/`))
+          currentPath.startsWith(`${vault.relativeMountPath}/`) ||
+          currentPath === vault.mountDir ||
+          currentPath.startsWith(`${vault.mountDir}/`))
       ) {
         clearViewer();
-        setCurrentPath('');
+        void loadDir(data?.homeDir || '');
       } else {
         await loadDir(currentPath);
       }
@@ -477,11 +493,15 @@ export function FilesView({
     }
   }
 
-  const breadcrumbs = currentPath
-    ? currentPath.split('/').map((part, idx, arr) => ({
-        label: part,
-        path: arr.slice(0, idx + 1).join('/'),
-      }))
+  const isAbsCurrent = currentPath.startsWith('/');
+  const breadcrumbs = currentPath && currentPath !== '/'
+    ? currentPath
+        .split('/')
+        .filter(Boolean)
+        .map((part, idx, arr) => ({
+          label: part,
+          path: `${isAbsCurrent ? '/' : ''}${arr.slice(0, idx + 1).join('/')}`,
+        }))
     : [];
 
   const filteredEntries = (data?.entries || []).filter((entry) => {
@@ -571,7 +591,7 @@ export function FilesView({
                   <button
                     onClick={() => {
                       clearViewer();
-                      setCurrentPath(vault.relativeMountPath!);
+                      navigateTo(vault.mountDir || vault.relativeMountPath!);
                     }}
                     className="ml-1 text-[#5EEAD4] hover:text-[#99F6E4] font-medium whitespace-nowrap"
                   >
@@ -705,36 +725,75 @@ export function FilesView({
         </form>
       )}
 
-      {/* Breadcrumbs & Toolbar */}
-      <div className="surface-card rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 flex-wrap text-xs font-mono min-w-0">
-          {data?.parentPath !== null && data?.parentPath !== undefined && (
-            <button
-              onClick={() => setCurrentPath(data.parentPath || '')}
-              title={dict.files.goUp}
-              className="p-1.5 mr-1 rounded-md text-[#94A3B8] hover:text-white hover:bg-slate-800/70 transition-colors"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-            </button>
-          )}
+      {/* Address Bar, Breadcrumbs & Toolbar */}
+      <div className="surface-card rounded-xl px-4 py-3 space-y-2.5">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            navigateTo(addressInput);
+          }}
+          className="flex items-center gap-2"
+        >
           <button
-            onClick={() => setCurrentPath('')}
-            className="text-[#14B8A6] hover:text-[#2DD4BF] font-medium"
+            type="button"
+            disabled={data?.parentPath === null || data?.parentPath === undefined}
+            onClick={() => {
+              if (data?.parentPath !== null && data?.parentPath !== undefined) {
+                navigateTo(data.parentPath);
+              }
+            }}
+            title={dict.files.goUp}
+            className="p-2 rounded-lg bg-[#0D1117] border border-slate-800 text-[#94A3B8] hover:text-white hover:border-slate-700 disabled:opacity-40 transition-colors shrink-0"
           >
-            {data?.rootLabel || dict.files.root}
+            <ArrowLeft className="w-3.5 h-3.5" />
           </button>
-          {breadcrumbs.map((bc) => (
-            <React.Fragment key={bc.path}>
-              <span className="text-slate-600">/</span>
-              <button
-                onClick={() => setCurrentPath(bc.path)}
-                className="text-[#CBD5E1] hover:text-white truncate max-w-[160px]"
-              >
-                {bc.label}
-              </button>
-            </React.Fragment>
-          ))}
-        </div>
+          <button
+            type="button"
+            onClick={() => navigateTo(data?.homeDir || '~')}
+            title={dict.files.homeDir}
+            className="p-2 rounded-lg bg-[#0D1117] border border-slate-800 text-[#14B8A6] hover:text-[#2DD4BF] hover:border-slate-700 transition-colors shrink-0"
+          >
+            <Home className="w-3.5 h-3.5" />
+          </button>
+          <input
+            type="text"
+            aria-label={dict.files.addressBarAria}
+            value={addressInput}
+            onChange={(e) => setAddressInput(e.target.value)}
+            placeholder={dict.files.addressPlaceholder}
+            spellCheck={false}
+            className="flex-1 min-w-0 px-3 py-1.5 text-xs font-mono rounded-lg bg-[#0D1117] border border-slate-800 text-white placeholder:text-[#64748B] focus:outline-none focus:border-[#14B8A6]"
+          />
+          <button
+            type="submit"
+            disabled={loading}
+            className="flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg bg-[#14B8A6]/15 border border-[#14B8A6]/40 text-[#5EEAD4] hover:bg-[#14B8A6]/25 disabled:opacity-50 transition-colors shrink-0"
+          >
+            <span>{dict.files.goToPath}</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </form>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-1.5 flex-wrap text-xs font-mono min-w-0">
+            <button
+              onClick={() => navigateTo('/')}
+              className="text-[#14B8A6] hover:text-[#2DD4BF] font-medium"
+            >
+              {data?.rootLabel || '/'}
+            </button>
+            {breadcrumbs.map((bc) => (
+              <React.Fragment key={bc.path}>
+                <span className="text-slate-600">/</span>
+                <button
+                  onClick={() => navigateTo(bc.path)}
+                  className="text-[#CBD5E1] hover:text-white truncate max-w-[160px]"
+                >
+                  {bc.label}
+                </button>
+              </React.Fragment>
+            ))}
+          </div>
 
         <div className="flex items-center gap-2 w-full sm:w-auto">
           <div className="relative flex-1 sm:w-52">
@@ -767,6 +826,7 @@ export function FilesView({
               <LayoutGrid className="w-3.5 h-3.5" />
             </button>
           </div>
+        </div>
         </div>
       </div>
 

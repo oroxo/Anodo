@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from .security import can_read_shadow, command_exists, detect_libpam
+from .service_control import detect_init_system
 
 HISTORY_LIMIT = 60
 VIRTUAL_FS = {
@@ -252,6 +253,8 @@ class TelemetryCollector:
             "pythonPath": sys.executable,
             "pythonVersion": platform.python_version(),
             "systemctlAvailable": False,
+            "initSystem": "none",
+            "serviceManagerAvailable": False,
             "pamtesterAvailable": False,
             "libpamAvailable": False,
             "shadowReadable": False,
@@ -295,6 +298,8 @@ class TelemetryCollector:
         pamtester = command_exists("pamtester")
         libpam = detect_libpam()
         shadow = can_read_shadow()
+        init_system, _init_bins = detect_init_system()
+        service_mgr_ok = init_system in ("systemd", "sysvinit", "openrc")
         self.encfs_path = command_exists("encfs")
         self.fusermount_path = command_exists("fusermount3") or command_exists("fusermount")
 
@@ -302,7 +307,9 @@ class TelemetryCollector:
             {
                 "pythonPath": python_path,
                 "pythonVersion": python_ver,
-                "systemctlAvailable": command_exists("systemctl") is not None,
+                "systemctlAvailable": service_mgr_ok,
+                "initSystem": init_system,
+                "serviceManagerAvailable": service_mgr_ok,
                 "pamtesterAvailable": pamtester is not None,
                 "libpamAvailable": libpam,
                 "shadowReadable": shadow,
@@ -400,6 +407,8 @@ class TelemetryCollector:
                 "pythonVersion": self.capabilities["pythonVersion"],
                 "pythonPath": self.capabilities["pythonPath"],
                 "systemctlAvailable": self.capabilities["systemctlAvailable"],
+                "initSystem": self.capabilities.get("initSystem", "none"),
+                "serviceManagerAvailable": self.capabilities.get("serviceManagerAvailable", False),
                 "pamtesterAvailable": self.capabilities["pamtesterAvailable"],
                 "fastapiBaseDir": self.capabilities["fastapiBaseDir"],
                 "primaryIp": _primary_ip(),

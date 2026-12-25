@@ -14,6 +14,7 @@ import type {
   TelemetrySnapshot,
 } from '../src/shared/types.ts';
 import { canReadShadow, commandExists, detectLibPam } from './security.ts';
+import { detectInitSystem } from './serviceControl.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -39,6 +40,8 @@ export class TelemetryCollector {
       pythonPath: null,
       pythonVersion: null,
       systemctlAvailable: false,
+      initSystem: 'none',
+      serviceManagerAvailable: false,
       pamtesterAvailable: false,
       libpamAvailable: false,
       shadowReadable: false,
@@ -69,7 +72,7 @@ export class TelemetryCollector {
   async initCapabilities(): Promise<SystemCapabilities> {
     const [
       pythonPath,
-      systemctlPath,
+      initInfo,
       pamtesterPath,
       encfsPath,
       fusermount3Path,
@@ -83,7 +86,7 @@ export class TelemetryCollector {
       easyrsaPath,
     ] = await Promise.all([
       commandExists('python3'),
-      commandExists('systemctl'),
+      detectInitSystem(),
       commandExists('pamtester'),
       commandExists('encfs'),
       commandExists('fusermount3'),
@@ -116,11 +119,14 @@ export class TelemetryCollector {
     const libpamAvailable = detectLibPam();
     const shadowReadable = canReadShadow();
     const osAuthReady = shadowReadable && (pamtesterAvailable || (libpamAvailable && Boolean(pythonPath)));
+    const serviceManagerAvailable = initInfo.initSystem !== 'none';
 
     this.capabilities = {
       pythonPath,
       pythonVersion,
-      systemctlAvailable: Boolean(systemctlPath),
+      systemctlAvailable: serviceManagerAvailable,
+      initSystem: initInfo.initSystem,
+      serviceManagerAvailable,
       pamtesterAvailable,
       libpamAvailable,
       shadowReadable,
@@ -395,6 +401,8 @@ export class TelemetryCollector {
       pythonVersion: this.capabilities.pythonVersion,
       pythonPath: this.capabilities.pythonPath,
       systemctlAvailable: this.capabilities.systemctlAvailable,
+      initSystem: this.capabilities.initSystem || 'none',
+      serviceManagerAvailable: this.capabilities.serviceManagerAvailable ?? this.capabilities.systemctlAvailable,
       pamtesterAvailable: this.capabilities.pamtesterAvailable,
       fastapiBaseDir: this.capabilities.fastapiBaseDir,
       primaryIp: this.getPrimaryIp(),

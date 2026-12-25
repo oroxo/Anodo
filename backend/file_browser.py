@@ -1,8 +1,9 @@
-"""Explorador, editor y transmisor seguro de archivos con confinamiento estricto."""
+"""Explorador, editor y transmisor seguro de archivos con soporte de rutas absolutas y home del usuario."""
 
 from __future__ import annotations
 
 import os
+import pwd
 import shutil
 import stat
 from datetime import datetime, timezone
@@ -11,6 +12,28 @@ from typing import Any, Callable
 
 MAX_PREVIEW_BYTES = 256 * 1024
 MAX_EDIT_BYTES = 1024 * 1024
+
+_PROTECTED_SYSTEM_DIRS = {
+    "/",
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/home",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/opt",
+    "/proc",
+    "/root",
+    "/run",
+    "/sbin",
+    "/srv",
+    "/sys",
+    "/tmp",
+    "/usr",
+    "/var",
+}
 
 LANGUAGE_MAP: dict[str, str] = {
     ".ts": "typescript",
@@ -92,9 +115,7 @@ def _detect_media_kind(name: str) -> str:
 
 def _detect_language(name: str) -> str:
     low = name.lower()
-    if low == "dockerfile":
-        return "bash"
-    if low == "makefile":
+    if low in ("dockerfile", "makefile"):
         return "bash"
     return LANGUAGE_MAP.get(Path(low).suffix, "text")
 
@@ -104,10 +125,24 @@ def _get_mime(name: str) -> str:
     return IMAGE_MIMES.get(ext) or VIDEO_MIMES.get(ext) or "application/octet-stream"
 
 
+def get_user_home_dir(username: str | None, fallback_dir: Path) -> Path:
+    if username:
+        try:
+            home = Path(pwd.getpwnam(username).pw_dir)
+            if home.is_dir() and os.access(home, os.R_OK | os.X_OK):
+                return home.resolve()
+        except (KeyError, OSError):
+            pass
+    return fallback_dir.resolve()
+
+
 class FileBrowserService:
     def __init__(self, base_dir: str | Path) -> None:
         self.base_dir = Path(base_dir).resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    def get_home_dir(self, username: str | None) -> str:
+        return get_user_home_dir(username, self.base_dir).as_posix()
 
     def _is_protected_internal(self, abs_path: Path) -> bool:
         try:
@@ -138,43 +173,86 @@ class FileBrowserService:
                 403,
             )
 
-    def _resolve_safe(
+    def _resolve_target(
         self,
-        relative_path: str,
+        raw_path: str,
         *,
+        username: str | None = None,
+        default_to_home: bool = False,
         verify_real: bool = True,
         is_forbidden: Callable[[Path], bool] | None = None,
     ) -> Path:
-        clean = (relative_path or "").replace("\x00", "").lstrip("/")
-        candidate = (self.base_dir / clean).resolve() if clean else self.base_dir
-        if candidate != self.base_dir and not str(candidate).startswith(str(self.base_dir) + os.sep):
-            raise FileAccessError("Acceso denegado: ruta fuera del directorio permitido.", 403)
+        if "\x00" in (raw_path or ""):
+            raise FileAccessError("Ruta inválida.", 400)
+        clean = (raw_path or "").strip()
+        home_dir = get_user_home_dir(username, self.base_dir)
+
+        if not clean:
+            candidate = home_dir if default_to_home else self.base_dir
+        elif clean == "~":
+            candidate = home_dir
+        elif clean.startswith("~/"):
+            candidate = Path(os.path.normpath(str(home_dir / clean[2:])))
+        elif clean.startswith("/"):
+            candidate = Path(os.path.normpath(clean))
+        else:
+            # Backward-compatible relative path resolved inside base_dir
+            candidate = (self.base_dir / clean).resolve()
+            if candidate != self.base_dir and not str(candidate).startswith(str(self.base_dir) + os.sep):
+                raise FileAccessError("Acceso denegado: ruta fuera del directorio permitido.", 403)
+
         self._assert_allowed(candidate, is_forbidden)
+
         if verify_real and candidate.exists():
-            real_base = self.base_dir.resolve()
             real_target = candidate.resolve()
-            if real_target != real_base and not str(real_target).startswith(str(real_base) + os.sep):
-                raise FileAccessError(
-                    "Acceso denegado: enlace simbólico fuera del directorio permitido.", 403
-                )
             self._assert_allowed(real_target, is_forbidden)
             return real_target
         return candidate
 
+    def _format_path(self, target: Path) -> str:
+        return target.as_posix()
+
     def list_directory(
-        self, relative_path: str = "", is_forbidden: Callable[[Path], bool] | None = None
+        self,
+        target_path: str = "",
+        is_forbidden: Callable[[Path], bool] | None = None,
+        *,
+        username: str | None = None,
+        default_to_home: bool = False,
     ) -> dict[str, Any]:
-        target_dir = self._resolve_safe(relative_path, is_forbidden=is_forbidden)
+        target_dir = self._resolve_target(
+            target_path,
+            username=username,
+            default_to_home=default_to_home,
+            is_forbidden=is_forbidden,
+        )
+        if not target_dir.exists():
+            raise FileAccessError("La carpeta indicada no existe.", 404)
         if not target_dir.is_dir():
             raise FileAccessError("La ruta indicada no es un directorio.", 400)
+
         entries: list[dict[str, Any]] = []
-        for entry in target_dir.iterdir():
+        try:
+            iterator = list(target_dir.iterdir())
+        except PermissionError:
+            raise FileAccessError("Permiso denegado para leer este directorio.", 403)
+        except OSError as exc:
+            raise FileAccessError(f"No se pudo leer el directorio: {exc}", 400)
+
+        for entry in iterator:
             if self._is_protected_internal(entry) or (is_forbidden and is_forbidden(entry)):
                 continue
             try:
                 st = entry.lstat()
                 is_dir = stat.S_ISDIR(st.st_mode)
-                rel = entry.relative_to(self.base_dir).as_posix()
+                # Follow symlink metadata for directories so symlinks to folders open cleanly
+                if stat.S_ISLNK(st.st_mode):
+                    try:
+                        tgt_st = entry.stat()
+                        is_dir = stat.S_ISDIR(tgt_st.st_mode)
+                    except OSError:
+                        pass
+                full_str = self._format_path(entry)
                 media_kind = "other" if is_dir else _detect_media_kind(entry.name)
                 if not is_dir and media_kind == "other" and st.st_size <= 64 * 1024 and entry.suffix == "":
                     media_kind = "text"
@@ -185,7 +263,7 @@ class FileBrowserService:
                 entries.append(
                     {
                         "name": entry.name,
-                        "relativePath": rel,
+                        "relativePath": full_str,
                         "isDir": is_dir,
                         "sizeBytes": 0 if is_dir else st.st_size,
                         "modifiedAt": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
@@ -202,34 +280,43 @@ class FileBrowserService:
                 continue
 
         entries.sort(key=lambda e: (not e["isDir"], e["name"].lower()))
-        cur_rel = "" if target_dir == self.base_dir else target_dir.relative_to(self.base_dir).as_posix()
+        cur_str = self._format_path(target_dir)
         parent_path: str | None = None
-        if cur_rel:
-            parent = str(Path(cur_rel).parent)
-            parent_path = "" if parent == "." else parent.replace("\\", "/")
+        if cur_str != "/":
+            parent_path = target_dir.parent.as_posix()
 
+        home_dir = self.get_home_dir(username)
         return {
-            "rootLabel": self.base_dir.name or "/",
-            "currentPath": cur_rel,
+            "rootLabel": "/",
+            "currentPath": cur_str,
+            "absolutePath": cur_str,
+            "homeDir": home_dir,
             "parentPath": parent_path,
             "entries": entries,
         }
 
     def preview_file(
-        self, relative_path: str, is_forbidden: Callable[[Path], bool] | None = None
+        self,
+        target_path: str,
+        is_forbidden: Callable[[Path], bool] | None = None,
+        *,
+        username: str | None = None,
     ) -> dict[str, Any]:
-        full = self._resolve_safe(relative_path, is_forbidden=is_forbidden)
+        full = self._resolve_target(target_path, username=username, is_forbidden=is_forbidden)
         if not full.is_file():
             raise FileAccessError("No se puede previsualizar un directorio o ruta inexistente.", 400)
-        st = full.stat()
-        with open(full, "rb") as f:
-            buf = f.read(MAX_PREVIEW_BYTES)
+        try:
+            st = full.stat()
+            with open(full, "rb") as f:
+                buf = f.read(MAX_PREVIEW_BYTES)
+        except PermissionError:
+            raise FileAccessError("Permiso denegado para leer este archivo.", 403)
         if b"\x00" in buf:
             raise FileAccessError("El archivo parece binario. Descárgalo para inspeccionarlo.", 400)
         truncated = st.st_size > MAX_PREVIEW_BYTES
         return {
             "name": full.name,
-            "relativePath": full.relative_to(self.base_dir).as_posix(),
+            "relativePath": self._format_path(full),
             "sizeBytes": st.st_size,
             "modifiedAt": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
             .isoformat()
@@ -241,21 +328,33 @@ class FileBrowserService:
         }
 
     def save_file(
-        self, relative_path: str, content: str, is_forbidden: Callable[[Path], bool] | None = None
+        self,
+        target_path: str,
+        content: str,
+        is_forbidden: Callable[[Path], bool] | None = None,
+        *,
+        username: str | None = None,
     ) -> dict[str, Any]:
         if len(content.encode("utf-8")) > MAX_EDIT_BYTES:
             raise FileAccessError("El archivo supera el límite máximo editable (1 MB).", 400)
-        full = self._resolve_safe(relative_path, is_forbidden=is_forbidden)
-        if full == self.base_dir or full.is_dir():
+        full = self._resolve_target(target_path, username=username, is_forbidden=is_forbidden)
+        if full == Path("/") or full.is_dir():
             raise FileAccessError("Ruta inválida para guardar archivo.", 400)
-        full.parent.mkdir(parents=True, exist_ok=True)
-        full.write_text(content, encoding="utf-8")
-        return self.preview_file(relative_path, is_forbidden=is_forbidden)
+        try:
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(content, encoding="utf-8")
+        except PermissionError:
+            raise FileAccessError("Permiso denegado para guardar este archivo.", 403)
+        return self.preview_file(self._format_path(full), is_forbidden=is_forbidden, username=username)
 
     def get_media_info(
-        self, relative_path: str, is_forbidden: Callable[[Path], bool] | None = None
+        self,
+        target_path: str,
+        is_forbidden: Callable[[Path], bool] | None = None,
+        *,
+        username: str | None = None,
     ) -> dict[str, Any]:
-        full = self._resolve_safe(relative_path, is_forbidden=is_forbidden)
+        full = self._resolve_target(target_path, username=username, is_forbidden=is_forbidden)
         if not full.is_file():
             raise FileAccessError("Archivo multimedia no encontrado.", 404)
         kind = _detect_media_kind(full.name)
@@ -270,59 +369,88 @@ class FileBrowserService:
         }
 
     def get_download_path(
-        self, relative_path: str, is_forbidden: Callable[[Path], bool] | None = None
+        self,
+        target_path: str,
+        is_forbidden: Callable[[Path], bool] | None = None,
+        *,
+        username: str | None = None,
     ) -> tuple[Path, str]:
-        full = self._resolve_safe(relative_path, is_forbidden=is_forbidden)
+        full = self._resolve_target(target_path, username=username, is_forbidden=is_forbidden)
         if not full.is_file():
             raise FileAccessError("Archivo no encontrado.", 404)
         return full, full.name
 
     def create_directory(
-        self, parent_path: str, name: str, is_forbidden: Callable[[Path], bool] | None = None
+        self,
+        parent_path: str,
+        name: str,
+        is_forbidden: Callable[[Path], bool] | None = None,
+        *,
+        username: str | None = None,
     ) -> None:
         clean = name.strip()
         if not clean or "/" in clean or "\\" in clean or "\x00" in clean or clean in (".", ".."):
             raise FileAccessError("Nombre de carpeta inválido.", 400)
-        parent = self._resolve_safe(parent_path, is_forbidden=is_forbidden)
+        parent = self._resolve_target(
+            parent_path,
+            username=username,
+            default_to_home=True,
+            is_forbidden=is_forbidden,
+        )
         target = parent / clean
         self._assert_allowed(target, is_forbidden)
-        target.mkdir(exist_ok=False)
+        try:
+            target.mkdir(exist_ok=False)
+        except PermissionError:
+            raise FileAccessError("Permiso denegado para crear carpeta aquí.", 403)
 
     def delete_entry(
-        self, relative_path: str, is_forbidden: Callable[[Path], bool] | None = None
+        self,
+        target_path: str,
+        is_forbidden: Callable[[Path], bool] | None = None,
+        *,
+        username: str | None = None,
     ) -> None:
-        if not relative_path:
+        if not target_path or not target_path.strip():
             raise FileAccessError("No se puede eliminar la raíz.", 400)
-        full = self._resolve_safe(relative_path, is_forbidden=is_forbidden)
-        if full == self.base_dir:
-            raise FileAccessError("No se puede eliminar la raíz.", 400)
-        if full.is_dir() and not full.is_symlink():
-            shutil.rmtree(full)
-        else:
-            full.unlink()
+        full = self._resolve_target(target_path, username=username, is_forbidden=is_forbidden)
+        if full.as_posix() in _PROTECTED_SYSTEM_DIRS or full == self.base_dir:
+            raise FileAccessError("No se puede eliminar un directorio protegido del sistema.", 403)
+        try:
+            if full.is_dir() and not full.is_symlink():
+                shutil.rmtree(full)
+            else:
+                full.unlink()
+        except PermissionError:
+            raise FileAccessError("Permiso denegado para eliminar este elemento.", 403)
 
     def rename_entry(
         self,
-        relative_path: str,
+        target_path: str,
         new_name: str,
         is_forbidden: Callable[[Path], bool] | None = None,
+        *,
+        username: str | None = None,
     ) -> dict[str, Any]:
         clean = new_name.strip()
         if not clean or "/" in clean or "\\" in clean or "\x00" in clean or clean in (".", ".."):
             raise FileAccessError("Nombre inválido.", 400)
-        src = self._resolve_safe(relative_path, is_forbidden=is_forbidden)
-        if src == self.base_dir:
-            raise FileAccessError("No se puede renombrar la raíz.", 400)
+        src = self._resolve_target(target_path, username=username, is_forbidden=is_forbidden)
+        if src.as_posix() in _PROTECTED_SYSTEM_DIRS or src == self.base_dir:
+            raise FileAccessError("No se puede renombrar un directorio protegido del sistema.", 403)
         dst = src.parent / clean
         self._assert_allowed(dst, is_forbidden)
         if dst.exists():
             raise FileAccessError("Ya existe un archivo o carpeta con ese nombre.", 409)
-        src.rename(dst)
+        try:
+            src.rename(dst)
+        except PermissionError:
+            raise FileAccessError("Permiso denegado para renombrar este elemento.", 403)
         st = dst.lstat()
         is_dir = stat.S_ISDIR(st.st_mode)
         return {
             "name": dst.name,
-            "relativePath": dst.relative_to(self.base_dir).as_posix(),
+            "relativePath": self._format_path(dst),
             "isDir": is_dir,
             "sizeBytes": 0 if is_dir else st.st_size,
             "modifiedAt": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)

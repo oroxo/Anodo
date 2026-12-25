@@ -23,6 +23,7 @@ from .security import (
     is_valid_venv_name,
     resolve_confined_path,
 )
+from .service_control import control_unit, probe_unit_status
 from .telegram_bot import TelegramNotifier
 from .telemetry import TelemetryCollector
 
@@ -72,7 +73,8 @@ class ProcessManager:
 
     # ---- Services ----
     def list_services(self) -> list[dict[str, Any]]:
-        systemctl_ok = bool(self.telemetry.get_capabilities().get("systemctlAvailable"))
+        caps = self.telemetry.get_capabilities()
+        mgr_ok = bool(caps.get("serviceManagerAvailable") or caps.get("systemctlAvailable"))
         out: list[dict[str, Any]] = []
         for s in self.store.list_services():
             state = "unavailable"
@@ -84,45 +86,16 @@ class ProcessManager:
                 state = "active"
                 detail = "Proceso FastAPI principal activo"
                 pid = os.getpid()
-            elif s["kind"] == "systemd" and systemctl_ok and is_valid_systemd_unit(s["unitName"]):
-                try:
-                    proc = subprocess.run(
-                        [
-                            "systemctl",
-                            "show",
-                            s["unitName"],
-                            "--property=ActiveState,SubState,MainPID,MemoryCurrent",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=3,
-                        shell=False,
-                        check=False,
-                    )
-                    kv: dict[str, str] = {}
-                    for line in proc.stdout.splitlines():
-                        if "=" in line:
-                            k, v = line.split("=", 1)
-                            kv[k.strip()] = v.strip()
-                    active = kv.get("ActiveState", "")
-                    sub = kv.get("SubState", "")
-                    if active == "active":
+            elif s["kind"] == "systemd" and mgr_ok and is_valid_systemd_unit(s["unitName"]):
+                probed = probe_unit_status(s["unitName"])
+                state = probed["state"]
+                detail = probed["detail"]
+                pid = probed["pid"]
+                mem_bytes = probed["memoryBytes"]
+                if state == "unavailable" and s.get("port"):
+                    if _tcp_probe("127.0.0.1", int(s["port"])):
                         state = "active"
-                    elif active == "failed":
-                        state = "failed"
-                    elif active in ("inactive", "deactivating"):
-                        state = "inactive"
-                    else:
-                        state = "unavailable"
-                    detail = f"{active} ({sub})" if active else "Unidad no encontrada"
-                    if kv.get("MainPID", "0").isdigit() and int(kv["MainPID"]) > 0:
-                        pid = int(kv["MainPID"])
-                    if kv.get("MemoryCurrent", "").isdigit():
-                        mem_val = int(kv["MemoryCurrent"])
-                        if 0 < mem_val < 10**14:
-                            mem_bytes = mem_val
-                except (OSError, subprocess.SubprocessError):
-                    pass
+                        detail = f"Puerto {s['port']} respondiendo"
             elif s.get("port"):
                 if _tcp_probe("127.0.0.1", int(s["port"])):
                     state = "active"
@@ -153,30 +126,24 @@ class ProcessManager:
             return False, "Servicio no encontrado."
         if svc["kind"] == "internal":
             return False, "El panel principal no puede detenerse desde la interfaz."
-        if not self.telemetry.get_capabilities().get("systemctlAvailable"):
-            return False, "systemctl no está disponible en este entorno."
+        caps = self.telemetry.get_capabilities()
+        if not (caps.get("serviceManagerAvailable") or caps.get("systemctlAvailable")):
+            return False, "No hay gestor de servicios (systemd/SysVinit/OpenRC) disponible en este entorno."
         if not is_valid_systemd_unit(svc["unitName"]):
-            return False, "Nombre de unidad systemd inválido."
+            return False, "Nombre de unidad inválido."
 
-        proc = subprocess.run(
-            ["systemctl", action, svc["unitName"]],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            shell=False,
-            check=False,
-        )
-        if proc.returncode != 0:
+        ok, detail_msg, init_sys = control_unit(svc["unitName"], action)
+        if not ok:
             evt = self.store.add_event(
                 "error",
                 "servicios",
                 actor,
                 actor_role,
                 f"Error en {svc['name']} ({action})",
-                (proc.stderr or "Falló systemctl.").strip()[:200],
+                detail_msg[:200],
             )
             self.on_event(evt)
-            return False, "systemctl rechazó la operación (verifica permisos sudo/root)."
+            return False, f"{init_sys} rechazó la operación (verifica permisos sudo/root): {detail_msg[:160]}"
 
         svc["restartCount"] = int(svc.get("restartCount") or 0) + (
             1 if action in ("restart", "reload") else 0
@@ -189,12 +156,12 @@ class ProcessManager:
             actor,
             actor_role,
             f"Servicio {svc['name']}: {action}",
-            f"Unidad {svc['unitName']} actualizada.",
+            f"Unidad {svc['unitName']} actualizada ({init_sys}).",
         )
         self.on_event(evt)
         self.telegram.notify_event("service", f"Servicio {svc['name']}: {action}", f"Actor: {actor}")
         self.on_services_change()
-        return True, f"Acción '{action}' aplicada en {svc['name']}."
+        return True, f"Acción '{action}' aplicada en {svc['name']} ({init_sys})."
 
     # ---- FastAPI Backends ----
     def _public_app(self, d: dict[str, Any]) -> dict[str, Any]:

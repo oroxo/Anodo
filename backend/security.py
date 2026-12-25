@@ -421,10 +421,27 @@ def verify_os_credentials(
     return (False, "none")
 
 
+_FALLBACK_BIN_DIRS = (
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+)
+
+
 def command_exists(binary: str) -> str | None:
     if not _BIN_RE.match(binary):
         return None
-    return shutil.which(binary)
+    found = shutil.which(binary)
+    if found:
+        return found
+    for directory in _FALLBACK_BIN_DIRS:
+        candidate = os.path.join(directory, binary)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 def generate_id(prefix: str) -> str:
