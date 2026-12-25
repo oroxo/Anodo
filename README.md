@@ -53,7 +53,7 @@ Ambos backends comparten la misma estructura de base de datos SQLite3 (`.anodo/a
 
 ## Instalación rápida con `install.sh`
 
-El script `install.sh` prepara las dependencias del sistema, crea los directorios protegidos, configura PAM (`/etc/pam.d/anodo`), genera el archivo `.env`, compila el frontend e instala el servicio `systemd` (`anodo.service`).
+El script `install.sh` prepara las dependencias del sistema, crea los directorios protegidos, configura PAM (`/etc/pam.d/anodo`), genera el archivo `.env`, compila el frontend e instala el servicio de inicio según el sistema init activo (`systemd`, `SysVinit` `/etc/init.d/anodo`, `OpenRC` o lanzador `run_anodo.sh`).
 
 ```bash
 chmod +x install.sh

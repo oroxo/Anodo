@@ -305,7 +305,84 @@ generate_session_secret() {
   fi
 }
 
+detect_init_system() {
+  if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    echo "systemd"
+  elif command -v update-rc.d >/dev/null 2>&1 && [[ -d /etc/init.d ]]; then
+    echo "sysvinit"
+  elif command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1; then
+    echo "openrc"
+  elif [[ -d /etc/init.d ]]; then
+    echo "sysvinit"
+  else
+    echo "standalone"
+  fi
+}
+
+is_anodo_service_active() {
+  local init_sys="$1"
+  local pid_file="/run/${SERVICE_NAME}.pid"
+  case "${init_sys}" in
+    systemd)
+      systemctl is-active --quiet "${SERVICE_NAME}"
+      ;;
+    sysvinit)
+      if [[ -x "/etc/init.d/${SERVICE_NAME}" ]]; then
+        "/etc/init.d/${SERVICE_NAME}" status >/dev/null 2>&1
+      else
+        return 1
+      fi
+      ;;
+    openrc)
+      rc-service "${SERVICE_NAME}" status >/dev/null 2>&1
+      ;;
+    standalone)
+      if [[ -f "${pid_file}" ]]; then
+        local pid
+        pid="$(cat "${pid_file}" 2>/dev/null || true)"
+        [[ "${pid}" =~ ^[0-9]+$ ]] && kill -0 "${pid}" 2>/dev/null
+      else
+        return 1
+      fi
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+restart_anodo_service() {
+  local init_sys="$1"
+  local target_dir="$2"
+  case "${init_sys}" in
+    systemd)
+      systemctl daemon-reload
+      systemctl enable "${SERVICE_NAME}"
+      systemctl restart "${SERVICE_NAME}"
+      ;;
+    sysvinit)
+      if command -v update-rc.d >/dev/null 2>&1; then
+        update-rc.d "${SERVICE_NAME}" defaults >/dev/null 2>&1 || true
+      fi
+      "/etc/init.d/${SERVICE_NAME}" restart
+      ;;
+    openrc)
+      rc-update add "${SERVICE_NAME}" default >/dev/null 2>&1 || true
+      rc-service "${SERVICE_NAME}" restart
+      ;;
+    standalone)
+      if [[ -x "${target_dir}/run_anodo.sh" ]]; then
+        "${target_dir}/run_anodo.sh" restart
+      else
+        echo "Error: no se encontró ${target_dir}/run_anodo.sh." >&2
+        exit 1
+      fi
+      ;;
+  esac
+}
+
 HOST_ARCH="$(detect_arch)"
+INIT_SYSTEM="$(detect_init_system)"
 NODE_ARCH_SUPPORTED="false"
 if supports_nodesource_arch "${HOST_ARCH}"; then
   NODE_ARCH_SUPPORTED="true"
@@ -507,16 +584,32 @@ if [[ "${MODE}" != "check" && "${EUID}" -ne 0 ]]; then
 fi
 
 if [[ "${MODE}" == "uninstall" ]]; then
-  echo "Desinstalando ${SERVICE_NAME} y temporizador de actualizaciones..."
-  systemctl stop "${UPDATE_TIMER_NAME}.timer" 2>/dev/null || true
-  systemctl disable "${UPDATE_TIMER_NAME}.timer" 2>/dev/null || true
-  rm -f "/etc/systemd/system/${UPDATE_TIMER_NAME}.service"
-  rm -f "/etc/systemd/system/${UPDATE_TIMER_NAME}.timer"
-  systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
-  systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
-  rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
-  rm -f "/etc/pam.d/anodo"
-  systemctl daemon-reload
+  echo "Desinstalando ${SERVICE_NAME} y tareas de actualización (${INIT_SYSTEM})..."
+  if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl stop "${UPDATE_TIMER_NAME}.timer" 2>/dev/null || true
+    systemctl disable "${UPDATE_TIMER_NAME}.timer" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${UPDATE_TIMER_NAME}.service"
+    rm -f "/etc/systemd/system/${UPDATE_TIMER_NAME}.timer"
+    systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
+    systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+    systemctl daemon-reload
+  fi
+  if [[ -x "/etc/init.d/${SERVICE_NAME}" ]]; then
+    "/etc/init.d/${SERVICE_NAME}" stop 2>/dev/null || true
+    if command -v update-rc.d >/dev/null 2>&1; then
+      update-rc.d -f "${SERVICE_NAME}" remove 2>/dev/null || true
+    fi
+    if command -v rc-update >/dev/null 2>&1; then
+      rc-update del "${SERVICE_NAME}" default 2>/dev/null || true
+    fi
+    rm -f "/etc/init.d/${SERVICE_NAME}"
+  fi
+  if [[ -x "${INSTALL_DIR}/run_anodo.sh" ]]; then
+    "${INSTALL_DIR}/run_anodo.sh" stop 2>/dev/null || true
+    rm -f "${INSTALL_DIR}/run_anodo.sh"
+  fi
+  rm -f "/etc/cron.d/${UPDATE_TIMER_NAME}" "/run/${SERVICE_NAME}.pid" "/etc/pam.d/anodo"
   echo "Servicios y regla PAM eliminados. Los datos en ${INSTALL_DIR} se conservaron."
   exit 0
 fi
@@ -619,9 +712,8 @@ run_git_update() {
     chmod 600 "${target_dir}/.anodo/anodo.db"* 2>/dev/null || true
   fi
 
-  echo "==> Republicando servicio ${SERVICE_NAME}..."
-  systemctl daemon-reload
-  systemctl restart "${SERVICE_NAME}"
+  echo "==> Republicando servicio ${SERVICE_NAME} (${INIT_SYSTEM})..."
+  restart_anodo_service "${INIT_SYSTEM}" "${target_dir}"
   sleep 2
 
   local check_port="${APP_PORT}"
@@ -633,14 +725,18 @@ run_git_update() {
     fi
   fi
 
-  if systemctl is-active --quiet "${SERVICE_NAME}"; then
+  if is_anodo_service_active "${INIT_SYSTEM}"; then
     local http_code="000"
     if command -v curl >/dev/null 2>&1; then
       http_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${check_port}/api/auth/status" || echo '000')"
     fi
     echo "==> Actualización publicada correctamente (${remote_rev:0:8}) · HTTP /api/auth/status -> ${http_code}"
   else
-    echo "Error: el servicio ${SERVICE_NAME} no arrancó tras actualizar. Revisa: sudo journalctl -u ${SERVICE_NAME} -n 50" >&2
+    if [[ "${INIT_SYSTEM}" == "systemd" ]]; then
+      echo "Error: el servicio ${SERVICE_NAME} no arrancó tras actualizar. Revisa: sudo journalctl -u ${SERVICE_NAME} -n 50" >&2
+    else
+      echo "Error: el servicio ${SERVICE_NAME} no arrancó tras actualizar. Revisa: sudo tail -n 50 /var/log/${SERVICE_NAME}.log" >&2
+    fi
     exit 1
   fi
 }
@@ -813,15 +909,32 @@ else
   echo "==> Se conservó el archivo existente ${ENV_FILE}."
 fi
 
-echo "==> Instalando servicio systemd (${SERVICE_NAME}.service · modo ${RUNTIME_MODE})..."
+echo "==> Instalando servicio (${INIT_SYSTEM} · modo ${RUNTIME_MODE})..."
 if [[ "${RUNTIME_MODE}" == "fastapi" ]]; then
   EXEC_CMD="${INSTALL_DIR}/.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port ${APP_PORT}"
+  RUNTIME_EXEC_BIN="${INSTALL_DIR}/.venv/bin/uvicorn"
+  RUNTIME_EXEC_ARGS="backend.main:app --host 0.0.0.0 --port \${PORT:-${APP_PORT}}"
 else
   NODE_BIN="$(command -v node)"
   EXEC_CMD="${NODE_BIN} --import tsx ${INSTALL_DIR}/server.ts"
+  RUNTIME_EXEC_BIN="${NODE_BIN}"
+  RUNTIME_EXEC_ARGS="--import tsx ${INSTALL_DIR}/server.ts"
 fi
 
-cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
+BRANCH_FLAG=""
+if [[ -n "${GIT_BRANCH}" ]]; then
+  BRANCH_FLAG="--branch ${GIT_BRANCH}"
+fi
+
+PID_FILE="/run/${SERVICE_NAME}.pid"
+LOG_FILE="/var/log/${SERVICE_NAME}.log"
+STATUS_CMD="sudo systemctl status ${SERVICE_NAME}"
+LOGS_CMD="sudo journalctl -u ${SERVICE_NAME} -f"
+AUTO_UPDATE_INFO="activo cada 15 min (sudo systemctl status ${UPDATE_TIMER_NAME}.timer)"
+
+case "${INIT_SYSTEM}" in
+  systemd)
+    cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
 Description=Ánodo - Dashboard de servidor (FastAPI + SQLite3 + PWA)
 After=network-online.target
@@ -847,13 +960,9 @@ SyslogIdentifier=${SERVICE_NAME}
 WantedBy=multi-user.target
 EOF
 
-if [[ "${ENABLE_AUTO_UPDATE}" == "true" ]]; then
-  echo "==> Configurando temporizador automático de actualizaciones (${UPDATE_TIMER_NAME}.timer)..."
-  BRANCH_FLAG=""
-  if [[ -n "${GIT_BRANCH}" ]]; then
-    BRANCH_FLAG="--branch ${GIT_BRANCH}"
-  fi
-  cat > "/etc/systemd/system/${UPDATE_TIMER_NAME}.service" <<EOF
+    if [[ "${ENABLE_AUTO_UPDATE}" == "true" ]]; then
+      echo "==> Configurando temporizador automático de actualizaciones (${UPDATE_TIMER_NAME}.timer)..."
+      cat > "/etc/systemd/system/${UPDATE_TIMER_NAME}.service" <<EOF
 [Unit]
 Description=Verificador y actualizador Git de Ánodo
 After=network-online.target
@@ -867,7 +976,7 @@ StandardError=journal
 SyslogIdentifier=${UPDATE_TIMER_NAME}
 EOF
 
-  cat > "/etc/systemd/system/${UPDATE_TIMER_NAME}.timer" <<EOF
+      cat > "/etc/systemd/system/${UPDATE_TIMER_NAME}.timer" <<EOF
 [Unit]
 Description=Verificar actualizaciones de Ánodo vía Git cada 15 minutos
 
@@ -879,32 +988,251 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
-fi
+    fi
 
-systemctl daemon-reload
-systemctl enable "${SERVICE_NAME}"
-systemctl restart "${SERVICE_NAME}"
+    systemctl daemon-reload
+    systemctl enable "${SERVICE_NAME}"
+    systemctl restart "${SERVICE_NAME}"
 
-if [[ "${ENABLE_AUTO_UPDATE}" == "true" ]]; then
-  systemctl enable --now "${UPDATE_TIMER_NAME}.timer"
+    if [[ "${ENABLE_AUTO_UPDATE}" == "true" ]]; then
+      systemctl enable --now "${UPDATE_TIMER_NAME}.timer"
+    fi
+    ;;
+
+  sysvinit)
+    echo "==> Sistema sin systemd como PID 1; creando script SysVinit /etc/init.d/${SERVICE_NAME}..."
+    cat > "/etc/init.d/${SERVICE_NAME}" <<EOF
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          ${SERVICE_NAME}
+# Required-Start:    \$network \$local_fs \$remote_fs
+# Required-Stop:     \$network \$local_fs \$remote_fs
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Ánodo - Dashboard de servidor (FastAPI + SQLite3 + PWA)
+### END INIT INFO
+
+NAME="${SERVICE_NAME}"
+APP_DIR="${INSTALL_DIR}"
+ENV_FILE="${ENV_FILE}"
+PIDFILE="${PID_FILE}"
+LOGFILE="${LOG_FILE}"
+
+is_running() {
+  [ -f "\$PIDFILE" ] || return 1
+  pid="\$(cat "\$PIDFILE" 2>/dev/null || true)"
+  [ -n "\$pid" ] && kill -0 "\$pid" 2>/dev/null
+}
+
+start() {
+  if is_running; then
+    echo "\$NAME ya está en ejecución (PID \$(cat "\$PIDFILE"))."
+    return 0
+  fi
+  echo "Iniciando \$NAME..."
+  if [ -f "\$ENV_FILE" ]; then
+    set -a
+    . "\$ENV_FILE"
+    set +a
+  fi
+  cd "\$APP_DIR" || exit 1
+  nohup "${RUNTIME_EXEC_BIN}" ${RUNTIME_EXEC_ARGS} >> "\$LOGFILE" 2>&1 < /dev/null &
+  echo \$! > "\$PIDFILE"
+  sleep 1
+  if is_running; then
+    echo "\$NAME iniciado (PID \$(cat "\$PIDFILE"))."
+  else
+    echo "Error: \$NAME no pudo iniciar. Revisa \$LOGFILE" >&2
+    rm -f "\$PIDFILE"
+    return 1
+  fi
+}
+
+stop() {
+  if ! is_running; then
+    echo "\$NAME no está en ejecución."
+    rm -f "\$PIDFILE"
+    return 0
+  fi
+  pid="\$(cat "\$PIDFILE")"
+  echo "Deteniendo \$NAME (PID \$pid)..."
+  kill -TERM "\$pid" 2>/dev/null || true
+  i=0
+  while [ "\$i" -lt 10 ]; do
+    if ! kill -0 "\$pid" 2>/dev/null; then
+      rm -f "\$PIDFILE"
+      echo "\$NAME detenido."
+      return 0
+    fi
+    sleep 0.5
+    i=\$((i + 1))
+  done
+  kill -KILL "\$pid" 2>/dev/null || true
+  rm -f "\$PIDFILE"
+  echo "\$NAME detenido (SIGKILL)."
+}
+
+status() {
+  if is_running; then
+    echo "\$NAME está en ejecución (PID \$(cat "\$PIDFILE"))."
+    return 0
+  fi
+  echo "\$NAME está detenido."
+  return 3
+}
+
+case "\$1" in
+  start) start ;;
+  stop) stop ;;
+  restart|force-reload) stop; sleep 1; start ;;
+  status) status ;;
+  *) echo "Uso: \$0 {start|stop|restart|status}" >&2; exit 2 ;;
+esac
+EOF
+    chmod 755 "/etc/init.d/${SERVICE_NAME}"
+    if command -v update-rc.d >/dev/null 2>&1; then
+      update-rc.d "${SERVICE_NAME}" defaults >/dev/null 2>&1 || true
+    fi
+    "/etc/init.d/${SERVICE_NAME}" restart
+
+    if [[ "${ENABLE_AUTO_UPDATE}" == "true" && -d /etc/cron.d ]]; then
+      echo "==> Configurando tarea cron de actualización (/etc/cron.d/${UPDATE_TIMER_NAME})..."
+      cat > "/etc/cron.d/${UPDATE_TIMER_NAME}" <<EOF
+*/15 * * * * root /usr/bin/env bash ${INSTALL_DIR}/install.sh --update --dir ${INSTALL_DIR} ${BRANCH_FLAG} >> /var/log/${UPDATE_TIMER_NAME}.log 2>&1
+EOF
+      chmod 644 "/etc/cron.d/${UPDATE_TIMER_NAME}"
+    fi
+    STATUS_CMD="sudo /etc/init.d/${SERVICE_NAME} status"
+    LOGS_CMD="sudo tail -f ${LOG_FILE}"
+    AUTO_UPDATE_INFO="activo cada 15 min (/etc/cron.d/${UPDATE_TIMER_NAME})"
+    ;;
+
+  openrc)
+    echo "==> Sistema OpenRC detectado; creando /etc/init.d/${SERVICE_NAME}..."
+    OPENRC_ARGS="backend.main:app --host 0.0.0.0 --port ${APP_PORT}"
+    if [[ "${RUNTIME_MODE}" != "fastapi" ]]; then
+      OPENRC_ARGS="${RUNTIME_EXEC_ARGS}"
+    fi
+    cat > "/etc/init.d/${SERVICE_NAME}" <<EOF
+#!/sbin/openrc-run
+
+name="${SERVICE_NAME}"
+description="Ánodo - Dashboard de servidor (FastAPI + SQLite3 + PWA)"
+directory="${INSTALL_DIR}"
+pidfile="${PID_FILE}"
+command="${RUNTIME_EXEC_BIN}"
+command_args="${OPENRC_ARGS}"
+command_background=true
+output_log="${LOG_FILE}"
+error_log="${LOG_FILE}"
+
+start_pre() {
+  if [ -f "${ENV_FILE}" ]; then
+    set -a
+    . "${ENV_FILE}"
+    set +a
+  fi
+}
+
+depend() {
+  need net
+}
+EOF
+    chmod 755 "/etc/init.d/${SERVICE_NAME}"
+    rc-update add "${SERVICE_NAME}" default >/dev/null 2>&1 || true
+    rc-service "${SERVICE_NAME}" restart
+
+    if [[ "${ENABLE_AUTO_UPDATE}" == "true" && -d /etc/cron.d ]]; then
+      cat > "/etc/cron.d/${UPDATE_TIMER_NAME}" <<EOF
+*/15 * * * * root /usr/bin/env bash ${INSTALL_DIR}/install.sh --update --dir ${INSTALL_DIR} ${BRANCH_FLAG} >> /var/log/${UPDATE_TIMER_NAME}.log 2>&1
+EOF
+      chmod 644 "/etc/cron.d/${UPDATE_TIMER_NAME}"
+    fi
+    STATUS_CMD="sudo rc-service ${SERVICE_NAME} status"
+    LOGS_CMD="sudo tail -f ${LOG_FILE}"
+    AUTO_UPDATE_INFO="activo cada 15 min (/etc/cron.d/${UPDATE_TIMER_NAME})"
+    ;;
+
+  standalone)
+    echo "==> Sistema sin systemd/SysVinit/OpenRC; creando lanzador ${INSTALL_DIR}/run_anodo.sh..."
+    cat > "${INSTALL_DIR}/run_anodo.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+APP_DIR="${INSTALL_DIR}"
+ENV_FILE="${ENV_FILE}"
+PIDFILE="${PID_FILE}"
+LOGFILE="${LOG_FILE}"
+
+is_running() {
+  [[ -f "\$PIDFILE" ]] && kill -0 "\$(cat "\$PIDFILE" 2>/dev/null)" 2>/dev/null
+}
+
+start() {
+  if is_running; then
+    echo "${SERVICE_NAME} ya está en ejecución (PID \$(cat "\$PIDFILE"))."
+    return 0
+  fi
+  if [[ -f "\$ENV_FILE" ]]; then
+    set -a
+    . "\$ENV_FILE"
+    set +a
+  fi
+  cd "\$APP_DIR"
+  nohup "${RUNTIME_EXEC_BIN}" ${RUNTIME_EXEC_ARGS} >> "\$LOGFILE" 2>&1 < /dev/null &
+  echo \$! > "\$PIDFILE"
+  sleep 1
+  is_running && echo "${SERVICE_NAME} iniciado (PID \$(cat "\$PIDFILE"))." || { echo "Error iniciando ${SERVICE_NAME}. Revisa \$LOGFILE" >&2; rm -f "\$PIDFILE"; exit 1; }
+}
+
+stop() {
+  if is_running; then
+    kill -TERM "\$(cat "\$PIDFILE")" 2>/dev/null || true
+    sleep 1
+    rm -f "\$PIDFILE"
+  fi
+}
+
+case "\${1:-restart}" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; start ;;
+  status) is_running && echo "${SERVICE_NAME} activo (PID \$(cat "\$PIDFILE"))" || { echo "${SERVICE_NAME} detenido"; exit 3; } ;;
+  *) echo "Uso: \$0 {start|stop|restart|status}" >&2; exit 2 ;;
+esac
+EOF
+    chmod 755 "${INSTALL_DIR}/run_anodo.sh"
+    "${INSTALL_DIR}/run_anodo.sh" restart
+    STATUS_CMD="sudo ${INSTALL_DIR}/run_anodo.sh status"
+    LOGS_CMD="sudo tail -f ${LOG_FILE}"
+    AUTO_UPDATE_INFO="configura cron manualmente para --update"
+    ;;
+esac
+
+sleep 2
+DISPLAY_PORT="${APP_PORT}"
+if [[ -f "${ENV_FILE}" ]]; then
+  ENV_PORT="$(grep -E '^PORT=' "${ENV_FILE}" | tail -n 1 | cut -d= -f2- | tr -d ' "\r' || true)"
+  if [[ "${ENV_PORT}" =~ ^[0-9]+$ ]]; then
+    DISPLAY_PORT="${ENV_PORT}"
+  fi
 fi
 
 IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
 echo ""
 echo "=================================================================="
-echo "  Ánodo se ha instalado y está activo (${RUNTIME_MODE})."
+echo "  Ánodo se ha instalado y está activo (${RUNTIME_MODE} · ${INIT_SYSTEM})."
 echo "=================================================================="
-echo "  URL local:          http://localhost:${APP_PORT}"
-echo "  URL red:            http://${IP_ADDR}:${APP_PORT}"
+echo "  URL local:          http://localhost:${DISPLAY_PORT}"
+echo "  URL red:            http://${IP_ADDR}:${DISPLAY_PORT}"
 echo "  Base SQLite3:       ${INSTALL_DIR}/.anodo/anodo.db"
 echo "  Autenticación:      PAM nativo (/etc/pam.d/anodo)"
 echo "  Admin inicial:      ${INITIAL_ADMIN:-usuarios en root/sudo/wheel}"
-echo "  Estado:             sudo systemctl status ${SERVICE_NAME}"
-echo "  Registros:          sudo journalctl -u ${SERVICE_NAME} -f"
+echo "  Estado:             ${STATUS_CMD}"
+echo "  Registros:          ${LOGS_CMD}"
 echo "  Buscar cambios:     sudo bash ${INSTALL_DIR}/install.sh --check-update --dir ${INSTALL_DIR}"
 echo "  Actualizar ahora:   sudo bash ${INSTALL_DIR}/install.sh --update --dir ${INSTALL_DIR}"
 if [[ "${ENABLE_AUTO_UPDATE}" == "true" ]]; then
-  echo "  Auto-update:        activo cada 15 min (sudo systemctl status ${UPDATE_TIMER_NAME}.timer)"
+  echo "  Auto-update:        ${AUTO_UPDATE_INFO}"
 fi
 echo "=================================================================="
 echo ""
