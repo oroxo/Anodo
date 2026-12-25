@@ -41,11 +41,12 @@ Ambos backends comparten la misma estructura de base de datos SQLite3 (`.anodo/a
 
 ## Requisitos del sistema
 
-- Servidor Linux basado en **Ubuntu / Debian** o **RHEL / CentOS / Rocky / Fedora**.
-- Permisos de superusuario (`root` / `sudo`) para instalación de paquetes, servicio `systemd`, PAM y gestión de energía/OpenVPN.
+- Servidor Linux basado en **Ubuntu / Debian** o **RHEL / CentOS / Rocky / Fedora** (compatible con `amd64`, `arm64` y servidores de 32 bits `i386`/`i686` usando backend FastAPI).
+- Permisos de superusuario (`root` / `sudo`) en el servidor destino para instalación de paquetes, servicio `systemd`, PAM y gestión de energía/OpenVPN.
 - **Python 3.10+** con `venv` y `pip`.
-- **Node.js 20+** (el instalador instala Node.js 22 LTS automáticamente si la versión es inferior).
+- **Node.js 20+** únicamente para compilar el frontend (en un servidor `amd64`/`arm64` o en un equipo cliente mediante `--ssh`) o para ejecutar el runtime alternativo en Node.js.
 - Utilidades del sistema: `git`, `curl`, `ca-certificates`, `pamtester`, `libpam0g`, `encfs`, `fuse3`.
+- Para despliegue remoto desde cliente: `ssh` y `tar`.
 - Opcional según módulos usados: `openvpn` + `easy-rsa` (VPN), `nut` (UPS), `power-profiles-daemon` o `cpufreq` (perfiles de energía).
 
 ---
@@ -67,6 +68,10 @@ sudo ./install.sh
 | `--port <puerto>` | Puerto HTTP de escucha | `3000` |
 | `--admin <usuario>` | Usuario administrador inicial | — |
 | `--runtime fastapi\|node` | Motor de ejecución del backend | `fastapi` |
+| `--dist <ruta>` | Carpeta `dist/` o archivo `.tar.gz` precompilado (para equipos de 32 bits como `i386`/`i686`) | — |
+| `--ssh <usuario@host>` | Compila el frontend en el equipo cliente (x64/arm64) e instala o actualiza en el servidor remoto vía SSH | — |
+| `--ssh-port <puerto>` | Puerto SSH para `--ssh` | `22` |
+| `--ssh-key <ruta>` | Clave privada SSH opcional para `--ssh` | — |
 | `--repo <url>` | URL del repositorio Git para actualizaciones | — |
 | `--branch <rama>` | Rama Git a seguir | rama actual |
 | `--check-update` | Verifica si hay commits nuevos en Git (`exit 10` si hay cambios, `exit 0` si está al día) | — |
@@ -80,6 +85,15 @@ sudo ./install.sh
 # Instalación con FastAPI en ruta y puerto personalizados
 sudo ./install.sh --dir /opt/anodo --port 3000 --runtime fastapi --admin admin
 
+# Compilar en tu PC cliente (x64) e instalar directamente en el servidor remoto vía SSH
+./install.sh --ssh usuario@servidor --dir /opt/anodo --port 3000 --admin usuario
+
+# Actualizar un servidor remoto vía SSH usando la compilación del equipo cliente
+./install.sh --ssh usuario@servidor --update --dir /opt/anodo
+
+# Instalación en servidor de 32 bits (i386/i686) usando una compilación previa del frontend
+sudo ./install.sh --dist ./dist.tar.gz --runtime fastapi
+
 # Instalación con repositorio Git y actualización automática cada 15 minutos
 sudo ./install.sh --repo https://github.com/tu-usuario/anodo.git --branch main --auto-update
 
@@ -91,6 +105,40 @@ sudo ./install.sh --update
 
 # Desinstalar los servicios systemd
 sudo ./install.sh --uninstall
+```
+
+### Compatibilidad con 32 bits (`i386` / `i686`)
+
+- NodeSource solo ofrece paquetes para `amd64` y `arm64`, y las herramientas modernas de compilación frontend (Vite 8 / Tailwind v4) no publican binarios para Linux de 32 bits.
+- En equipos `i386`/`i686`, `install.sh` omite NodeSource automáticamente, genera `SESSION_SECRET` con Python 3 (con respaldo en `openssl`, `node` o `/dev/urandom`), instala el backend **FastAPI + SQLite3** (con respaldo automático a dependencias base `fastapi`, `pydantic`, `uvicorn` y `websockets` si falla algún extra compilado de `uvicorn[standard]`) y utiliza la carpeta `dist/` precompilada.
+- Si `dist/index.html` todavía no está presente, FastAPI termina de instalarse sin abortar y responde con `HTTP 503` indicando cómo copiar `dist/` o usar `--dist`; una vez copiada la carpeta, la interfaz se sirve dinámicamente de inmediato.
+- Si prefieres hacerlo manualmente, compila `dist/` en un equipo de 64 bits (`npm install && npm run build`) y pásalo con `--dist` o cópialo a `/opt/anodo/dist`.
+
+### Despliegue remoto por SSH (compilar en cliente y desplegar en servidor)
+
+Desde un equipo cliente de 64 bits (sin necesidad de `sudo` local) puedes compilar el frontend PWA e instalar o actualizar Ánodo directamente en un servidor remoto (incluidos servidores `i386`/`i686`):
+
+1. Compila `dist/` en el equipo cliente (o reutiliza una compilación previa si pasas `--dist`).
+2. Empaqueta el proyecto excluyendo secretos y datos locales (`.env*` salvo `.env.example`, `.anodo/`, `.git/`, `node_modules/`, `.venv/`, `baules_cifrados/`, `fastapi_apps/`, `dev-dist/`, `coverage/`, `*.log`).
+3. Sube los paquetes reutilizando una única sesión SSH (`ControlMaster`) a un directorio temporal en `/tmp/anodo-deploy-*`.
+4. Ejecuta `install.sh` en el servidor remoto (con `sudo` interactivo si el usuario no es `root`), preserva `.env`, `.anodo/anodo.db`, `baules_cifrados/` y `fastapi_apps/`, reinicia el servicio `anodo` y limpia siempre el directorio temporal al terminar.
+
+```bash
+# Instalación inicial o redespliegue completo desde el cliente
+./install.sh --ssh usuario@servidor --dir /opt/anodo --port 3000 --admin usuario
+
+# Con puerto SSH personalizado (también admite usuario@servidor:2222) y clave privada
+./install.sh --ssh usuario@servidor --ssh-port 2222 --ssh-key ~/.ssh/id_ed25519 --dir /opt/anodo
+./install.sh --ssh usuario@servidor:2222 --dir /opt/anodo
+
+# Actualizar un servidor con despliegue Git y subir dist/ recién compilado desde el cliente
+./install.sh --ssh usuario@servidor --update --dir /opt/anodo
+
+# Comprobar actualizaciones Git en el servidor remoto sin compilar localmente
+./install.sh --ssh usuario@servidor --check-update --dir /opt/anodo
+
+# Desinstalar los servicios del servidor remoto
+./install.sh --ssh usuario@servidor --uninstall --dir /opt/anodo
 ```
 
 ---
@@ -113,6 +161,8 @@ pip install -r backend/requirements.txt
 chmod +x start_fastapi.sh
 ./start_fastapi.sh
 ```
+
+`start_fastapi.sh` crea `.venv` automáticamente, instala dependencias de `backend/requirements.txt` (con respaldo a dependencias base compatibles en arquitecturas de 32 bits) y solo intenta compilar el frontend en `x86_64`/`aarch64` si falta `dist/index.html`.
 
 También puede ejecutarse directamente con Uvicorn:
 
@@ -227,17 +277,31 @@ Solo responde a mensajes enviados desde el `TELEGRAM_CHAT_ID` autorizado.
 - **Archivos sensibles restringidos**: `.env` y la base de datos SQLite3 en `.anodo/anodo.db` se mantienen con permisos `600` y el directorio `.anodo` con `700`.
 - **Streaming multimedia con tickets**: los videos se reproducen mediante tickets temporales firmados y de corto alcance en lugar de exponer el token principal en la URL.
 - **Consultas SQL parametrizadas**: todas las lecturas y escrituras en SQLite3 usan parámetros enlazados.
+- **Seguridad en el instalador y despliegue SSH**: validación estricta de `--ssh`, `--ssh-port`, `--admin`, `--branch` y `--repo`; escape seguro de argumentos remotos; exclusión explícita de secretos y datos locales en el empaquetado SSH; generación criptográfica de `SESSION_SECRET` mediante Python 3 (`secrets`) y limpieza garantizada del directorio temporal remoto.
 
 ---
 
 ## Solución de problemas
 
 - **El servicio no inicia**: revisa el registro con `sudo journalctl -u anodo -n 100 --no-pager` y comprueba que el puerto configurado en `.env` no esté ocupado.
+- **Error `Unsupported architecture: i386` en versiones anteriores**: usa la versión actual de `install.sh`, que omite NodeSource automáticamente en 32 bits y acepta `--dist` o despliegue desde un cliente de 64 bits con `--ssh usuario@servidor`.
+- **Respuesta `HTTP 503` indicando que falta `dist/index.html`**: compila el frontend en un equipo de 64 bits (`npm install && npm run build`) y despliega con `./install.sh --ssh usuario@servidor` o `sudo ./install.sh --dist ./dist.tar.gz`.
+- **Fallo al usar `--ssh`**: verifica que `ssh` y `tar` estén instalados en el equipo cliente, que el usuario remoto tenga permisos `sudo` y que el puerto indicado en `--ssh-port` sea accesible.
 - **Error de autenticación PAM**: verifica que `/etc/pam.d/anodo` exista y que `pamtester` esté instalado en el sistema.
 - **No aparecen tarjetas de energía**: Ánodo oculta las tarjetas de batería/UPS cuando `/sys/class/power_supply` no reporta batería ni hay un dispositivo NUT configurado en `NUT_UPS_NAME`.
 - **No se pueden abrir baúles EncFS**: confirma que `encfs` y `fuse3` estén instalados y que el usuario del servicio tenga acceso a `/dev/fuse`.
 - **La actualización automática no se ejecuta**: comprueba el estado del temporizador con `systemctl status anodo-update.timer` y sus registros con `journalctl -u anodo-update.service -n 50`.
 - **El botón de instalar PWA no aparece en móvil**: accede al panel mediante un certificado HTTPS válido; los navegadores móviles restringen la instalación de PWAs a contextos seguros.
+
+---
+
+## Cambios recientes
+
+- **Despliegue remoto por SSH en `install.sh`**: añadidos `--ssh`, `--ssh-port` y `--ssh-key` para compilar la PWA en un equipo cliente (x64/arm64) e instalar o actualizar directamente en servidores remotos reutilizando la sesión SSH (`ControlMaster`), excluyendo secretos locales, preservando `.env` y SQLite3, limpiando archivos temporales y reiniciando el servicio `anodo` automáticamente.
+- **Compatibilidad con Linux de 32 bits (`i386` / `i686`)**: detección de arquitectura en `install.sh` y `start_fastapi.sh` para omitir NodeSource, generar `SESSION_SECRET` con Python 3, respaldar dependencias Python base cuando `uvicorn[standard]` no puede compilar, añadir soporte para `--dist` y servir `dist/` dinámicamente desde FastAPI (con aviso `HTTP 503` si falta).
+- **Internacionalización completa (ES / EN)**: traducción integral de todos los módulos y vistas con selector en acceso, guardado por usuario en SQLite3 (`PUT /api/auth/preferences`) desde **Parámetros de usuario** y administración por cuenta en **Accesos**.
+- **Actualización automatizada vía Git**: comandos `--check-update`, `--update` y `--auto-update` (`anodo-update.timer` cada 15 minutos) con verificación HTTP en `/api/auth/status`.
+- **Migración a FastAPI + SQLite3 y PWA**: backend principal en `backend/` con persistencia WAL en `.anodo/anodo.db`, interfaz adaptable a móvil y lista para instalarse como PWA.
 
 ---
 

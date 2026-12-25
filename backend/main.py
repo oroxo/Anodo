@@ -12,7 +12,6 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 
 from .battery import BatteryMonitor
 from .db import SQLiteStore, now_iso
@@ -1173,20 +1172,22 @@ async def websocket_endpoint(ws: WebSocket):
 
 
 # ---- Serve Built React PWA (dist/) ----
-if DIST_DIR.exists():
-    assets_dir = DIST_DIR / "assets"
-    if assets_dir.exists():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
-
-    @app.get("/{full_path:path}")
-    def serve_spa(full_path: str):
-        if full_path.startswith("api/"):
-            raise HTTPException(status_code=404, detail="Ruta API no encontrada.")
-        candidate = (DIST_DIR / full_path).resolve()
-        if (
-            full_path
-            and str(candidate).startswith(str(DIST_DIR) + os.sep)
-            and candidate.is_file()
-        ):
-            return FileResponse(candidate)
-        return FileResponse(DIST_DIR / "index.html")
+@app.get("/{full_path:path}")
+def serve_spa(full_path: str):
+    if full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="Ruta API no encontrada.")
+    if not DIST_DIR.exists() or not (DIST_DIR / "index.html").is_file():
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "Interfaz web no compilada (falta dist/index.html). Copia la carpeta dist/ precompilada o usa install.sh --dist."
+            },
+        )
+    candidate = (DIST_DIR / full_path).resolve()
+    if (
+        full_path
+        and str(candidate).startswith(str(DIST_DIR) + os.sep)
+        and candidate.is_file()
+    ):
+        return FileResponse(candidate)
+    return FileResponse(DIST_DIR / "index.html")

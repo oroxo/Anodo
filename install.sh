@@ -12,6 +12,7 @@ set -euo pipefail
 #   sudo bash install.sh --update [--dir /opt/anodo] [--branch main]
 #   sudo bash install.sh --check-update [--dir /opt/anodo] [--branch main]
 #   sudo bash install.sh --auto-update   # Activa systemd timer cada 15 min
+#   bash install.sh --ssh usuario@servidor [--ssh-port 22] [--ssh-key ~/.ssh/id_ed25519]
 #   sudo bash install.sh --uninstall
 # ==============================================================================
 
@@ -23,6 +24,10 @@ UPDATE_TIMER_NAME="anodo-update"
 RUNTIME_MODE="fastapi"
 REPO_URL=""
 GIT_BRANCH=""
+PREBUILT_DIST=""
+SSH_TARGET=""
+SSH_PORT="22"
+SSH_KEY=""
 ENABLE_AUTO_UPDATE="false"
 MODE="install"
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,6 +58,29 @@ while [[ $# -gt 0 ]]; do
       GIT_BRANCH="$2"
       shift 2
       ;;
+    --dist)
+      PREBUILT_DIST="$2"
+      if [[ -e "${PREBUILT_DIST}" ]]; then
+        if [[ -d "${PREBUILT_DIST}" ]]; then
+          PREBUILT_DIST="$(cd "${PREBUILT_DIST}" && pwd)"
+        else
+          PREBUILT_DIST="$(cd "$(dirname "${PREBUILT_DIST}")" && pwd)/$(basename "${PREBUILT_DIST}")"
+        fi
+      fi
+      shift 2
+      ;;
+    --ssh)
+      SSH_TARGET="$2"
+      shift 2
+      ;;
+    --ssh-port)
+      SSH_PORT="$2"
+      shift 2
+      ;;
+    --ssh-key)
+      SSH_KEY="$2"
+      shift 2
+      ;;
     --update)
       MODE="update"
       shift
@@ -78,6 +106,10 @@ Opciones:
   --port <puerto>         Puerto HTTP/WebSocket del panel (por defecto: 3000)
   --admin <usuario>       Usuario del SO autorizado como primer Superadministrador
   --runtime <modo>        Backend a ejecutar: fastapi (por defecto) o node
+  --dist <ruta>           Carpeta dist/ o archivo .tar.gz precompilado (útil en i386/32 bits)
+  --ssh <usuario@host>    Compila en este equipo cliente (x64/arm64) e instala en el servidor vía SSH
+  --ssh-port <puerto>     Puerto SSH para --ssh (por defecto: 22)
+  --ssh-key <ruta>        Clave privada SSH opcional para --ssh
   --repo <url>            URL Git del repositorio (opcional para clonar/actualizar)
   --branch <rama>         Rama Git a seguir (por defecto: rama actual o main)
   --check-update          Solo verifica si hay cambios en Git sin aplicar nada
@@ -114,11 +146,355 @@ validate_repo() {
   fi
 }
 
+normalize_ssh_target() {
+  if [[ -z "${SSH_TARGET}" ]]; then
+    return 0
+  fi
+  local raw="${SSH_TARGET}"
+  # Permitir ssh://usuario@servidor:puerto
+  if [[ "${raw}" == ssh://* ]]; then
+    raw="${raw#ssh://}"
+    raw="${raw%%/*}"
+  fi
+  # Permitir usuario@servidor:puerto (sin afectar direcciones IPv6 con múltiples ':')
+  if [[ "${raw}" =~ ^([^:]+):([0-9]{1,5})$ ]]; then
+    SSH_TARGET="${BASH_REMATCH[1]}"
+    if [[ "${SSH_PORT}" == "22" ]]; then
+      SSH_PORT="${BASH_REMATCH[2]}"
+    fi
+  else
+    SSH_TARGET="${raw}"
+  fi
+}
+
+validate_ssh_target() {
+  local target="$1"
+  if [[ -n "$target" ]]; then
+    if [[ "$target" == -* ]] || ! [[ "$target" =~ ^[a-zA-Z0-9._-]+(@[a-zA-Z0-9._:-]+)?$ ]]; then
+      echo "Error: destino SSH inválido: ${target} (usa formato usuario@servidor o usuario@servidor:puerto)" >&2
+      exit 1
+    fi
+  fi
+}
+
+validate_admin_name() {
+  local u="$1"
+  if [[ -n "$u" ]]; then
+    if ! [[ "$u" =~ ^[a-zA-Z0-9._-]{1,64}$ ]]; then
+      echo "Error: nombre de usuario administrador inválido: ${u}" >&2
+      exit 1
+    fi
+  fi
+}
+
+normalize_ssh_target
 validate_branch "${GIT_BRANCH}"
 validate_repo "${REPO_URL}"
+validate_ssh_target "${SSH_TARGET}"
+validate_admin_name "${INITIAL_ADMIN}"
+
+detect_arch() {
+  local arch=""
+  if command -v dpkg >/dev/null 2>&1; then
+    arch="$(dpkg --print-architecture 2>/dev/null || true)"
+  fi
+  if [[ -z "${arch}" ]]; then
+    arch="$(uname -m 2>/dev/null || echo 'unknown')"
+  fi
+  echo "${arch}"
+}
+
+supports_nodesource_arch() {
+  local arch="$1"
+  case "${arch}" in
+    amd64|x86_64|arm64|aarch64)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+node_major_version() {
+  if ! command -v node >/dev/null 2>&1; then
+    echo "0"
+    return
+  fi
+  local v
+  v="$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1 || echo '0')"
+  if [[ "${v}" =~ ^[0-9]+$ ]]; then
+    echo "${v}"
+  else
+    echo "0"
+  fi
+}
+
+install_python_deps() {
+  local target_dir="$1"
+  if [[ ! -d "${target_dir}/.venv" ]]; then
+    echo "==> Creando entorno virtual Python .venv..."
+    python3 -m venv "${target_dir}/.venv"
+  fi
+  local pip_bin="${target_dir}/.venv/bin/pip"
+  "${pip_bin}" install --quiet --upgrade pip 2>/dev/null || true
+  if ! "${pip_bin}" install --quiet -r "${target_dir}/backend/requirements.txt"; then
+    echo "Nota: no se pudieron instalar extras compilados de uvicorn[standard] en ${HOST_ARCH}; instalando dependencias base compatibles..."
+    "${pip_bin}" install --quiet \
+      "fastapi>=0.115.0,<1.0.0" \
+      "pydantic>=2.7.0,<3.0.0" \
+      "uvicorn>=0.30.0,<1.0.0" \
+      "websockets>=12.0,<15.0"
+  fi
+}
+
+apply_prebuilt_dist() {
+  local source_path="$1"
+  local target_dir="$2"
+  if [[ -z "${source_path}" ]]; then
+    return 1
+  fi
+  if [[ ! -e "${source_path}" ]]; then
+    echo "Error: no existe la ruta indicada en --dist: ${source_path}" >&2
+    exit 1
+  fi
+  if [[ -d "${source_path}" && -d "${target_dir}/dist" ]]; then
+    local abs_src abs_dst
+    abs_src="$(cd "${source_path}" && pwd)"
+    abs_dst="$(cd "${target_dir}/dist" && pwd)"
+    if [[ "${abs_src}" == "${abs_dst}" && -f "${abs_dst}/index.html" ]]; then
+      echo "==> Frontend PWA ya ubicado en ${abs_dst}."
+      return 0
+    fi
+  fi
+  echo "==> Instalando frontend PWA precompilado desde ${source_path}..."
+  rm -rf "${target_dir}/dist"
+  mkdir -p "${target_dir}/dist"
+  if [[ -d "${source_path}" ]]; then
+    cp -a "${source_path}/." "${target_dir}/dist/"
+  else
+    tar -xf "${source_path}" -C "${target_dir}/dist"
+    # Si el tar contenía una carpeta raíz dist/, subir su contenido un nivel
+    if [[ ! -f "${target_dir}/dist/index.html" && -f "${target_dir}/dist/dist/index.html" ]]; then
+      local tmp_dist
+      tmp_dist="$(mktemp -d)"
+      cp -a "${target_dir}/dist/dist/." "${tmp_dist}/"
+      rm -rf "${target_dir}/dist"
+      mv "${tmp_dist}" "${target_dir}/dist"
+    fi
+  fi
+  if [[ ! -f "${target_dir}/dist/index.html" ]]; then
+    echo "Error: la ruta --dist no contiene un index.html válido." >&2
+    exit 1
+  fi
+  return 0
+}
+
+generate_session_secret() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c "import secrets; print(secrets.token_hex(32))"
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32
+  elif command -v node >/dev/null 2>&1; then
+    node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+  else
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
+  fi
+}
+
+HOST_ARCH="$(detect_arch)"
+NODE_ARCH_SUPPORTED="false"
+if supports_nodesource_arch "${HOST_ARCH}"; then
+  NODE_ARCH_SUPPORTED="true"
+fi
 
 if [[ "${RUNTIME_MODE}" != "fastapi" && "${RUNTIME_MODE}" != "node" ]]; then
   echo "Error: --runtime debe ser 'fastapi' o 'node'." >&2
+  exit 1
+fi
+
+run_remote_ssh() {
+  if ! [[ "${SSH_PORT}" =~ ^[0-9]+$ ]] || (( SSH_PORT < 1 || SSH_PORT > 65535 )); then
+    echo "Error: --ssh-port debe ser un número entre 1 y 65535." >&2
+    exit 1
+  fi
+  if ! [[ "${APP_PORT}" =~ ^[0-9]+$ ]] || (( APP_PORT < 1 || APP_PORT > 65535 )); then
+    echo "Error: --port debe ser un número entre 1 y 65535." >&2
+    exit 1
+  fi
+  if [[ -n "${SSH_KEY}" && ! -f "${SSH_KEY}" ]]; then
+    echo "Error: no se encontró la clave SSH: ${SSH_KEY}" >&2
+    exit 1
+  fi
+  for tool in ssh tar; do
+    if ! command -v "${tool}" >/dev/null 2>&1; then
+      echo "Error: '${tool}' no está instalado en este equipo cliente." >&2
+      exit 1
+    fi
+  done
+
+  local tmp_dir ctrl_sock
+  tmp_dir="$(mktemp -d /tmp/anodo-ssh.XXXXXX)"
+  ctrl_sock="${tmp_dir}/ctrl"
+  local -a ssh_opts=(
+    -p "${SSH_PORT}"
+    -o "ControlMaster=auto"
+    -o "ControlPath=${ctrl_sock}"
+    -o "ControlPersist=60"
+  )
+  if [[ -n "${SSH_KEY}" ]]; then
+    ssh_opts+=(-i "${SSH_KEY}")
+  fi
+
+  cleanup_ssh() {
+    ssh -p "${SSH_PORT}" -O exit -o "ControlPath=${ctrl_sock}" "${SSH_TARGET}" >/dev/null 2>&1 || true
+    rm -rf "${tmp_dir}"
+  }
+  trap cleanup_ssh EXIT
+
+  # Escapar argumentos comunes para ejecución remota segura
+  local -a forward_args=(--dir "${INSTALL_DIR}" --port "${APP_PORT}" --runtime "${RUNTIME_MODE}")
+  if [[ -n "${INITIAL_ADMIN}" ]]; then
+    forward_args+=(--admin "${INITIAL_ADMIN}")
+  fi
+  if [[ -n "${REPO_URL}" ]]; then
+    forward_args+=(--repo "${REPO_URL}")
+  fi
+  if [[ -n "${GIT_BRANCH}" ]]; then
+    forward_args+=(--branch "${GIT_BRANCH}")
+  fi
+  if [[ "${ENABLE_AUTO_UPDATE}" == "true" ]]; then
+    forward_args+=(--auto-update)
+  fi
+
+  local remote_args_str=""
+  local arg
+  for arg in "${forward_args[@]}"; do
+    remote_args_str+=" $(printf '%q' "${arg}")"
+  done
+
+  # Modos remotos sin compilación local
+  if [[ "${MODE}" == "check" ]]; then
+    echo "==> Verificando actualizaciones Git en ${SSH_TARGET} (${INSTALL_DIR})..."
+    local cmd_check
+    cmd_check="bash $(printf '%q' "${INSTALL_DIR}/install.sh") --check-update${remote_args_str}"
+    ssh -t "${ssh_opts[@]}" "${SSH_TARGET}" "${cmd_check}"
+    return $?
+  fi
+
+  if [[ "${MODE}" == "uninstall" ]]; then
+    echo "==> Desinstalando Ánodo en ${SSH_TARGET}..."
+    local cmd_uninst
+    cmd_uninst="if [ \"\$(id -u)\" -eq 0 ]; then bash $(printf '%q' "${INSTALL_DIR}/install.sh") --uninstall --dir $(printf '%q' "${INSTALL_DIR}"); else sudo bash $(printf '%q' "${INSTALL_DIR}/install.sh") --uninstall --dir $(printf '%q' "${INSTALL_DIR}"); fi"
+    ssh -t "${ssh_opts[@]}" "${SSH_TARGET}" "${cmd_uninst}"
+    return $?
+  fi
+
+  # Compilar frontend PWA en la máquina cliente (o usar --dist ya provisto)
+  local local_dist_dir=""
+  if [[ -n "${PREBUILT_DIST}" ]]; then
+    echo "==> Usando compilación previa indicada en --dist: ${PREBUILT_DIST}"
+    if [[ -d "${PREBUILT_DIST}" ]]; then
+      local_dist_dir="${PREBUILT_DIST}"
+    else
+      local_dist_dir="${tmp_dir}/dist_in"
+      mkdir -p "${local_dist_dir}"
+      tar -xf "${PREBUILT_DIST}" -C "${local_dist_dir}"
+      if [[ ! -f "${local_dist_dir}/index.html" && -f "${local_dist_dir}/dist/index.html" ]]; then
+        local_dist_dir="${local_dist_dir}/dist"
+      fi
+    fi
+    if [[ ! -f "${local_dist_dir}/index.html" ]]; then
+      echo "Error: la ruta --dist no contiene un index.html válido." >&2
+      exit 1
+    fi
+  else
+    if ! command -v npm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
+      echo "Error: necesitas Node.js >=20 y npm en esta máquina cliente para compilar el frontend." >&2
+      exit 1
+    fi
+    if [[ "$(node_major_version)" -lt 20 ]]; then
+      echo "Error: Node.js en esta máquina cliente debe ser >=20 (detectado: $(node -v))." >&2
+      exit 1
+    fi
+    echo "==> Compilando interfaz PWA en esta máquina cliente (${HOST_ARCH})..."
+    (
+      cd "${SOURCE_DIR}"
+      if [[ ! -d "node_modules" ]]; then
+        echo "==> Instalando dependencias Node locales..."
+        npm install --no-audit --no-fund
+      fi
+      npm run build
+    )
+    if [[ ! -f "${SOURCE_DIR}/dist/index.html" ]]; then
+      echo "Error: la compilación no generó ${SOURCE_DIR}/dist/index.html." >&2
+      exit 1
+    fi
+    local_dist_dir="${SOURCE_DIR}/dist"
+  fi
+
+  local remote_stage="/tmp/anodo-deploy-$(date +%s)-$$"
+  local remote_stage_q
+  remote_stage_q="$(printf '%q' "${remote_stage}")"
+
+  if [[ "${MODE}" == "update" ]]; then
+    local dist_tar="${tmp_dir}/dist.tar.gz"
+    echo "==> Empaquetando dist/ compilado..."
+    COPYFILE_DISABLE=1 tar -czf "${dist_tar}" -C "${local_dist_dir}" .
+
+    echo "==> Subiendo dist.tar.gz a ${SSH_TARGET}:${remote_stage}/..."
+    ssh "${ssh_opts[@]}" "${SSH_TARGET}" "mkdir -p ${remote_stage_q} && cat > ${remote_stage_q}/dist.tar.gz" < "${dist_tar}"
+
+    echo "==> Aplicando actualización en ${SSH_TARGET}..."
+    local cmd_upd
+    cmd_upd="rc=0; if [ \"\$(id -u)\" -eq 0 ]; then bash $(printf '%q' "${INSTALL_DIR}/install.sh") --update --dist ${remote_stage_q}/dist.tar.gz${remote_args_str} || rc=\$?; else sudo bash $(printf '%q' "${INSTALL_DIR}/install.sh") --update --dist ${remote_stage_q}/dist.tar.gz${remote_args_str} || rc=\$?; fi; rm -rf ${remote_stage_q}; exit \$rc"
+    ssh -t "${ssh_opts[@]}" "${SSH_TARGET}" "${cmd_upd}"
+    return $?
+  fi
+
+  # Instalación / redespliegue completo vía SSH
+  local bundle_tar="${tmp_dir}/anodo-bundle.tar.gz"
+  echo "==> Empaquetando aplicación y frontend compilado (sin secretos ni datos locales)..."
+  COPYFILE_DISABLE=1 tar -czf "${bundle_tar}" \
+    --exclude='./node_modules' \
+    --exclude='./.venv' \
+    --exclude='./.git' \
+    --exclude='./.anodo' \
+    --exclude='./.env' \
+    --exclude='./.env.local' \
+    --exclude='./.env.development' \
+    --exclude='./.env.production' \
+    --exclude='./.env.staging' \
+    --exclude='./.env.test' \
+    --exclude='./fastapi_apps' \
+    --exclude='./baules_cifrados' \
+    --exclude='./dev-dist' \
+    --exclude='./coverage' \
+    --exclude='./dist' \
+    --exclude='*.log' \
+    --exclude='.DS_Store' \
+    -C "${SOURCE_DIR}" .
+
+  local dist_tar="${tmp_dir}/dist.tar.gz"
+  COPYFILE_DISABLE=1 tar -czf "${dist_tar}" -C "${local_dist_dir}" .
+
+  echo "==> Subiendo paquete a ${SSH_TARGET} (puerto ${SSH_PORT})..."
+  ssh "${ssh_opts[@]}" "${SSH_TARGET}" "mkdir -p ${remote_stage_q}/dist && cat > ${remote_stage_q}/anodo-bundle.tar.gz" < "${bundle_tar}"
+  ssh "${ssh_opts[@]}" "${SSH_TARGET}" "cat > ${remote_stage_q}/dist.tar.gz" < "${dist_tar}"
+
+  echo "==> Extrayendo y ejecutando instalador en ${SSH_TARGET}..."
+  local cmd_install
+  cmd_install="rc=0; (set -e; tar -xzf ${remote_stage_q}/anodo-bundle.tar.gz -C ${remote_stage_q}; tar -xzf ${remote_stage_q}/dist.tar.gz -C ${remote_stage_q}/dist; rm -f ${remote_stage_q}/anodo-bundle.tar.gz ${remote_stage_q}/dist.tar.gz; if [ \"\$(id -u)\" -eq 0 ]; then bash ${remote_stage_q}/install.sh --dist ${remote_stage_q}/dist${remote_args_str}; else sudo bash ${remote_stage_q}/install.sh --dist ${remote_stage_q}/dist${remote_args_str}; fi) || rc=\$?; rm -rf ${remote_stage_q}; exit \$rc"
+  ssh -t "${ssh_opts[@]}" "${SSH_TARGET}" "${cmd_install}"
+}
+
+if [[ -n "${SSH_TARGET}" ]]; then
+  run_remote_ssh
+  exit $?
+fi
+
+if [[ "${RUNTIME_MODE}" == "node" && "${NODE_ARCH_SUPPORTED}" != "true" && "$(node_major_version)" -lt 20 ]]; then
+  echo "Error: Node.js 20+ (NodeSource) no está disponible para la arquitectura ${HOST_ARCH}. Usa '--runtime fastapi' (por defecto)." >&2
   exit 1
 fi
 
@@ -204,26 +580,34 @@ run_git_update() {
   echo "==> Descargando cambios (fast-forward)..."
   git pull --ff-only origin "${branch}"
 
-  # Reinstalar dependencias Node solo si cambió package.json / lockfile o falta node_modules
-  if [[ ! -d "${target_dir}/node_modules" ]] || echo "${changed_files}" | grep -qE '^(package\.json|package-lock\.json|bun\.lock)$'; then
-    echo "==> Actualizando dependencias de Node..."
-    npm install --no-audit --no-fund
+  # Frontend PWA: compilar en arquitecturas de 64 bits con Node >=20; en 32 bits usar --dist o conservar dist/ existente
+  if [[ -n "${PREBUILT_DIST}" ]]; then
+    apply_prebuilt_dist "${PREBUILT_DIST}" "${target_dir}"
+  elif [[ "${NODE_ARCH_SUPPORTED}" == "true" && "$(node_major_version)" -ge 20 ]]; then
+    if [[ ! -d "${target_dir}/node_modules" ]] || echo "${changed_files}" | grep -qE '^(package\.json|package-lock\.json|bun\.lock)$'; then
+      echo "==> Actualizando dependencias de Node..."
+      npm install --no-audit --no-fund
+    fi
+    echo "==> Recompilando interfaz PWA (dist/)..."
+    npm run build
+  else
+    echo "Nota: arquitectura ${HOST_ARCH} sin soporte de compilación Node/Vite/Tailwind v4."
+    if [[ -f "${target_dir}/dist/index.html" ]]; then
+      echo "      Se conserva el frontend precompilado existente en ${target_dir}/dist."
+      echo "      Para actualizar la interfaz, compila dist/ en un equipo de 64 bits y pasa '--dist ruta_a_dist'."
+    else
+      echo "      Advertencia: no se encontró ${target_dir}/dist/index.html. Copia dist/ o usa '--dist ruta_a_dist'."
+    fi
   fi
 
-  echo "==> Recompilando interfaz PWA (dist/)..."
-  npm run build
-
-  # Reinstalar dependencias Python FastAPI si existe .venv y cambió requirements.txt
+  # Reinstalar dependencias Python FastAPI si existe .venv y cambió requirements.txt, o si falta .venv
   if [[ -d "${target_dir}/.venv" ]]; then
     if echo "${changed_files}" | grep -qE '^backend/requirements\.txt$'; then
       echo "==> Actualizando dependencias Python (FastAPI)..."
-      "${target_dir}/.venv/bin/pip" install --quiet -r "${target_dir}/backend/requirements.txt"
+      install_python_deps "${target_dir}"
     fi
   elif [[ -f "${target_dir}/backend/requirements.txt" ]]; then
-    echo "==> Creando entorno virtual Python .venv..."
-    python3 -m venv "${target_dir}/.venv"
-    "${target_dir}/.venv/bin/pip" install --quiet --upgrade pip
-    "${target_dir}/.venv/bin/pip" install --quiet -r "${target_dir}/backend/requirements.txt"
+    install_python_deps "${target_dir}"
   fi
 
   chmod +x "${target_dir}/scripts/verify_os_auth.py" "${target_dir}/start_fastapi.sh" "${target_dir}/install.sh" 2>/dev/null || true
@@ -280,25 +664,35 @@ if [[ -z "${INITIAL_ADMIN}" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]
   INITIAL_ADMIN="${SUDO_USER}"
 fi
 
-echo "==> Detectando sistema operativo e instalando dependencias..."
+echo "==> Detectando sistema operativo y arquitectura (${HOST_ARCH})..."
 if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -y
   apt-get install -y git curl ca-certificates python3 python3-venv python3-pip pamtester libpam0g encfs fuse3
-  if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | sed 's/v//' | cut -d. -f1)" -lt 20 ]]; then
-    echo "==> Instalando Node.js 22 LTS..."
-    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-    apt-get install -y nodejs
+  if [[ "${NODE_ARCH_SUPPORTED}" == "true" ]]; then
+    if [[ "$(node_major_version)" -lt 20 ]]; then
+      echo "==> Instalando Node.js 22 LTS (${HOST_ARCH})..."
+      curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+      apt-get install -y nodejs
+    fi
+  else
+    echo "==> Arquitectura ${HOST_ARCH} detectada: omitiendo NodeSource (solo soporta amd64/arm64)."
+    echo "    Ánodo se instalará con backend FastAPI + SQLite3 (no requiere Node.js en ejecución)."
   fi
   PAM_COMMON_FILE="common-auth"
   PAM_ACCT_FILE="common-account"
 elif command -v dnf >/dev/null 2>&1; then
   dnf install -y git curl ca-certificates python3 python3-pip pamtester pam fuse3
   dnf install -y encfs 2>/dev/null || echo "Nota: instala encfs desde EPEL/RPM Fusion si deseas usar Baúl cifrado."
-  if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | sed 's/v//' | cut -d. -f1)" -lt 20 ]]; then
-    echo "==> Instalando Node.js 22 LTS..."
-    curl -fsSL https://rpm.nodesource.com/setup_22.x | bash -
-    dnf install -y nodejs
+  if [[ "${NODE_ARCH_SUPPORTED}" == "true" ]]; then
+    if [[ "$(node_major_version)" -lt 20 ]]; then
+      echo "==> Instalando Node.js 22 LTS (${HOST_ARCH})..."
+      curl -fsSL https://rpm.nodesource.com/setup_22.x | bash -
+      dnf install -y nodejs
+    fi
+  else
+    echo "==> Arquitectura ${HOST_ARCH} detectada: omitiendo NodeSource (solo soporta amd64/arm64)."
+    echo "    Ánodo se instalará con backend FastAPI + SQLite3 (no requiere Node.js en ejecución)."
   fi
   PAM_COMMON_FILE="system-auth"
   PAM_ACCT_FILE="system-auth"
@@ -307,7 +701,7 @@ elif command -v yum >/dev/null 2>&1; then
   PAM_COMMON_FILE="system-auth"
   PAM_ACCT_FILE="system-auth"
 else
-  echo "Advertencia: gestor de paquetes no reconocido. Asegúrate de tener git, Node.js >=20, python3, python3-venv, pamtester y encfs." >&2
+  echo "Advertencia: gestor de paquetes no reconocido. Asegúrate de tener git, python3, python3-venv, pamtester y encfs." >&2
   PAM_COMMON_FILE="common-auth"
   PAM_ACCT_FILE="common-account"
 fi
@@ -333,18 +727,32 @@ fi
 
 chmod +x "${INSTALL_DIR}/scripts/verify_os_auth.py" "${INSTALL_DIR}/start_fastapi.sh" "${INSTALL_DIR}/install.sh" 2>/dev/null || true
 
-echo "==> Instalando dependencias Node y compilando interfaz PWA..."
 cd "${INSTALL_DIR}"
-npm install --no-audit --no-fund
-npm run build
+if [[ -n "${PREBUILT_DIST}" ]]; then
+  apply_prebuilt_dist "${PREBUILT_DIST}" "${INSTALL_DIR}"
+elif [[ "${NODE_ARCH_SUPPORTED}" == "true" && "$(node_major_version)" -ge 20 ]]; then
+  echo "==> Instalando dependencias Node y compilando interfaz PWA..."
+  npm install --no-audit --no-fund
+  npm run build
+elif [[ -f "${INSTALL_DIR}/dist/index.html" ]]; then
+  echo "==> Usando interfaz PWA precompilada encontrada en ${INSTALL_DIR}/dist (arquitectura ${HOST_ARCH})."
+else
+  echo "=================================================================="
+  echo "  AVISO (${HOST_ARCH}): falta la interfaz web compilada (dist/)."
+  echo "  NodeSource y las herramientas de compilación frontend (Vite 8 /"
+  echo "  Tailwind v4) no publican binarios para 32 bits (${HOST_ARCH})."
+  echo ""
+  echo "  El backend FastAPI + SQLite3 se instalará normalmente."
+  echo "  Para activar la interfaz web, compila dist/ en un equipo de"
+  echo "  64 bits ('npm install && npm run build') y cópialo a:"
+  echo "    ${INSTALL_DIR}/dist"
+  echo "  o vuelve a ejecutar con: --dist /ruta/a/dist.tar.gz"
+  echo "=================================================================="
+fi
 
 if [[ "${RUNTIME_MODE}" == "fastapi" ]]; then
   echo "==> Configurando entorno virtual Python para backend FastAPI..."
-  if [[ ! -d "${INSTALL_DIR}/.venv" ]]; then
-    python3 -m venv "${INSTALL_DIR}/.venv"
-  fi
-  "${INSTALL_DIR}/.venv/bin/pip" install --quiet --upgrade pip
-  "${INSTALL_DIR}/.venv/bin/pip" install --quiet -r "${INSTALL_DIR}/backend/requirements.txt"
+  install_python_deps "${INSTALL_DIR}"
 fi
 
 echo "==> Configurando regla PAM /etc/pam.d/anodo..."
@@ -365,7 +773,7 @@ chmod 644 /etc/pam.d/anodo
 
 ENV_FILE="${INSTALL_DIR}/.env"
 if [[ ! -f "${ENV_FILE}" ]]; then
-  SESSION_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
+  SESSION_SECRET="$(generate_session_secret)"
   echo "==> Generando ${ENV_FILE}..."
   cat > "${ENV_FILE}" <<EOF
 NODE_ENV=production
@@ -471,7 +879,8 @@ EOF
 fi
 
 systemctl daemon-reload
-systemctl enable --now "${SERVICE_NAME}"
+systemctl enable "${SERVICE_NAME}"
+systemctl restart "${SERVICE_NAME}"
 
 if [[ "${ENABLE_AUTO_UPDATE}" == "true" ]]; then
   systemctl enable --now "${UPDATE_TIMER_NAME}.timer"
