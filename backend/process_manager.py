@@ -72,6 +72,16 @@ class ProcessManager:
         return list(self._logs.get(app_id, ()))
 
     # ---- Services ----
+    @staticmethod
+    def _safe_port(value: Any) -> int | None:
+        if value is None or value == "" or isinstance(value, bool):
+            return None
+        try:
+            port = int(value)
+        except (TypeError, ValueError):
+            return None
+        return port if 1 <= port <= 65535 else None
+
     def list_services(self) -> list[dict[str, Any]]:
         caps = self.telemetry.get_capabilities()
         mgr_ok = bool(caps.get("serviceManagerAvailable") or caps.get("systemctlAvailable"))
@@ -81,32 +91,40 @@ class ProcessManager:
             detail = "No disponible en este entorno"
             pid: int | None = None
             mem_bytes: int | None = None
+            port = self._safe_port(s.get("port"))
+            kind = str(s.get("kind") or "systemd")
+            unit_name = str(s.get("unitName") or "")
 
-            if s["kind"] == "internal":
-                state = "active"
-                detail = "Proceso FastAPI principal activo"
-                pid = os.getpid()
-            elif s["kind"] == "systemd" and mgr_ok and is_valid_systemd_unit(s["unitName"]):
-                probed = probe_unit_status(s["unitName"])
-                state = probed["state"]
-                detail = probed["detail"]
-                pid = probed["pid"]
-                mem_bytes = probed["memoryBytes"]
-                if state == "unavailable" and s.get("port"):
-                    if _tcp_probe("127.0.0.1", int(s["port"])):
-                        state = "active"
-                        detail = f"Puerto {s['port']} respondiendo"
-            elif s.get("port"):
-                if _tcp_probe("127.0.0.1", int(s["port"])):
+            try:
+                if kind == "internal":
                     state = "active"
-                    detail = f"Puerto {s['port']} respondiendo"
-                else:
-                    state = "inactive"
-                    detail = f"Puerto {s['port']} sin respuesta"
+                    detail = "Proceso FastAPI principal activo"
+                    pid = os.getpid()
+                elif kind == "systemd" and mgr_ok and is_valid_systemd_unit(unit_name):
+                    probed = probe_unit_status(unit_name)
+                    state = str(probed.get("state") or "unavailable")
+                    detail = str(probed.get("detail") or "Estado no disponible")
+                    pid = probed.get("pid")
+                    mem_bytes = probed.get("memoryBytes")
+                    if state == "unavailable" and port is not None:
+                        if _tcp_probe("127.0.0.1", port):
+                            state = "active"
+                            detail = f"Puerto {port} respondiendo"
+                elif port is not None:
+                    if _tcp_probe("127.0.0.1", port):
+                        state = "active"
+                        detail = f"Puerto {port} respondiendo"
+                    else:
+                        state = "inactive"
+                        detail = f"Puerto {port} sin respuesta"
+            except Exception as exc:
+                state = "unavailable"
+                detail = f"Error al consultar servicio: {str(exc)[:120]}"
 
             out.append(
                 {
                     **s,
+                    "port": port,
                     "state": state,
                     "stateDetail": detail,
                     "pid": pid,

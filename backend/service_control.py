@@ -20,6 +20,13 @@ _UNIT_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _has_init_scripts() -> bool:
+    try:
+        return bool(os.listdir("/etc/init.d"))
+    except OSError:
+        return False
+
+
 def detect_init_system() -> tuple[str, dict[str, str | None]]:
     """Detecta el sistema de init activo real en el host."""
     systemctl = command_exists("systemctl")
@@ -34,7 +41,7 @@ def detect_init_system() -> tuple[str, dict[str, str | None]]:
         or Path("/sbin/openrc-run").exists()
     ):
         init = "openrc"
-    elif Path("/etc/init.d").is_dir() and (service_bin or os.listdir("/etc/init.d")):
+    elif Path("/etc/init.d").is_dir() and (service_bin or _has_init_scripts()):
         init = "sysvinit"
     elif rc_service:
         init = "openrc"
@@ -75,20 +82,26 @@ def _candidate_init_names(unit_name: str) -> list[str]:
 
 def resolve_sysv_script(unit_name: str) -> tuple[str | None, Path | None]:
     init_dir = Path("/etc/init.d")
-    if not init_dir.is_dir():
+    try:
+        if not init_dir.is_dir():
+            return None, None
+        for name in _candidate_init_names(unit_name):
+            script = init_dir / name
+            if script.is_file() and os.access(script, os.X_OK):
+                return name, script
+    except OSError:
         return None, None
-    for name in _candidate_init_names(unit_name):
-        script = init_dir / name
-        if script.is_file() and os.access(script, os.X_OK):
-            return name, script
     return None, None
 
 
 def resolve_openrc_name(unit_name: str) -> str | None:
     init_dir = Path("/etc/init.d")
-    for name in _candidate_init_names(unit_name):
-        if (init_dir / name).is_file():
-            return name
+    try:
+        for name in _candidate_init_names(unit_name):
+            if (init_dir / name).is_file():
+                return name
+    except OSError:
+        pass
     cands = _candidate_init_names(unit_name)
     return cands[0] if cands else None
 
@@ -104,7 +117,16 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
             "initSystem": "none",
         }
 
-    init, bins = detect_init_system()
+    try:
+        init, bins = detect_init_system()
+    except OSError:
+        return {
+            "state": "unavailable",
+            "detail": "No se pudo detectar el gestor de servicios",
+            "pid": None,
+            "memoryBytes": None,
+            "initSystem": "none",
+        }
     pid: int | None = None
     mem_bytes: int | None = None
 
@@ -119,12 +141,14 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3,
                 shell=False,
                 check=False,
             )
             kv: dict[str, str] = {}
-            for line in proc.stdout.splitlines():
+            for line in (proc.stdout or "").splitlines():
                 if "=" in line:
                     k, v = line.split("=", 1)
                     kv[k.strip()] = v.strip()
@@ -152,7 +176,7 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 "memoryBytes": mem_bytes,
                 "initSystem": init,
             }
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, ValueError):
             return {
                 "state": "unavailable",
                 "detail": "No se pudo consultar systemd",
@@ -176,11 +200,13 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 [bins["rcService"], name, "status"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=4,
                 shell=False,
                 check=False,
             )
-            combined = f"{proc.stdout} {proc.stderr}".lower()
+            combined = f"{proc.stdout or ''} {proc.stderr or ''}".lower()
             if proc.returncode == 0 or "started" in combined:
                 state = "active"
                 detail = f"activo ({name} · OpenRC)"
@@ -200,7 +226,7 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 "memoryBytes": None,
                 "initSystem": init,
             }
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, ValueError):
             return {
                 "state": "unavailable",
                 "detail": "No se pudo consultar OpenRC",
@@ -225,11 +251,13 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=4,
                 shell=False,
                 check=False,
             )
-            combined = f"{proc.stdout} {proc.stderr}".lower()
+            combined = f"{proc.stdout or ''} {proc.stderr or ''}".lower()
             if proc.returncode == 0:
                 state = "active"
                 detail = f"activo ({name} · SysVinit)"
@@ -249,7 +277,7 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 "memoryBytes": None,
                 "initSystem": init,
             }
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, ValueError):
             return {
                 "state": "unavailable",
                 "detail": "No se pudo consultar SysVinit",
@@ -299,11 +327,13 @@ def control_unit(unit_name: str, action: str) -> tuple[bool, str, str]:
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             shell=False,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return False, f"Error ejecutando {init}: {exc}"[:220], init
 
     if proc.returncode != 0:

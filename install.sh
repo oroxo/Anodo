@@ -31,9 +31,15 @@ PREBUILT_DIST=""
 SSH_TARGET=""
 SSH_PORT="22"
 SSH_KEY=""
+NO_GIT="false"
+UPDATE_SOURCE_DIR=""
 ENABLE_AUTO_UPDATE="false"
 MODE="install"
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_SSH_TMP_DIR=""
+_SSH_CTRL_SOCK=""
+_SSH_CLEANUP_PORT=""
+_SSH_CLEANUP_TARGET=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -84,6 +90,17 @@ while [[ $# -gt 0 ]]; do
       SSH_KEY="$2"
       shift 2
       ;;
+    --no-git)
+      NO_GIT="true"
+      shift
+      ;;
+    --source-dir)
+      UPDATE_SOURCE_DIR="$2"
+      if [[ -d "${UPDATE_SOURCE_DIR}" ]]; then
+        UPDATE_SOURCE_DIR="$(cd "${UPDATE_SOURCE_DIR}" && pwd)"
+      fi
+      shift 2
+      ;;
     --update)
       MODE="update"
       shift
@@ -110,15 +127,16 @@ Opciones:
   --admin <usuario>       Usuario del SO autorizado como primer Superadministrador
   --runtime <modo>        Backend a ejecutar: fastapi (por defecto) o node
   --dist <ruta>           Carpeta dist/ o archivo .tar.gz precompilado (útil en i386/32 bits)
-  --ssh <usuario@host>    Compila en este equipo cliente (x64/arm64) e instala en el servidor vía SSH
+  --ssh <usuario@host>    Compila en este equipo cliente (x64/arm64) e instala/actualiza/desinstala vía SSH
   --ssh-port <puerto>     Puerto SSH para --ssh (por defecto: 22)
   --ssh-key <ruta>        Clave privada SSH opcional para --ssh
+  --no-git                Omite las operaciones Git al actualizar (útil con paquete local o remoto)
   --repo <url>            URL Git del repositorio (opcional para clonar/actualizar)
   --branch <rama>         Rama Git a seguir (por defecto: rama actual o main)
-  --check-update          Solo verifica si hay cambios en Git sin aplicar nada
-  --update                Verifica Git; si hay cambios, recompila y republica el servicio
-  --auto-update           Instala un systemd timer que ejecuta --update cada 15 min
-  --uninstall             Elimina el servicio systemd, timer de actualización y regla PAM
+  --check-update          Verifica cambios en Git (con --ssh, lo ejecuta en este equipo cliente)
+  --update                Actualiza y republica (con --ssh, usa Git en el cliente y sube el paquete)
+  --auto-update           Instala un systemd timer/cron que ejecuta --update cada 15 min
+  --uninstall             Elimina el servicio, tareas de actualización y regla PAM (no requiere Git)
 EOF
       exit 0
       ;;
@@ -393,6 +411,103 @@ if [[ "${RUNTIME_MODE}" != "fastapi" && "${RUNTIME_MODE}" != "node" ]]; then
   exit 1
 fi
 
+cleanup_ssh() {
+  if [[ -n "${_SSH_CTRL_SOCK}" && -n "${_SSH_CLEANUP_TARGET}" && -n "${_SSH_CLEANUP_PORT}" ]]; then
+    ssh -p "${_SSH_CLEANUP_PORT}" -O exit -o "ControlPath=${_SSH_CTRL_SOCK}" "${_SSH_CLEANUP_TARGET}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${_SSH_TMP_DIR}" && -d "${_SSH_TMP_DIR}" ]]; then
+    rm -rf "${_SSH_TMP_DIR}"
+  fi
+}
+
+package_source_bundle() {
+  local src_dir="$1"
+  local out_tar="$2"
+  COPYFILE_DISABLE=1 tar -czf "${out_tar}" \
+    --exclude='./node_modules' \
+    --exclude='./.venv' \
+    --exclude='./.git' \
+    --exclude='./.anodo' \
+    --exclude='./.env' \
+    --exclude='./.env.local' \
+    --exclude='./.env.development' \
+    --exclude='./.env.production' \
+    --exclude='./.env.staging' \
+    --exclude='./.env.test' \
+    --exclude='./fastapi_apps' \
+    --exclude='./baules_cifrados' \
+    --exclude='./dev-dist' \
+    --exclude='./coverage' \
+    --exclude='./dist' \
+    --exclude='*.log' \
+    --exclude='.DS_Store' \
+    -C "${src_dir}" .
+}
+
+run_local_git_sync() {
+  local check_only="$1"
+  local repo_dir="${SOURCE_DIR}"
+
+  if [[ ! -d "${repo_dir}/.git" ]]; then
+    echo "Error: ${repo_dir} no es un repositorio Git en esta máquina cliente. Clona el repositorio aquí o usa --no-git para subir los archivos actuales." >&2
+    exit 1
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    echo "Error: 'git' no está instalado en esta máquina cliente." >&2
+    exit 1
+  fi
+
+  local branch="${GIT_BRANCH}"
+  if [[ -z "${branch}" ]]; then
+    branch="$(git -C "${repo_dir}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'main')"
+    if [[ "${branch}" == "HEAD" || -z "${branch}" ]]; then
+      branch="main"
+    fi
+  fi
+  validate_branch "${branch}"
+
+  local fetch_target="origin"
+  local remote_ref="origin/${branch}"
+  if [[ -n "${REPO_URL}" ]]; then
+    fetch_target="${REPO_URL}"
+    remote_ref="FETCH_HEAD"
+  fi
+
+  echo "==> Verificando actualizaciones Git en esta máquina cliente (${fetch_target} · rama ${branch})..."
+  git -C "${repo_dir}" fetch --prune "${fetch_target}" "${branch}"
+
+  local local_rev remote_rev
+  local_rev="$(git -C "${repo_dir}" rev-parse HEAD)"
+  remote_rev="$(git -C "${repo_dir}" rev-parse "${remote_ref}")"
+
+  if [[ "${local_rev}" == "${remote_rev}" ]]; then
+    echo "==> El repositorio local ya está en la última revisión (${local_rev:0:8})."
+    return 0
+  fi
+
+  echo "==> Nueva versión disponible en Git: ${local_rev:0:8} -> ${remote_rev:0:8}"
+  git -C "${repo_dir}" log --oneline --max-count=10 "${local_rev}..${remote_rev}" || true
+
+  if [[ "${check_only}" == "true" ]]; then
+    local ssh_hint="bash install.sh --ssh ${SSH_TARGET}"
+    if [[ "${SSH_PORT}" != "22" ]]; then
+      ssh_hint+=" --ssh-port ${SSH_PORT}"
+    fi
+    ssh_hint+=" --dir ${INSTALL_DIR} --port ${APP_PORT} --branch ${branch} --update"
+    echo "==> Ejecuta '${ssh_hint}' para actualizar desde esta máquina cliente."
+    return 10
+  fi
+
+  if ! git -C "${repo_dir}" diff --quiet || ! git -C "${repo_dir}" diff --cached --quiet; then
+    echo "Error: hay modificaciones locales sin confirmar en ${repo_dir}. Confírmalas o descártalas antes de actualizar." >&2
+    exit 1
+  fi
+
+  echo "==> Descargando cambios en esta máquina cliente (fast-forward)..."
+  git -C "${repo_dir}" pull --ff-only "${fetch_target}" "${branch}"
+  return 0
+}
+
 run_remote_ssh() {
   if ! [[ "${SSH_PORT}" =~ ^[0-9]+$ ]] || (( SSH_PORT < 1 || SSH_PORT > 65535 )); then
     echo "Error: --ssh-port debe ser un número entre 1 y 65535." >&2
@@ -406,42 +521,68 @@ run_remote_ssh() {
     echo "Error: no se encontró la clave SSH: ${SSH_KEY}" >&2
     exit 1
   fi
-  for tool in ssh tar; do
-    if ! command -v "${tool}" >/dev/null 2>&1; then
-      echo "Error: '${tool}' no está instalado en este equipo cliente." >&2
-      exit 1
-    fi
-  done
 
-  local tmp_dir ctrl_sock
-  tmp_dir="$(mktemp -d /tmp/anodo-ssh.XXXXXX)"
-  ctrl_sock="${tmp_dir}/ctrl"
+  # --check-update vía SSH siempre consulta Git en la máquina cliente (sin tocar el servidor)
+  if [[ "${MODE}" == "check" ]]; then
+    run_local_git_sync "true"
+    return $?
+  fi
+
+  if ! command -v ssh >/dev/null 2>&1; then
+    echo "Error: 'ssh' no está instalado en este equipo cliente." >&2
+    exit 1
+  fi
+  if [[ "${MODE}" != "uninstall" ]] && ! command -v tar >/dev/null 2>&1; then
+    echo "Error: 'tar' no está instalado en este equipo cliente." >&2
+    exit 1
+  fi
+
+  _SSH_TMP_DIR="$(mktemp -d /tmp/anodo-ssh.XXXXXX)"
+  _SSH_CTRL_SOCK="${_SSH_TMP_DIR}/ctrl"
+  _SSH_CLEANUP_PORT="${SSH_PORT}"
+  _SSH_CLEANUP_TARGET="${SSH_TARGET}"
   local -a ssh_opts=(
     -p "${SSH_PORT}"
     -o "ControlMaster=auto"
-    -o "ControlPath=${ctrl_sock}"
+    -o "ControlPath=${_SSH_CTRL_SOCK}"
     -o "ControlPersist=60"
   )
   if [[ -n "${SSH_KEY}" ]]; then
     ssh_opts+=(-i "${SSH_KEY}")
   fi
-
-  cleanup_ssh() {
-    ssh -p "${SSH_PORT}" -O exit -o "ControlPath=${ctrl_sock}" "${SSH_TARGET}" >/dev/null 2>&1 || true
-    rm -rf "${tmp_dir}"
-  }
   trap cleanup_ssh EXIT
 
-  # Escapar argumentos comunes para ejecución remota segura
+  local remote_stage="/tmp/anodo-deploy-$(date +%s)-$$"
+  local remote_stage_q
+  remote_stage_q="$(printf '%q' "${remote_stage}")"
+
+  # --uninstall vía SSH: sube install.sh del cliente para no depender de Git ni del script previo en el servidor
+  if [[ "${MODE}" == "uninstall" ]]; then
+    echo "==> Subiendo script de desinstalación y eliminando servicios de Ánodo en ${SSH_TARGET}..."
+    ssh "${ssh_opts[@]}" "${SSH_TARGET}" "mkdir -p ${remote_stage_q} && cat > ${remote_stage_q}/install.sh" < "${SOURCE_DIR}/install.sh"
+    local cmd_uninst
+    cmd_uninst="rc=0; if [ \"\$(id -u)\" -eq 0 ]; then bash ${remote_stage_q}/install.sh --uninstall --dir $(printf '%q' "${INSTALL_DIR}") || rc=\$?; else sudo bash ${remote_stage_q}/install.sh --uninstall --dir $(printf '%q' "${INSTALL_DIR}") || rc=\$?; fi; rm -rf ${remote_stage_q}; exit \$rc"
+    ssh -t "${ssh_opts[@]}" "${SSH_TARGET}" "${cmd_uninst}"
+    return $?
+  fi
+
+  # En --update vía SSH, sincronizar Git en la máquina cliente (salvo --no-git)
+  if [[ "${MODE}" == "update" && "${NO_GIT}" != "true" ]]; then
+    run_local_git_sync "false"
+  fi
+
+  # Escapar argumentos comunes para ejecución remota segura (sin --repo ni --branch en --update)
   local -a forward_args=(--dir "${INSTALL_DIR}" --port "${APP_PORT}" --runtime "${RUNTIME_MODE}")
   if [[ -n "${INITIAL_ADMIN}" ]]; then
     forward_args+=(--admin "${INITIAL_ADMIN}")
   fi
-  if [[ -n "${REPO_URL}" ]]; then
-    forward_args+=(--repo "${REPO_URL}")
-  fi
-  if [[ -n "${GIT_BRANCH}" ]]; then
-    forward_args+=(--branch "${GIT_BRANCH}")
+  if [[ "${MODE}" != "update" ]]; then
+    if [[ -n "${REPO_URL}" ]]; then
+      forward_args+=(--repo "${REPO_URL}")
+    fi
+    if [[ -n "${GIT_BRANCH}" ]]; then
+      forward_args+=(--branch "${GIT_BRANCH}")
+    fi
   fi
   if [[ "${ENABLE_AUTO_UPDATE}" == "true" ]]; then
     forward_args+=(--auto-update)
@@ -453,23 +594,6 @@ run_remote_ssh() {
     remote_args_str+=" $(printf '%q' "${arg}")"
   done
 
-  # Modos remotos sin compilación local
-  if [[ "${MODE}" == "check" ]]; then
-    echo "==> Verificando actualizaciones Git en ${SSH_TARGET} (${INSTALL_DIR})..."
-    local cmd_check
-    cmd_check="bash $(printf '%q' "${INSTALL_DIR}/install.sh") --check-update${remote_args_str}"
-    ssh -t "${ssh_opts[@]}" "${SSH_TARGET}" "${cmd_check}"
-    return $?
-  fi
-
-  if [[ "${MODE}" == "uninstall" ]]; then
-    echo "==> Desinstalando Ánodo en ${SSH_TARGET}..."
-    local cmd_uninst
-    cmd_uninst="if [ \"\$(id -u)\" -eq 0 ]; then bash $(printf '%q' "${INSTALL_DIR}/install.sh") --uninstall --dir $(printf '%q' "${INSTALL_DIR}"); else sudo bash $(printf '%q' "${INSTALL_DIR}/install.sh") --uninstall --dir $(printf '%q' "${INSTALL_DIR}"); fi"
-    ssh -t "${ssh_opts[@]}" "${SSH_TARGET}" "${cmd_uninst}"
-    return $?
-  fi
-
   # Compilar frontend PWA en la máquina cliente (o usar --dist ya provisto)
   local local_dist_dir=""
   if [[ -n "${PREBUILT_DIST}" ]]; then
@@ -477,7 +601,7 @@ run_remote_ssh() {
     if [[ -d "${PREBUILT_DIST}" ]]; then
       local_dist_dir="${PREBUILT_DIST}"
     else
-      local_dist_dir="${tmp_dir}/dist_in"
+      local_dist_dir="${_SSH_TMP_DIR}/dist_in"
       mkdir -p "${local_dist_dir}"
       tar -xf "${PREBUILT_DIST}" -C "${local_dist_dir}"
       if [[ ! -f "${local_dist_dir}/index.html" && -f "${local_dist_dir}/dist/index.html" ]]; then
@@ -513,54 +637,23 @@ run_remote_ssh() {
     local_dist_dir="${SOURCE_DIR}/dist"
   fi
 
-  local remote_stage="/tmp/anodo-deploy-$(date +%s)-$$"
-  local remote_stage_q
-  remote_stage_q="$(printf '%q' "${remote_stage}")"
-
-  if [[ "${MODE}" == "update" ]]; then
-    local dist_tar="${tmp_dir}/dist.tar.gz"
-    echo "==> Empaquetando dist/ compilado..."
-    COPYFILE_DISABLE=1 tar -czf "${dist_tar}" -C "${local_dist_dir}" .
-
-    echo "==> Subiendo dist.tar.gz a ${SSH_TARGET}:${remote_stage}/..."
-    ssh "${ssh_opts[@]}" "${SSH_TARGET}" "mkdir -p ${remote_stage_q} && cat > ${remote_stage_q}/dist.tar.gz" < "${dist_tar}"
-
-    echo "==> Aplicando actualización en ${SSH_TARGET}..."
-    local cmd_upd
-    cmd_upd="rc=0; if [ \"\$(id -u)\" -eq 0 ]; then bash $(printf '%q' "${INSTALL_DIR}/install.sh") --update --dist ${remote_stage_q}/dist.tar.gz${remote_args_str} || rc=\$?; else sudo bash $(printf '%q' "${INSTALL_DIR}/install.sh") --update --dist ${remote_stage_q}/dist.tar.gz${remote_args_str} || rc=\$?; fi; rm -rf ${remote_stage_q}; exit \$rc"
-    ssh -t "${ssh_opts[@]}" "${SSH_TARGET}" "${cmd_upd}"
-    return $?
-  fi
-
-  # Instalación / redespliegue completo vía SSH
-  local bundle_tar="${tmp_dir}/anodo-bundle.tar.gz"
+  local bundle_tar="${_SSH_TMP_DIR}/anodo-bundle.tar.gz"
+  local dist_tar="${_SSH_TMP_DIR}/dist.tar.gz"
   echo "==> Empaquetando aplicación y frontend compilado (sin secretos ni datos locales)..."
-  COPYFILE_DISABLE=1 tar -czf "${bundle_tar}" \
-    --exclude='./node_modules' \
-    --exclude='./.venv' \
-    --exclude='./.git' \
-    --exclude='./.anodo' \
-    --exclude='./.env' \
-    --exclude='./.env.local' \
-    --exclude='./.env.development' \
-    --exclude='./.env.production' \
-    --exclude='./.env.staging' \
-    --exclude='./.env.test' \
-    --exclude='./fastapi_apps' \
-    --exclude='./baules_cifrados' \
-    --exclude='./dev-dist' \
-    --exclude='./coverage' \
-    --exclude='./dist' \
-    --exclude='*.log' \
-    --exclude='.DS_Store' \
-    -C "${SOURCE_DIR}" .
-
-  local dist_tar="${tmp_dir}/dist.tar.gz"
+  package_source_bundle "${SOURCE_DIR}" "${bundle_tar}"
   COPYFILE_DISABLE=1 tar -czf "${dist_tar}" -C "${local_dist_dir}" .
 
   echo "==> Subiendo paquete a ${SSH_TARGET} (puerto ${SSH_PORT})..."
   ssh "${ssh_opts[@]}" "${SSH_TARGET}" "mkdir -p ${remote_stage_q}/dist && cat > ${remote_stage_q}/anodo-bundle.tar.gz" < "${bundle_tar}"
   ssh "${ssh_opts[@]}" "${SSH_TARGET}" "cat > ${remote_stage_q}/dist.tar.gz" < "${dist_tar}"
+
+  if [[ "${MODE}" == "update" ]]; then
+    echo "==> Aplicando actualización en ${SSH_TARGET} (sin usar Git en el servidor)..."
+    local cmd_upd
+    cmd_upd="rc=0; (set -e; tar -xzf ${remote_stage_q}/anodo-bundle.tar.gz -C ${remote_stage_q}; tar -xzf ${remote_stage_q}/dist.tar.gz -C ${remote_stage_q}/dist; rm -f ${remote_stage_q}/anodo-bundle.tar.gz ${remote_stage_q}/dist.tar.gz; if [ \"\$(id -u)\" -eq 0 ]; then bash ${remote_stage_q}/install.sh --update --no-git --source-dir ${remote_stage_q} --dist ${remote_stage_q}/dist${remote_args_str}; else sudo bash ${remote_stage_q}/install.sh --update --no-git --source-dir ${remote_stage_q} --dist ${remote_stage_q}/dist${remote_args_str}; fi) || rc=\$?; rm -rf ${remote_stage_q}; exit \$rc"
+    ssh -t "${ssh_opts[@]}" "${SSH_TARGET}" "${cmd_upd}"
+    return $?
+  fi
 
   echo "==> Extrayendo y ejecutando instalador en ${SSH_TARGET}..."
   local cmd_install
@@ -617,12 +710,115 @@ fi
 # ------------------------------------------------------------------------------
 # Helper: Verificar / aplicar actualizaciones vía Git, recompilar y republicar
 # ------------------------------------------------------------------------------
+finalize_update_service() {
+  local target_dir="$1"
+  local rev_label="$2"
+
+  chmod +x "${target_dir}/scripts/verify_os_auth.py" "${target_dir}/start_fastapi.sh" "${target_dir}/install.sh" 2>/dev/null || true
+  if [[ -d "${target_dir}/.anodo" ]]; then
+    chmod 700 "${target_dir}/.anodo" || true
+    chmod 600 "${target_dir}/.anodo/anodo.db"* 2>/dev/null || true
+  fi
+
+  echo "==> Republicando servicio ${SERVICE_NAME} (${INIT_SYSTEM})..."
+  restart_anodo_service "${INIT_SYSTEM}" "${target_dir}"
+  sleep 2
+
+  local check_port="${APP_PORT}"
+  if [[ -f "${target_dir}/.env" ]]; then
+    local env_port
+    env_port="$(grep -E '^PORT=' "${target_dir}/.env" | tail -n 1 | cut -d= -f2- | tr -d ' "\r' || true)"
+    if [[ "${env_port}" =~ ^[0-9]+$ ]]; then
+      check_port="${env_port}"
+    fi
+  fi
+
+  if is_anodo_service_active "${INIT_SYSTEM}"; then
+    local http_code="000"
+    if command -v curl >/dev/null 2>&1; then
+      http_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${check_port}/api/auth/status" || echo '000')"
+    fi
+    echo "==> Actualización publicada correctamente (${rev_label}) · HTTP /api/auth/status -> ${http_code}"
+  else
+    if [[ "${INIT_SYSTEM}" == "systemd" ]]; then
+      echo "Error: el servicio ${SERVICE_NAME} no arrancó tras actualizar. Revisa: sudo journalctl -u ${SERVICE_NAME} -n 50" >&2
+    else
+      echo "Error: el servicio ${SERVICE_NAME} no arrancó tras actualizar. Revisa: sudo tail -n 50 /var/log/${SERVICE_NAME}.log" >&2
+    fi
+    exit 1
+  fi
+}
+
+apply_local_bundle_update() {
+  local target_dir="${INSTALL_DIR}"
+  local src_dir="${UPDATE_SOURCE_DIR:-${SOURCE_DIR}}"
+
+  if [[ ! -d "${target_dir}" ]]; then
+    echo "Error: el directorio ${target_dir} no existe. Ejecuta primero una instalación completa sin --update." >&2
+    exit 1
+  fi
+  if [[ ! -d "${src_dir}" ]]; then
+    echo "Error: no se encontró el directorio origen de actualización: ${src_dir}" >&2
+    exit 1
+  fi
+
+  local req_changed="false"
+  if [[ -f "${src_dir}/backend/requirements.txt" ]]; then
+    if [[ ! -f "${target_dir}/backend/requirements.txt" ]] || ! cmp -s "${src_dir}/backend/requirements.txt" "${target_dir}/backend/requirements.txt"; then
+      req_changed="true"
+    fi
+  fi
+
+  if [[ "${src_dir}" != "${target_dir}" ]]; then
+    echo "==> Actualizando archivos de aplicación en ${target_dir} (sin Git, conservando .env, .anodo/, .venv/, fastapi_apps/ y baules_cifrados/)..."
+    tar -cf - \
+      --exclude='./.anodo' \
+      --exclude='./.env' \
+      --exclude='./.env.local' \
+      --exclude='./.env.development' \
+      --exclude='./.env.production' \
+      --exclude='./.env.staging' \
+      --exclude='./.env.test' \
+      --exclude='./.venv' \
+      --exclude='./.git' \
+      --exclude='./fastapi_apps' \
+      --exclude='./baules_cifrados' \
+      --exclude='./node_modules' \
+      --exclude='./dist' \
+      --exclude='./anodo-bundle.tar.gz' \
+      --exclude='./dist.tar.gz' \
+      --exclude='*.log' \
+      -C "${src_dir}" . | tar -xf - -C "${target_dir}"
+  fi
+
+  if [[ -n "${PREBUILT_DIST}" ]]; then
+    apply_prebuilt_dist "${PREBUILT_DIST}" "${target_dir}"
+  elif [[ "${NODE_ARCH_SUPPORTED}" == "true" && "$(node_major_version)" -ge 20 && -f "${target_dir}/package.json" ]]; then
+    cd "${target_dir}"
+    if [[ ! -d "${target_dir}/node_modules" ]]; then
+      echo "==> Instalando dependencias de Node..."
+      npm install --no-audit --no-fund
+    fi
+    echo "==> Recompilando interfaz PWA (dist/)..."
+    npm run build
+  fi
+
+  if [[ "${RUNTIME_MODE}" == "fastapi" ]]; then
+    if [[ ! -d "${target_dir}/.venv" || "${req_changed}" == "true" ]]; then
+      echo "==> Actualizando dependencias Python (FastAPI)..."
+      install_python_deps "${target_dir}"
+    fi
+  fi
+
+  finalize_update_service "${target_dir}" "paquete cliente"
+}
+
 run_git_update() {
   local check_only="$1"
   local target_dir="${INSTALL_DIR}"
 
   if [[ ! -d "${target_dir}/.git" ]]; then
-    echo "Error: ${target_dir} no es un repositorio Git. Instálalo con --repo o clona el proyecto allí." >&2
+    echo "Error: ${target_dir} no es un repositorio Git. Usa --ssh desde tu equipo cliente o --no-git para actualizar sin Git." >&2
     exit 1
   fi
   if ! command -v git >/dev/null 2>&1; then
@@ -706,39 +902,7 @@ run_git_update() {
     install_python_deps "${target_dir}"
   fi
 
-  chmod +x "${target_dir}/scripts/verify_os_auth.py" "${target_dir}/start_fastapi.sh" "${target_dir}/install.sh" 2>/dev/null || true
-  if [[ -d "${target_dir}/.anodo" ]]; then
-    chmod 700 "${target_dir}/.anodo" || true
-    chmod 600 "${target_dir}/.anodo/anodo.db"* 2>/dev/null || true
-  fi
-
-  echo "==> Republicando servicio ${SERVICE_NAME} (${INIT_SYSTEM})..."
-  restart_anodo_service "${INIT_SYSTEM}" "${target_dir}"
-  sleep 2
-
-  local check_port="${APP_PORT}"
-  if [[ -f "${target_dir}/.env" ]]; then
-    local env_port
-    env_port="$(grep -E '^PORT=' "${target_dir}/.env" | tail -n 1 | cut -d= -f2- | tr -d ' "\r' || true)"
-    if [[ "${env_port}" =~ ^[0-9]+$ ]]; then
-      check_port="${env_port}"
-    fi
-  fi
-
-  if is_anodo_service_active "${INIT_SYSTEM}"; then
-    local http_code="000"
-    if command -v curl >/dev/null 2>&1; then
-      http_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${check_port}/api/auth/status" || echo '000')"
-    fi
-    echo "==> Actualización publicada correctamente (${remote_rev:0:8}) · HTTP /api/auth/status -> ${http_code}"
-  else
-    if [[ "${INIT_SYSTEM}" == "systemd" ]]; then
-      echo "Error: el servicio ${SERVICE_NAME} no arrancó tras actualizar. Revisa: sudo journalctl -u ${SERVICE_NAME} -n 50" >&2
-    else
-      echo "Error: el servicio ${SERVICE_NAME} no arrancó tras actualizar. Revisa: sudo tail -n 50 /var/log/${SERVICE_NAME}.log" >&2
-    fi
-    exit 1
-  fi
+  finalize_update_service "${target_dir}" "${remote_rev:0:8}"
 }
 
 if [[ "${MODE}" == "check" ]]; then
@@ -747,7 +911,11 @@ if [[ "${MODE}" == "check" ]]; then
 fi
 
 if [[ "${MODE}" == "update" ]]; then
-  run_git_update "false"
+  if [[ "${NO_GIT}" == "true" ]]; then
+    apply_local_bundle_update
+  else
+    run_git_update "false"
+  fi
   exit 0
 fi
 
