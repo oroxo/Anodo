@@ -10,6 +10,7 @@ import type {
 
 const MAX_PREVIEW_BYTES = 512 * 1024;
 const MAX_EDIT_BYTES = 1024 * 1024;
+export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
 
 export interface FileAccessOptions {
   isForbiddenPath?: (absPath: string) => boolean;
@@ -516,6 +517,61 @@ export class FileBrowserService {
       throw new FileAccessError('Ya existe un archivo o carpeta con ese nombre.', 409);
     }
     fs.mkdirSync(targetFull, { recursive: false });
+  }
+
+  prepareUploadTarget(
+    dirPath: string,
+    rawName: string,
+    accessOptions?: FileAccessOptions,
+    username?: string
+  ): { targetDir: string; targetFull: string; tmpPath: string; fileName: string; mode: number } {
+    const cleanName = path.basename(rawName || '').trim();
+    if (
+      !rawName ||
+      !cleanName ||
+      rawName.trim() !== cleanName ||
+      cleanName.includes('/') ||
+      cleanName.includes('\\') ||
+      cleanName.includes('\0') ||
+      cleanName === '.' ||
+      cleanName === '..' ||
+      Buffer.byteLength(cleanName, 'utf8') > 255
+    ) {
+      throw new FileAccessError('Nombre de archivo inválido.', 400);
+    }
+
+    const targetDir = this.resolveSafe(dirPath, true, accessOptions, {
+      username,
+      defaultToHome: true,
+    });
+    if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
+      throw new FileAccessError('La carpeta de destino no existe.', 404);
+    }
+
+    const targetFull = path.resolve(targetDir, cleanName);
+    if (!targetFull.startsWith(targetDir === '/' ? '/' : targetDir + path.sep)) {
+      throw new FileAccessError('Acceso denegado: destino fuera de la carpeta.', 403);
+    }
+    this.assertAllowed(targetFull, accessOptions);
+
+    let mode = 0o644;
+    try {
+      const lst = fs.lstatSync(targetFull);
+      if (lst.isSymbolicLink()) {
+        throw new FileAccessError('No se puede sobrescribir un enlace simbólico.', 400);
+      }
+      if (lst.isDirectory()) {
+        throw new FileAccessError('Ya existe una carpeta con ese nombre.', 409);
+      }
+      mode = lst.mode & 0o777;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
+    const tmpPath = path.join(targetDir, `.anodo-upload-${crypto.randomBytes(8).toString('hex')}.tmp`);
+    return { targetDir, targetFull, tmpPath, fileName: cleanName, mode };
   }
 
   renameEntry(

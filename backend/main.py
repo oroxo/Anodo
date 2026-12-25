@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from .battery import BatteryMonitor
 from .db import SQLiteStore, now_iso
-from .file_browser import FileAccessError, FileBrowserService
+from .file_browser import MAX_UPLOAD_BYTES, FileAccessError, FileBrowserService
 from .openvpn_manager import OpenVpnManager
 from .power_manager import PowerManager, map_profile_alias
 from .process_manager import ProcessManager
@@ -683,14 +683,14 @@ def control_fastapi(app_id: str, action: str, user: dict[str, Any] = Depends(req
 # ---- Telegram ----
 @app.get("/api/telegram")
 def get_telegram(_user: dict[str, Any] = Depends(require_permission("metrics:read"))):
-    return telegram.get_config_view()
+    return {"config": telegram.get_config_view()}
 
 
 @app.put("/api/telegram")
 async def put_telegram(request: Request, user: dict[str, Any] = Depends(require_permission("telegram:manage"))):
     view = telegram.update_config(await request.json())
     emit_event(store.add_event("info", "telegram", user["username"], user["roleName"], "Configuración de Telegram actualizada", ""))
-    return view
+    return {"config": view}
 
 
 @app.post("/api/telegram/test")
@@ -698,7 +698,11 @@ def test_telegram(_user: dict[str, Any] = Depends(require_permission("telegram:m
     res = telegram.send_message("Ánodo — Mensaje de prueba enviado correctamente desde FastAPI.", force=True)
     if not res["ok"]:
         raise HTTPException(status_code=400, detail=res["detail"])
-    return res
+    return {
+        "ok": True,
+        "statusText": res["detail"],
+        "config": telegram.get_config_view(),
+    }
 
 
 # ---- Events ----
@@ -995,6 +999,94 @@ async def mkdir(request: Request, user: dict[str, Any] = Depends(require_permiss
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
     except FileExistsError:
         raise HTTPException(status_code=409, detail="La carpeta ya existe.")
+
+
+@app.post("/api/files/upload", status_code=201)
+async def upload_file(
+    request: Request,
+    path: str = Query(default=""),
+    name: str = Query(default=""),
+    user: dict[str, Any] = Depends(require_permission("files:manage")),
+):
+    checker = _make_forbidden_checker(user["username"])
+    try:
+        target_dir, target_full, tmp_path, clean_name, mode = file_browser.prepare_upload_target(
+            path, name, checker, username=user["username"]
+        )
+    except FileAccessError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_UPLOAD_BYTES:
+                limit_mb = MAX_UPLOAD_BYTES // (1024 * 1024)
+                raise HTTPException(status_code=413, detail=f"El archivo supera el límite máximo de {limit_mb} MB.")
+        except ValueError:
+            pass
+
+    bytes_written = 0
+    try:
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Permiso denegado para escribir en esta carpeta.")
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"No se pudo crear archivo temporal: {exc}")
+
+    try:
+        with os.fdopen(fd, "wb") as out:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                bytes_written += len(chunk)
+                if bytes_written > MAX_UPLOAD_BYTES:
+                    limit_mb = MAX_UPLOAD_BYTES // (1024 * 1024)
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"El archivo supera el límite máximo de {limit_mb} MB.",
+                    )
+                out.write(chunk)
+        os.replace(str(tmp_path), str(target_full))
+    except HTTPException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    except PermissionError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise HTTPException(status_code=403, detail="Permiso denegado para guardar el archivo.")
+    except Exception as exc:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise HTTPException(status_code=500, detail=f"Error guardando archivo: {exc}")
+
+    emit_event(
+        store.add_event(
+            "info",
+            "archivos",
+            user["username"],
+            user["roleName"],
+            f"Archivo cargado: {clean_name}",
+            f"Ubicación: {target_dir.as_posix()} ({bytes_written} bytes)",
+        )
+    )
+    return {
+        "ok": True,
+        "file": {
+            "name": clean_name,
+            "relativePath": target_full.as_posix(),
+            "sizeBytes": bytes_written,
+        },
+        "listing": file_browser.list_directory(
+            target_dir.as_posix(), checker, username=user["username"], default_to_home=True
+        ),
+    }
 
 
 @app.delete("/api/files")

@@ -25,6 +25,7 @@ import {
   Save,
   Search,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type {
@@ -105,12 +106,14 @@ export function FilesView({
   const [showMkdir, setShowMkdir] = useState(false);
   const [folderName, setFolderName] = useState('');
   const [busy, setBusy] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [openSeq, setOpenSeq] = useState(0);
 
   // Right-click context menu & inline rename
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
-    entry: FileEntry;
+    entry: FileEntry | null;
   } | null>(null);
   const [renameTarget, setRenameTarget] = useState<FileEntry | null>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -118,6 +121,9 @@ export function FilesView({
   const imageUrlRef = useRef<string | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadDirRef = useRef<string>('');
+  const viewerPanelRef = useRef<HTMLDivElement | null>(null);
 
   const clearViewer = useCallback(() => {
     if (imageUrlRef.current) {
@@ -207,11 +213,83 @@ export function FilesView({
   function openEntryContextMenu(e: React.MouseEvent, entry: FileEntry) {
     e.preventDefault();
     e.stopPropagation();
-    const menuWidth = 200;
-    const menuHeight = 220;
+    const menuWidth = 220;
+    const menuHeight = 270;
     const x = Math.min(e.clientX, window.innerWidth - menuWidth - 12);
     const y = Math.min(e.clientY, window.innerHeight - menuHeight - 12);
     setContextMenu({ x: Math.max(8, x), y: Math.max(8, y), entry });
+  }
+
+  function openDirContextMenu(e: React.MouseEvent) {
+    if (!canManage) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const menuWidth = 220;
+    const menuHeight = 140;
+    const x = Math.min(e.clientX, window.innerWidth - menuWidth - 12);
+    const y = Math.min(e.clientY, window.innerHeight - menuHeight - 12);
+    setContextMenu({ x: Math.max(8, x), y: Math.max(8, y), entry: null });
+  }
+
+  function triggerUpload(targetDir: string) {
+    if (!canManage || uploading) return;
+    uploadDirRef.current = targetDir;
+    fileInputRef.current?.click();
+  }
+
+  async function handleFileInputChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const selectedFiles = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (selectedFiles.length === 0) return;
+
+    const targetDir = uploadDirRef.current || currentPath || data?.homeDir || '';
+    setUploading(true);
+    let uploadedCount = 0;
+    let lastUploadedName = '';
+    let lastListing: FileListResponse | null = null;
+    try {
+      for (const file of selectedFiles) {
+        const qs = new URLSearchParams({ path: targetDir, name: file.name }).toString();
+        const response = await fetch(`/api/files/upload?${qs}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/octet-stream',
+          },
+          body: file,
+        });
+        const body = (await response.json().catch(() => ({}))) as {
+          error?: string;
+          detail?: string;
+          listing?: FileListResponse;
+        };
+        if (!response.ok) {
+          throw new Error(body.error || body.detail || dict.files.errUpload);
+        }
+        uploadedCount += 1;
+        lastUploadedName = file.name;
+        if (body.listing) {
+          lastListing = body.listing;
+        }
+      }
+      if (lastListing && lastListing.currentPath === currentPath) {
+        setData(lastListing);
+      } else {
+        await loadDir(currentPath);
+      }
+      if (uploadedCount === 1) {
+        onNotify(fmt(dict.files.uploadedToast, { name: lastUploadedName }), 'info');
+      } else if (uploadedCount > 1) {
+        onNotify(fmt(dict.files.uploadedMultipleToast, { count: uploadedCount }), 'info');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : dict.files.errUpload, 'error');
+      if (uploadedCount > 0) {
+        await loadDir(currentPath);
+      }
+    } finally {
+      setUploading(false);
+    }
   }
 
   async function handleCopyPath(relPath: string) {
@@ -296,6 +374,7 @@ export function FilesView({
     if (entry.mediaKind === 'image') {
       clearViewer();
       setViewerLoading(true);
+      setOpenSeq((n) => n + 1);
       try {
         const response = await fetch(
           `/api/files/download?path=${encodeURIComponent(entry.relativePath)}`,
@@ -320,6 +399,7 @@ export function FilesView({
     if (entry.mediaKind === 'video') {
       clearViewer();
       setViewerLoading(true);
+      setOpenSeq((n) => n + 1);
       try {
         const res = await apiFetch<{ ticket: string }>('/api/files/media-ticket', {
           method: 'POST',
@@ -346,6 +426,7 @@ export function FilesView({
 
     clearViewer();
     setViewerLoading(true);
+    setOpenSeq((n) => n + 1);
     try {
       const res = await apiFetch<FilePreviewResponse>(
         `/api/files/preview?path=${encodeURIComponent(entry.relativePath)}`,
@@ -540,15 +621,33 @@ export function FilesView({
         ? viewer.entry.relativePath
         : null;
 
+  // On mobile/stacked layout (< xl), scroll smoothly down to the viewer panel when a file is opened
+  useEffect(() => {
+    if (!hasViewerPanel || openSeq === 0) return;
+    if (typeof window === 'undefined' || window.innerWidth >= 1280) return;
+    const frame = window.requestAnimationFrame(() => {
+      viewerPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [hasViewerPanel, openSeq]);
+
   return (
     <div className="space-y-5">
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={handleFileInputChange}
+      />
+
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-lg font-semibold text-white">{dict.files.title}</h2>
           <p className="text-sm text-[#8A96A8] mt-0.5">{dict.files.subtitle}</p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={() => {
               void loadDir(currentPath);
@@ -560,13 +659,24 @@ export function FilesView({
             {dict.common.refresh}
           </button>
           {canManage && (
-            <button
-              onClick={() => setShowMkdir((v) => !v)}
-              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] transition-colors whitespace-nowrap"
-            >
-              {showMkdir ? <X className="w-3.5 h-3.5" /> : <FolderPlus className="w-3.5 h-3.5" />}
-              {showMkdir ? dict.common.cancel : dict.files.newFolder}
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => triggerUpload(currentPath)}
+                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-[#14B8A6]/45 bg-[#14B8A6]/12 text-[#5EEAD4] hover:bg-[#14B8A6]/22 disabled:opacity-60 transition-colors whitespace-nowrap"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {uploading ? dict.files.uploading : dict.files.uploadBtn}
+              </button>
+              <button
+                onClick={() => setShowMkdir((v) => !v)}
+                className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] transition-colors whitespace-nowrap"
+              >
+                {showMkdir ? <X className="w-3.5 h-3.5" /> : <FolderPlus className="w-3.5 h-3.5" />}
+                {showMkdir ? dict.common.cancel : dict.files.newFolder}
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -846,7 +956,10 @@ export function FilesView({
 
       {/* Main Responsive Layout */}
       <div className={`grid gap-5 ${hasViewerPanel ? 'grid-cols-1 xl:grid-cols-12' : 'grid-cols-1'}`}>
-        <div className={`surface-card rounded-xl overflow-hidden ${hasViewerPanel ? 'xl:col-span-5' : ''}`}>
+        <div
+          onContextMenu={openDirContextMenu}
+          className={`surface-card rounded-xl overflow-hidden ${hasViewerPanel ? 'xl:col-span-5' : ''}`}
+        >
           {loading ? (
             <div className="p-6 space-y-3 animate-pulse">
               {[1, 2, 3, 4].map((i) => (
@@ -859,30 +972,39 @@ export function FilesView({
             </div>
           ) : viewMode === 'grid' ? (
             <div className="p-4 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-              {filteredEntries.map((entry) => (
-                <button
-                  key={entry.relativePath}
-                  onClick={() => void handleOpenFile(entry)}
-                  onContextMenu={(e) => openEntryContextMenu(e, entry)}
-                  className={`text-left p-3.5 rounded-lg bg-[#0D1117] border transition-colors flex flex-col gap-2 min-w-0 ${
-                    activeViewerRelPath === entry.relativePath
-                      ? 'border-[#14B8A6]/60'
-                      : 'border-slate-800/80 hover:border-[#14B8A6]/40'
-                  }`}
-                >
-                  {renderEntryIcon(entry, 'w-5 h-5')}
-                  <div className="text-xs font-medium text-white truncate w-full">{entry.name}</div>
-                  <div className="text-[11px] font-mono tabular-nums text-[#7C8BA1] truncate">
-                    {entry.isDir
-                      ? dict.files.folder
-                      : entry.language &&
-                          entry.language !== 'Texto plano' &&
-                          entry.language !== 'Plain text'
-                        ? `${entry.language} · ${formatBytes(entry.sizeBytes)}`
-                        : formatBytes(entry.sizeBytes)}
-                  </div>
-                </button>
-              ))}
+              {filteredEntries.map((entry) => {
+                const selected = activeViewerRelPath === entry.relativePath;
+                return (
+                  <button
+                    key={entry.relativePath}
+                    onClick={() => void handleOpenFile(entry)}
+                    onContextMenu={(e) => openEntryContextMenu(e, entry)}
+                    className={`text-left p-3.5 rounded-lg border transition-colors flex flex-col gap-2 min-w-0 ${
+                      selected
+                        ? 'bg-[#14B8A6]/12 border-[#14B8A6]/70'
+                        : 'bg-[#0D1117] border-slate-800/80 hover:border-[#14B8A6]/45 hover:bg-[#141D2A]'
+                    }`}
+                  >
+                    {renderEntryIcon(entry, 'w-5 h-5')}
+                    <div
+                      className={`text-xs truncate w-full ${
+                        selected ? 'font-semibold text-[#5EEAD4]' : 'font-medium text-white'
+                      }`}
+                    >
+                      {entry.name}
+                    </div>
+                    <div className="text-[11px] font-mono tabular-nums text-[#7C8BA1] truncate">
+                      {entry.isDir
+                        ? dict.files.folder
+                        : entry.language &&
+                            entry.language !== 'Texto plano' &&
+                            entry.language !== 'Plain text'
+                          ? `${entry.language} · ${formatBytes(entry.sizeBytes)}`
+                          : formatBytes(entry.sizeBytes)}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -912,34 +1034,56 @@ export function FilesView({
                     return (
                       <tr
                         key={entry.relativePath}
+                        onClick={() => void handleOpenFile(entry)}
                         onContextMenu={(e) => openEntryContextMenu(e, entry)}
-                        className={`transition-colors ${
-                          selected ? 'bg-[#14B8A6]/8' : 'hover:bg-[#141A23]/80'
+                        aria-selected={selected}
+                        className={`group/row cursor-pointer transition-colors duration-150 ${
+                          selected
+                            ? 'bg-[#14B8A6]/16 hover:bg-[#14B8A6]/22'
+                            : 'hover:bg-[#1A2433]'
                         }`}
                       >
-                        <td className="px-4 py-2.5">
+                        <td
+                          className={`px-4 py-2.5 transition-shadow duration-150 ${
+                            selected
+                              ? 'shadow-[inset_3px_0_0_#14B8A6]'
+                              : 'group-hover/row:shadow-[inset_2px_0_0_rgba(20,184,166,0.55)]'
+                          }`}
+                        >
                           <button
-                            onClick={() => void handleOpenFile(entry)}
-                            className="flex items-center gap-2.5 text-left min-w-0 group"
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleOpenFile(entry);
+                            }}
+                            className="flex items-center gap-2.5 text-left min-w-0 w-full"
                           >
                             {renderEntryIcon(entry)}
                             <span
-                              className={`text-xs font-medium truncate max-w-[160px] sm:max-w-[300px] ${
+                              className={`text-xs truncate max-w-[160px] sm:max-w-[300px] ${
                                 selected
-                                  ? 'text-[#5EEAD4]'
-                                  : 'text-white group-hover:text-[#5EEAD4]'
+                                  ? 'font-semibold text-[#5EEAD4]'
+                                  : 'font-medium text-white group-hover/row:text-[#5EEAD4]'
                               }`}
                             >
                               {entry.name}
                             </span>
                           </button>
                         </td>
-                        <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-[#94A3B8] hidden sm:table-cell whitespace-nowrap">
+                        <td
+                          className={`px-3 py-2.5 text-right font-mono text-xs tabular-nums hidden sm:table-cell whitespace-nowrap ${
+                            selected ? 'text-[#CCFBF1]/85' : 'text-[#94A3B8] group-hover/row:text-[#E2E8F0]'
+                          }`}
+                        >
                           {entry.isDir ? '—' : formatBytes(entry.sizeBytes)}
                         </td>
                         {!hasViewerPanel && (
                           <>
-                            <td className="px-3 py-2.5 text-xs text-[#7C8BA1] hidden md:table-cell whitespace-nowrap">
+                            <td
+                              className={`px-3 py-2.5 text-xs hidden md:table-cell whitespace-nowrap ${
+                                selected ? 'text-[#CCFBF1]/80' : 'text-[#7C8BA1] group-hover/row:text-[#CBD5E1]'
+                              }`}
+                            >
                               {entry.isDir
                                 ? dict.files.folder
                                 : entry.mediaKind === 'image'
@@ -948,35 +1092,53 @@ export function FilesView({
                                     ? dict.files.video
                                     : entry.language || dict.files.binary}
                             </td>
-                            <td className="px-3 py-2.5 font-mono text-[11px] tabular-nums text-[#8A96A8] hidden lg:table-cell whitespace-nowrap">
+                            <td
+                              className={`px-3 py-2.5 font-mono text-[11px] tabular-nums hidden lg:table-cell whitespace-nowrap ${
+                                selected ? 'text-[#CCFBF1]/75' : 'text-[#8A96A8] group-hover/row:text-[#CBD5E1]'
+                              }`}
+                            >
                               {formatDateTime(entry.modifiedAt, locale)}
                             </td>
                           </>
                         )}
-                        <td className="px-4 py-2.5">
+                        <td
+                          className="px-4 py-2.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           <div className="flex items-center justify-end gap-1">
                             {!entry.isDir && (
                               <button
-                                onClick={() => void handleDownload(entry)}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleDownload(entry);
+                                }}
                                 title={dict.files.download}
-                                className="p-1.5 rounded-md text-[#94A3B8] hover:text-white hover:bg-slate-800/70 transition-colors"
+                                className="p-1.5 rounded-md text-[#94A3B8] hover:text-white hover:bg-slate-800/80 transition-colors"
                               >
                                 <Download className="w-3.5 h-3.5" />
                               </button>
                             )}
                             <button
                               type="button"
-                              onClick={(e) => openEntryContextMenu(e, entry)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openEntryContextMenu(e, entry);
+                              }}
                               title={dict.files.moreOptions}
                               aria-label={dict.files.moreOptions}
-                              className="p-1.5 rounded-md text-[#94A3B8] hover:text-white hover:bg-slate-800/70 transition-colors"
+                              className="p-1.5 rounded-md text-[#94A3B8] hover:text-white hover:bg-slate-800/80 transition-colors"
                             >
                               <MoreVertical className="w-3.5 h-3.5" />
                             </button>
                             {canManage && (
                               <button
+                                type="button"
                                 disabled={busy}
-                                onClick={() => void handleDelete(entry)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleDelete(entry);
+                                }}
                                 title={dict.common.delete}
                                 className="hidden sm:inline-flex p-1.5 rounded-md text-[#64748B] hover:text-[#F87171] hover:bg-[#EF4444]/10 transition-colors disabled:opacity-40"
                               >
@@ -996,7 +1158,10 @@ export function FilesView({
 
         {/* Unified File Viewer / Code Editor / Media Player */}
         {hasViewerPanel && (
-          <div className="surface-card rounded-xl overflow-hidden xl:col-span-7 flex flex-col max-h-[700px] min-h-[380px]">
+          <div
+            ref={viewerPanelRef}
+            className="surface-card rounded-xl overflow-hidden xl:col-span-7 flex flex-col max-h-[700px] min-h-[380px] scroll-mt-20"
+          >
             <div className="px-4 py-3 border-b border-slate-800/80 bg-[#0D1117]/80 flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex items-center gap-2 min-w-0">
@@ -1195,105 +1360,146 @@ export function FilesView({
           role="menu"
           onClick={(e) => e.stopPropagation()}
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
-          className="fixed z-50 w-48 rounded-xl bg-[#11161F] border border-slate-700/80 shadow-2xl py-1.5 text-xs"
+          className="fixed z-50 w-56 rounded-xl bg-[#11161F] border border-slate-700/80 shadow-2xl py-1.5 text-xs"
         >
           <div className="px-3 py-1.5 text-[11px] font-mono text-[#7C8BA1] truncate border-b border-slate-800/80 mb-1">
-            {contextMenu.entry.name}
+            {contextMenu.entry ? contextMenu.entry.name : currentPath || '/'}
           </div>
 
-          <button
-            role="menuitem"
-            onClick={() => {
-              const target = contextMenu.entry;
-              setContextMenu(null);
-              void handleOpenFile(target);
-            }}
-            className="w-full px-3 py-2 flex items-center gap-2 text-[#E2E8F0] hover:bg-slate-800/70 hover:text-white text-left"
-          >
-            {contextMenu.entry.isDir ? (
-              <Folder className="w-3.5 h-3.5 text-[#14B8A6]" />
-            ) : (
-              <Eye className="w-3.5 h-3.5 text-[#14B8A6]" />
-            )}
-            <span>
-              {contextMenu.entry.isDir ? dict.files.ctxOpenFolder : dict.files.ctxViewOpen}
-            </span>
-          </button>
-
-          {!contextMenu.entry.isDir &&
-            canManage &&
-            contextMenu.entry.mediaKind === 'text' &&
-            contextMenu.entry.previewable && (
+          {contextMenu.entry && (
+            <>
               <button
                 role="menuitem"
                 onClick={() => {
-                  const target = contextMenu.entry;
+                  const target = contextMenu.entry!;
                   setContextMenu(null);
-                  void handleOpenFile(target, true);
+                  void handleOpenFile(target);
                 }}
                 className="w-full px-3 py-2 flex items-center gap-2 text-[#E2E8F0] hover:bg-slate-800/70 hover:text-white text-left"
               >
-                <Code2 className="w-3.5 h-3.5 text-[#5EEAD4]" />
-                <span>{dict.files.ctxEditCode}</span>
+                {contextMenu.entry.isDir ? (
+                  <Folder className="w-3.5 h-3.5 text-[#14B8A6]" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5 text-[#14B8A6]" />
+                )}
+                <span>
+                  {contextMenu.entry.isDir ? dict.files.ctxOpenFolder : dict.files.ctxViewOpen}
+                </span>
               </button>
-            )}
 
-          {!contextMenu.entry.isDir && (
-            <button
-              role="menuitem"
-              onClick={() => {
-                const target = contextMenu.entry;
-                setContextMenu(null);
-                void handleDownload(target);
-              }}
-              className="w-full px-3 py-2 flex items-center gap-2 text-[#E2E8F0] hover:bg-slate-800/70 hover:text-white text-left"
-            >
-              <Download className="w-3.5 h-3.5 text-[#94A3B8]" />
-              <span>{dict.files.ctxDownload}</span>
-            </button>
+              {!contextMenu.entry.isDir &&
+                canManage &&
+                contextMenu.entry.mediaKind === 'text' &&
+                contextMenu.entry.previewable && (
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      const target = contextMenu.entry!;
+                      setContextMenu(null);
+                      void handleOpenFile(target, true);
+                    }}
+                    className="w-full px-3 py-2 flex items-center gap-2 text-[#E2E8F0] hover:bg-slate-800/70 hover:text-white text-left"
+                  >
+                    <Code2 className="w-3.5 h-3.5 text-[#5EEAD4]" />
+                    <span>{dict.files.ctxEditCode}</span>
+                  </button>
+                )}
+
+              {!contextMenu.entry.isDir && (
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    const target = contextMenu.entry!;
+                    setContextMenu(null);
+                    void handleDownload(target);
+                  }}
+                  className="w-full px-3 py-2 flex items-center gap-2 text-[#E2E8F0] hover:bg-slate-800/70 hover:text-white text-left"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#94A3B8]" />
+                  <span>{dict.files.ctxDownload}</span>
+                </button>
+              )}
+
+              <button
+                role="menuitem"
+                onClick={() => {
+                  const target = contextMenu.entry!;
+                  setContextMenu(null);
+                  void handleCopyPath(target.relativePath);
+                }}
+                className="w-full px-3 py-2 flex items-center gap-2 text-[#E2E8F0] hover:bg-slate-800/70 hover:text-white text-left"
+              >
+                <Copy className="w-3.5 h-3.5 text-[#94A3B8]" />
+                <span>{dict.files.ctxCopyPath}</span>
+              </button>
+            </>
           )}
-
-          <button
-            role="menuitem"
-            onClick={() => {
-              const target = contextMenu.entry;
-              setContextMenu(null);
-              void handleCopyPath(target.relativePath);
-            }}
-            className="w-full px-3 py-2 flex items-center gap-2 text-[#E2E8F0] hover:bg-slate-800/70 hover:text-white text-left"
-          >
-            <Copy className="w-3.5 h-3.5 text-[#94A3B8]" />
-            <span>{dict.files.ctxCopyPath}</span>
-          </button>
 
           {canManage && (
             <>
-              <div className="my-1 border-t border-slate-800/80" />
               <button
                 role="menuitem"
                 onClick={() => {
-                  const target = contextMenu.entry;
+                  const destDir = contextMenu.entry?.isDir
+                    ? contextMenu.entry.relativePath
+                    : currentPath;
                   setContextMenu(null);
-                  setRenameTarget(target);
-                  setRenameValue(target.name);
+                  triggerUpload(destDir);
                 }}
                 className="w-full px-3 py-2 flex items-center gap-2 text-[#E2E8F0] hover:bg-slate-800/70 hover:text-white text-left"
               >
-                <Pencil className="w-3.5 h-3.5 text-[#FBBF24]" />
-                <span>{dict.files.ctxRename}</span>
+                <Upload className="w-3.5 h-3.5 text-[#5EEAD4]" />
+                <span>
+                  {contextMenu.entry?.isDir
+                    ? dict.files.ctxUploadIntoFolder
+                    : dict.files.ctxUploadHere}
+                </span>
               </button>
-              <button
-                role="menuitem"
-                onClick={() => {
-                  const target = contextMenu.entry;
-                  setContextMenu(null);
-                  void handleDelete(target);
-                }}
-                className="w-full px-3 py-2 flex items-center gap-2 text-[#FCA5A5] hover:bg-[#EF4444]/15 text-left"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>{dict.files.ctxDelete}</span>
-              </button>
+
+              {!contextMenu.entry && (
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null);
+                    setShowMkdir(true);
+                  }}
+                  className="w-full px-3 py-2 flex items-center gap-2 text-[#E2E8F0] hover:bg-slate-800/70 hover:text-white text-left"
+                >
+                  <FolderPlus className="w-3.5 h-3.5 text-[#14B8A6]" />
+                  <span>{dict.files.newFolder}</span>
+                </button>
+              )}
+
+              {contextMenu.entry && (
+                <>
+                  <div className="my-1 border-t border-slate-800/80" />
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      const target = contextMenu.entry!;
+                      setContextMenu(null);
+                      setRenameTarget(target);
+                      setRenameValue(target.name);
+                    }}
+                    className="w-full px-3 py-2 flex items-center gap-2 text-[#E2E8F0] hover:bg-slate-800/70 hover:text-white text-left"
+                  >
+                    <Pencil className="w-3.5 h-3.5 text-[#FBBF24]" />
+                    <span>{dict.files.ctxRename}</span>
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      const target = contextMenu.entry!;
+                      setContextMenu(null);
+                      void handleDelete(target);
+                    }}
+                    className="w-full px-3 py-2 flex items-center gap-2 text-[#FCA5A5] hover:bg-[#EF4444]/15 text-left"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{dict.files.ctxDelete}</span>
+                  </button>
+                </>
+              )}
             </>
           )}
         </div>

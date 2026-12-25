@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 MAX_PREVIEW_BYTES = 256 * 1024
 MAX_EDIT_BYTES = 1024 * 1024
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
 _PROTECTED_SYSTEM_DIRS = {
     "/",
@@ -403,6 +404,54 @@ class FileBrowserService:
             target.mkdir(exist_ok=False)
         except PermissionError:
             raise FileAccessError("Permiso denegado para crear carpeta aquí.", 403)
+
+    def prepare_upload_target(
+        self,
+        dir_path: str,
+        raw_name: str,
+        is_forbidden: Callable[[Path], bool] | None = None,
+        *,
+        username: str | None = None,
+    ) -> tuple[Path, Path, Path, str, int]:
+        import secrets
+
+        clean = (raw_name or "").strip()
+        if (
+            not clean
+            or "/" in clean
+            or "\\" in clean
+            or "\x00" in clean
+            or clean in (".", "..")
+            or len(clean.encode("utf-8")) > 255
+        ):
+            raise FileAccessError("Nombre de archivo inválido.", 400)
+
+        target_dir = self._resolve_target(
+            dir_path,
+            username=username,
+            default_to_home=True,
+            is_forbidden=is_forbidden,
+        )
+        if not target_dir.exists() or not target_dir.is_dir():
+            raise FileAccessError("La carpeta de destino no existe.", 404)
+
+        target_full = Path(os.path.normpath(str(target_dir / clean)))
+        base_prefix = "/" if target_dir.as_posix() == "/" else target_dir.as_posix() + os.sep
+        if not target_full.as_posix().startswith(base_prefix):
+            raise FileAccessError("Acceso denegado: destino fuera de la carpeta.", 403)
+        self._assert_allowed(target_full, is_forbidden)
+
+        mode = 0o644
+        if target_full.exists() or target_full.is_symlink():
+            lst = target_full.lstat()
+            if stat.S_ISLNK(lst.st_mode):
+                raise FileAccessError("No se puede sobrescribir un enlace simbólico.", 400)
+            if stat.S_ISDIR(lst.st_mode):
+                raise FileAccessError("Ya existe una carpeta con ese nombre.", 409)
+            mode = stat.S_IMODE(lst.st_mode)
+
+        tmp_path = target_dir / f".anodo-upload-{secrets.token_hex(8)}.tmp"
+        return target_dir, target_full, tmp_path, clean, mode
 
     def delete_entry(
         self,

@@ -34,7 +34,7 @@ import { StateStore } from './server/store.ts';
 import { TelegramNotifier } from './server/telegram.ts';
 import { ProcessManager } from './server/processManager.ts';
 import { BatteryMonitor } from './server/battery.ts';
-import { FileAccessError, FileBrowserService } from './server/fileBrowser.ts';
+import { FileAccessError, FileBrowserService, MAX_UPLOAD_BYTES } from './server/fileBrowser.ts';
 import { VaultManager, VaultOwnershipError } from './server/vaultManager.ts';
 import { mapProfileAlias, PowerManager } from './server/powerManager.ts';
 import { OpenVpnManager } from './server/openVpnManager.ts';
@@ -1437,6 +1437,128 @@ async function startServer(): Promise<void> {
     } catch (err) {
       handleFileRouteError(res, err, 'No se pudo crear la carpeta.');
     }
+  });
+
+  app.post('/api/files/upload', requireAuth, requirePermission('files:manage'), (req, res) => {
+    const dirPath = typeof req.query.path === 'string' ? req.query.path : '';
+    const rawName = typeof req.query.name === 'string' ? req.query.name : '';
+    const access = makeFileAccess(req.authUser!.username);
+
+    let target: { targetDir: string; targetFull: string; tmpPath: string; fileName: string; mode: number };
+    try {
+      target = fileBrowser.prepareUploadTarget(dirPath, rawName, access, req.authUser!.username);
+    } catch (err) {
+      handleFileRouteError(res, err, 'No se pudo preparar la carga del archivo.');
+      return;
+    }
+
+    const contentLengthHeader = req.headers['content-length'];
+    if (contentLengthHeader) {
+      const declared = Number.parseInt(String(contentLengthHeader), 10);
+      if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES) {
+        res.status(413).json({
+          error: `El archivo supera el límite máximo de ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB.`,
+        });
+        return;
+      }
+    }
+
+    let bytesWritten = 0;
+    let finished = false;
+    const writeStream = fs.createWriteStream(target.tmpPath, { mode: target.mode });
+
+    const cleanup = () => {
+      try {
+        if (fs.existsSync(target.tmpPath)) fs.unlinkSync(target.tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+    };
+
+    const fail = (statusCode: number, message: string) => {
+      if (finished) return;
+      finished = true;
+      writeStream.destroy();
+      cleanup();
+      if (!res.headersSent) {
+        res.status(statusCode).json({ error: message });
+      }
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      if (finished) return;
+      bytesWritten += chunk.length;
+      if (bytesWritten > MAX_UPLOAD_BYTES) {
+        fail(
+          413,
+          `El archivo supera el límite máximo de ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB.`
+        );
+        req.destroy();
+        return;
+      }
+      if (!writeStream.write(chunk)) {
+        req.pause();
+        writeStream.once('drain', () => req.resume());
+      }
+    });
+
+    req.on('aborted', () => {
+      fail(499, 'Carga cancelada por el cliente.');
+    });
+
+    req.on('close', () => {
+      if (!finished && !req.complete) {
+        fail(499, 'Carga cancelada por el cliente.');
+      }
+    });
+
+    req.on('error', () => {
+      fail(400, 'Error recibiendo el archivo.');
+    });
+
+    writeStream.on('error', (err) => {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EACCES' || code === 'EPERM') {
+        fail(403, 'Permiso denegado para escribir en esta carpeta.');
+      } else {
+        fail(500, 'No se pudo guardar el archivo cargado.');
+      }
+    });
+
+    req.on('end', () => {
+      if (finished) return;
+      writeStream.end(() => {
+        if (finished) return;
+        finished = true;
+        try {
+          fs.renameSync(target.tmpPath, target.targetFull);
+          const evt = store.addEvent(
+            'info',
+            'archivos',
+            req.authUser!.username,
+            req.authUser!.roleName,
+            `Archivo cargado: ${target.fileName}`,
+            `Ubicación: ${target.targetDir} (${bytesWritten} bytes)`
+          );
+          emitEvent(evt);
+          res.status(201).json({
+            ok: true,
+            file: {
+              name: target.fileName,
+              relativePath: target.targetFull.split(path.sep).join('/'),
+              sizeBytes: bytesWritten,
+            },
+            listing: fileBrowser.listDirectory(target.targetDir, access, {
+              username: req.authUser!.username,
+              defaultToHome: true,
+            }),
+          });
+        } catch (err) {
+          cleanup();
+          handleFileRouteError(res, err, 'No se pudo finalizar la carga del archivo.');
+        }
+      });
+    });
   });
 
   app.delete('/api/files', requireAuth, requirePermission('files:manage'), (req, res) => {
