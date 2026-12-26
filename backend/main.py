@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
 from .battery import BatteryMonitor
 from .db import SQLiteStore, now_iso
@@ -1494,6 +1495,25 @@ async def websocket_endpoint(ws: WebSocket):
                 await ws.close(code=4001)
             except Exception:
                 pass
+
+
+ACME_WEBROOT = Path(os.environ.get("ACME_WEBROOT", str(Path.cwd() / "acme-webroot"))).resolve()
+_ACME_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+# ---- Let's Encrypt HTTP-01 Challenge ----
+@app.get("/.well-known/acme-challenge/{token}")
+def acme_challenge(token: str):
+    if not _ACME_TOKEN_RE.fullmatch(token):
+        raise HTTPException(status_code=400, detail="Token ACME inválido.")
+    challenge_dir = (ACME_WEBROOT / ".well-known" / "acme-challenge").resolve()
+    challenge_file = (challenge_dir / token).resolve()
+    if (
+        not str(challenge_file).startswith(str(challenge_dir) + os.sep)
+        or not challenge_file.is_file()
+    ):
+        raise HTTPException(status_code=404, detail="Challenge no encontrado.")
+    return PlainTextResponse(challenge_file.read_text(encoding="utf-8"))
 
 
 # ---- Serve Built React PWA (dist/) ----

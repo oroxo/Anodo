@@ -40,5 +40,11 @@ fi
 
 PORT="${PORT:-8000}"
 HOST="${HOST:-0.0.0.0}"
-echo "[Ánodo] Iniciando backend FastAPI + SQLite3 en http://${HOST}:${PORT}"
-exec uvicorn backend.main:app --host "${HOST}" --port "${PORT}"
+SSL_ARGS=()
+if [ -n "${SSL_CERT_PATH:-}" ] && [ -n "${SSL_KEY_PATH:-}" ] && [ -f "${SSL_CERT_PATH}" ] && [ -f "${SSL_KEY_PATH}" ]; then
+  SSL_ARGS=(--ssl-certfile "${SSL_CERT_PATH}" --ssl-keyfile "${SSL_KEY_PATH}")
+  echo "[Ánodo] Iniciando backend FastAPI + SQLite3 con HTTPS en https://${HOST}:${PORT}"
+else
+  echo "[Ánodo] Iniciando backend FastAPI + SQLite3 en http://${HOST}:${PORT}"
+fi
+exec uvicorn backend.main:app --host "${HOST}" --port "${PORT}" "${SSL_ARGS[@]}"

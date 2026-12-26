@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import fs from 'node:fs';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -1969,8 +1970,21 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // ---- HTTP + WebSocket Server ----
-  const server = http.createServer(app);
+  // ---- HTTP/HTTPS + WebSocket Server ----
+  const sslCertPath = (process.env.SSL_CERT_PATH || '').trim();
+  const sslKeyPath = (process.env.SSL_KEY_PATH || '').trim();
+  const useHttps = Boolean(
+    sslCertPath && sslKeyPath && fs.existsSync(sslCertPath) && fs.existsSync(sslKeyPath)
+  );
+  const server = useHttps
+    ? https.createServer(
+        {
+          cert: fs.readFileSync(sslCertPath),
+          key: fs.readFileSync(sslKeyPath),
+        },
+        app
+      )
+    : http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
 
   wss.on('connection', (ws) => {
@@ -2041,6 +2055,25 @@ async function startServer(): Promise<void> {
       broadcastWs('fastapi:update', processManager.listFastApiApps());
     }
   }, 10_000);
+
+  // ---- Let's Encrypt HTTP-01 Challenge ----
+  const acmeWebroot = path.resolve(
+    process.env.ACME_WEBROOT || path.join(process.cwd(), 'acme-webroot')
+  );
+  app.get('/.well-known/acme-challenge/:token', (req, res) => {
+    const token = String(req.params.token || '');
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(token)) {
+      res.status(400).type('text/plain').send('Token ACME inválido.');
+      return;
+    }
+    const challengeDir = path.resolve(acmeWebroot, '.well-known', 'acme-challenge');
+    const challengeFile = path.resolve(challengeDir, token);
+    if (!challengeFile.startsWith(challengeDir + path.sep) || !fs.existsSync(challengeFile)) {
+      res.status(404).type('text/plain').send('Challenge no encontrado.');
+      return;
+    }
+    res.type('text/plain').send(fs.readFileSync(challengeFile, 'utf8'));
+  });
 
   // ---- Frontend Serving (Vite dev middleware vs production dist) ----
   const isProd = process.env.NODE_ENV === 'production';
@@ -2114,7 +2147,9 @@ export class ErrorOverlay extends (typeof HTMLElement !== 'undefined' ? HTMLElem
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Ánodo Server Dashboard activo en http://localhost:${PORT}`);
+    const scheme = useHttps ? 'https' : 'http';
+    const host = useHttps && process.env.SSL_DOMAIN ? process.env.SSL_DOMAIN.trim() : 'localhost';
+    console.log(`Ánodo Server Dashboard activo en ${scheme}://${host}:${PORT}`);
   });
 
   const cleanup = async () => {

@@ -11,6 +11,7 @@ set -euo pipefail
 # Uso:
 #   sudo bash install.sh
 #   sudo bash install.sh --dir /opt/anodo --port 3000 --admin usuario_sudo
+#   sudo bash install.sh --ssl-domain panel.ejemplo.com --ssl-email admin@ejemplo.com --ssl-auto-renew
 #   sudo bash install.sh --repo https://github.com/usuario/anodo.git --branch main
 #   sudo bash install.sh --update [--dir /opt/anodo] [--branch main]
 #   sudo bash install.sh --check-update [--dir /opt/anodo] [--branch main]
@@ -24,6 +25,15 @@ APP_PORT="3000"
 INITIAL_ADMIN=""
 SERVICE_NAME="anodo"
 UPDATE_TIMER_NAME="anodo-update"
+SSL_RENEW_TIMER_NAME="anodo-ssl-renew"
+SSL_DOMAIN=""
+SSL_EMAIL=""
+SSL_WEBROOT=""
+SSL_MODE=""
+SSL_AUTO_RENEW="false"
+SSL_STAGING="false"
+SSL_CERT_PATH=""
+SSL_KEY_PATH=""
 RUNTIME_MODE="fastapi"
 REPO_URL=""
 GIT_BRANCH=""
@@ -113,6 +123,30 @@ while [[ $# -gt 0 ]]; do
       ENABLE_AUTO_UPDATE="true"
       shift
       ;;
+    --ssl-domain)
+      SSL_DOMAIN="$2"
+      shift 2
+      ;;
+    --ssl-email)
+      SSL_EMAIL="$2"
+      shift 2
+      ;;
+    --ssl-webroot)
+      SSL_WEBROOT="$2"
+      shift 2
+      ;;
+    --ssl-mode)
+      SSL_MODE="$2"
+      shift 2
+      ;;
+    --ssl-auto-renew)
+      SSL_AUTO_RENEW="true"
+      shift
+      ;;
+    --ssl-staging)
+      SSL_STAGING="true"
+      shift
+      ;;
     --uninstall)
       MODE="uninstall"
       shift
@@ -136,6 +170,12 @@ Opciones:
   --check-update          Verifica cambios en Git (con --ssh, lo ejecuta en este equipo cliente)
   --update                Actualiza y republica (con --ssh, usa Git en el cliente y sube el paquete)
   --auto-update           Instala un systemd timer/cron que ejecuta --update cada 15 min
+  --ssl-domain <dominio>  Solicita certificado Let's Encrypt para el dominio y activa HTTPS en la interfaz
+  --ssl-email <correo>    Correo requerido por Let's Encrypt junto con --ssl-domain
+  --ssl-mode <modo>       Método HTTP-01: uvicorn (por defecto en FastAPI), standalone o webroot
+  --ssl-webroot <ruta>    Usa modo webroot de certbot en lugar de uvicorn/standalone (puerto 80 en uso)
+  --ssl-auto-renew        Configura renovación automática (systemd timer o cron) con recarga del servicio
+  --ssl-staging           Usa el entorno de pruebas (staging) de Let's Encrypt
   --uninstall             Elimina el servicio, tareas de actualización y regla PAM (no requiere Git)
 EOF
       exit 0
@@ -208,11 +248,46 @@ validate_admin_name() {
   fi
 }
 
+validate_domain() {
+  local d="$1"
+  if [[ -n "$d" ]]; then
+    if ! [[ "$d" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$ ]]; then
+      echo "Error: dominio inválido para --ssl-domain: ${d} (usa formato panel.ejemplo.com sin http/https ni ruta)" >&2
+      exit 1
+    fi
+  fi
+}
+
+validate_email() {
+  local e="$1"
+  if [[ -n "$e" ]]; then
+    if ! [[ "$e" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
+      echo "Error: correo inválido para --ssl-email: ${e}" >&2
+      exit 1
+    fi
+  fi
+}
+
 normalize_ssh_target
 validate_branch "${GIT_BRANCH}"
 validate_repo "${REPO_URL}"
 validate_ssh_target "${SSH_TARGET}"
 validate_admin_name "${INITIAL_ADMIN}"
+validate_domain "${SSL_DOMAIN}"
+validate_email "${SSL_EMAIL}"
+
+if [[ -n "${SSL_DOMAIN}" && -z "${SSL_EMAIL}" && "${MODE}" != "uninstall" && "${MODE}" != "check" ]]; then
+  echo "Error: --ssl-email <correo> es obligatorio cuando se usa --ssl-domain." >&2
+  exit 1
+fi
+if [[ -n "${SSL_WEBROOT}" && -z "${SSL_DOMAIN}" ]]; then
+  echo "Error: --ssl-webroot requiere especificar --ssl-domain." >&2
+  exit 1
+fi
+if [[ -n "${SSL_MODE}" && "${SSL_MODE}" != "uvicorn" && "${SSL_MODE}" != "standalone" && "${SSL_MODE}" != "webroot" ]]; then
+  echo "Error: --ssl-mode debe ser 'uvicorn', 'standalone' o 'webroot'." >&2
+  exit 1
+fi
 
 detect_arch() {
   local arch=""
@@ -587,6 +662,21 @@ run_remote_ssh() {
   if [[ "${ENABLE_AUTO_UPDATE}" == "true" ]]; then
     forward_args+=(--auto-update)
   fi
+  if [[ -n "${SSL_DOMAIN}" ]]; then
+    forward_args+=(--ssl-domain "${SSL_DOMAIN}" --ssl-email "${SSL_EMAIL}")
+  fi
+  if [[ -n "${SSL_WEBROOT}" ]]; then
+    forward_args+=(--ssl-webroot "${SSL_WEBROOT}")
+  fi
+  if [[ -n "${SSL_MODE}" ]]; then
+    forward_args+=(--ssl-mode "${SSL_MODE}")
+  fi
+  if [[ "${SSL_AUTO_RENEW}" == "true" ]]; then
+    forward_args+=(--ssl-auto-renew)
+  fi
+  if [[ "${SSL_STAGING}" == "true" ]]; then
+    forward_args+=(--ssl-staging)
+  fi
 
   local remote_args_str=""
   local arg
@@ -683,6 +773,10 @@ if [[ "${MODE}" == "uninstall" ]]; then
     systemctl disable "${UPDATE_TIMER_NAME}.timer" 2>/dev/null || true
     rm -f "/etc/systemd/system/${UPDATE_TIMER_NAME}.service"
     rm -f "/etc/systemd/system/${UPDATE_TIMER_NAME}.timer"
+    systemctl stop "${SSL_RENEW_TIMER_NAME}.timer" 2>/dev/null || true
+    systemctl disable "${SSL_RENEW_TIMER_NAME}.timer" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${SSL_RENEW_TIMER_NAME}.service"
+    rm -f "/etc/systemd/system/${SSL_RENEW_TIMER_NAME}.timer"
     systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
     systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
     rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
@@ -702,10 +796,321 @@ if [[ "${MODE}" == "uninstall" ]]; then
     "${INSTALL_DIR}/run_anodo.sh" stop 2>/dev/null || true
     rm -f "${INSTALL_DIR}/run_anodo.sh"
   fi
-  rm -f "/etc/cron.d/${UPDATE_TIMER_NAME}" "/run/${SERVICE_NAME}.pid" "/etc/pam.d/anodo"
-  echo "Servicios y regla PAM eliminados. Los datos en ${INSTALL_DIR} se conservaron."
+  rm -f "/etc/cron.d/${UPDATE_TIMER_NAME}" "/etc/cron.d/${SSL_RENEW_TIMER_NAME}" "/etc/letsencrypt/renewal-hooks/deploy/${SERVICE_NAME}-reload.sh" "/etc/letsencrypt/renewal-hooks/pre/${SERVICE_NAME}-uvicorn-acme-start.sh" "/etc/letsencrypt/renewal-hooks/post/${SERVICE_NAME}-uvicorn-acme-stop.sh" "/run/${SERVICE_NAME}-acme-uvicorn.pid" "/run/${SERVICE_NAME}.pid" "/etc/pam.d/anodo"
+  echo "Servicios, tareas de actualización/renovación SSL y regla PAM eliminados. Los datos en ${INSTALL_DIR} y certificados en /etc/letsencrypt se conservaron."
   exit 0
 fi
+
+# ------------------------------------------------------------------------------
+# Helper: Gestión de .env y certificados Let's Encrypt
+# ------------------------------------------------------------------------------
+upsert_env_var() {
+  local env_file="$1"
+  local key="$2"
+  local val="$3"
+  mkdir -p "$(dirname "${env_file}")"
+  touch "${env_file}"
+  chmod 600 "${env_file}"
+  if grep -qE "^${key}=" "${env_file}"; then
+    local tmp_env
+    tmp_env="$(mktemp)"
+    awk -v k="${key}" -v v="${val}" 'BEGIN{done=0} { if ($0 ~ "^" k "=") { print k "=" v; done=1 } else { print $0 } } END{ if (!done) print k "=" v }' "${env_file}" > "${tmp_env}"
+    mv "${tmp_env}" "${env_file}"
+    chmod 600 "${env_file}"
+  else
+    printf '\n%s=%s\n' "${key}" "${val}" >> "${env_file}"
+  fi
+}
+
+read_env_var() {
+  local env_file="$1"
+  local key="$2"
+  if [[ ! -f "${env_file}" ]]; then
+    return 0
+  fi
+  grep -E "^${key}=" "${env_file}" | tail -n 1 | cut -d= -f2- | tr -d ' "\r' || true
+}
+
+install_certbot() {
+  if command -v certbot >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "==> Instalando certbot para Let's Encrypt..."
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y
+    apt-get install -y certbot
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y certbot
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y certbot
+  else
+    echo "Error: no se pudo instalar certbot automáticamente. Instálalo manualmente y reintenta." >&2
+    exit 1
+  fi
+}
+
+setup_ssl_deploy_hook() {
+  local target_dir="$1"
+  local hook_dir="/etc/letsencrypt/renewal-hooks/deploy"
+  local hook_file="${hook_dir}/${SERVICE_NAME}-reload.sh"
+  mkdir -p "${hook_dir}"
+  cat > "${hook_file}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+# Reinicia Ánodo automáticamente cuando Let's Encrypt renueva un certificado
+if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+  systemctl restart "${SERVICE_NAME}" || true
+elif [[ -x "/etc/init.d/${SERVICE_NAME}" ]]; then
+  "/etc/init.d/${SERVICE_NAME}" restart || true
+elif command -v rc-service >/dev/null 2>&1; then
+  rc-service "${SERVICE_NAME}" restart || true
+elif [[ -x "${target_dir}/run_anodo.sh" ]]; then
+  "${target_dir}/run_anodo.sh" restart || true
+fi
+EOF
+  chmod 755 "${hook_file}"
+  echo "${hook_file}"
+}
+
+setup_ssl_uvicorn_hooks() {
+  local target_dir="$1"
+  local acme_webroot="$2"
+  local pre_dir="/etc/letsencrypt/renewal-hooks/pre"
+  local post_dir="/etc/letsencrypt/renewal-hooks/post"
+  local pre_hook="${pre_dir}/${SERVICE_NAME}-uvicorn-acme-start.sh"
+  local post_hook="${post_dir}/${SERVICE_NAME}-uvicorn-acme-stop.sh"
+  local uvicorn_bin="${target_dir}/.venv/bin/uvicorn"
+
+  mkdir -p "${pre_dir}" "${post_dir}" "${acme_webroot}/.well-known/acme-challenge"
+  chmod 755 "${acme_webroot}" "${acme_webroot}/.well-known" "${acme_webroot}/.well-known/acme-challenge"
+
+  cat > "${pre_hook}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+PIDFILE="/run/${SERVICE_NAME}-acme-uvicorn.pid"
+UVICORN_BIN="${uvicorn_bin}"
+APP_DIR="${target_dir}"
+export ACME_WEBROOT="${acme_webroot}"
+if [[ ! -x "\${UVICORN_BIN}" ]]; then
+  exit 0
+fi
+# Solo iniciar uvicorn temporal si el puerto 80 está libre (si Ánodo u otro servidor ya escucha en 80, usarlo)
+if python3 -c "import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('0.0.0.0', 80)); s.close()" 2>/dev/null; then
+  cd "\${APP_DIR}"
+  nohup "\${UVICORN_BIN}" backend.acme_app:app --host 0.0.0.0 --port 80 >> /var/log/${SERVICE_NAME}-acme.log 2>&1 < /dev/null &
+  echo \$! > "\${PIDFILE}"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if command -v curl >/dev/null 2>&1 && curl -sf --max-time 1 http://127.0.0.1:80/healthz >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.3
+  done
+fi
+EOF
+  chmod 755 "${pre_hook}"
+
+  cat > "${post_hook}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+PIDFILE="/run/${SERVICE_NAME}-acme-uvicorn.pid"
+if [[ -f "\${PIDFILE}" ]]; then
+  pid="\$(cat "\${PIDFILE}" 2>/dev/null || true)"
+  if [[ "\${pid}" =~ ^[0-9]+$ ]] && kill -0 "\${pid}" 2>/dev/null; then
+    kill -TERM "\${pid}" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+      kill -0 "\${pid}" 2>/dev/null || break
+      sleep 0.3
+    done
+    kill -KILL "\${pid}" 2>/dev/null || true
+  fi
+  rm -f "\${PIDFILE}"
+fi
+EOF
+  chmod 755 "${post_hook}"
+  printf '%s|%s\n' "${pre_hook}" "${post_hook}"
+}
+
+resolve_ssl_mode() {
+  if [[ -n "${SSL_MODE}" ]]; then
+    echo "${SSL_MODE}"
+  elif [[ -n "${SSL_WEBROOT}" ]]; then
+    echo "webroot"
+  elif [[ "${RUNTIME_MODE}" == "fastapi" ]]; then
+    echo "uvicorn"
+  else
+    echo "standalone"
+  fi
+}
+
+setup_ssl_auto_renew() {
+  local target_dir="$1"
+  install_certbot
+  local hook_file
+  hook_file="$(setup_ssl_deploy_hook "${target_dir}")"
+  local certbot_bin
+  certbot_bin="$(command -v certbot)"
+  local renew_mode
+  renew_mode="$(resolve_ssl_mode)"
+  local hook_args="--deploy-hook ${hook_file}"
+  if [[ "${renew_mode}" == "uvicorn" && -x "${target_dir}/.venv/bin/uvicorn" && -f "${target_dir}/backend/acme_app.py" ]]; then
+    local acme_webroot="${target_dir}/acme-webroot"
+    local hooks_pair pre_hook post_hook
+    hooks_pair="$(setup_ssl_uvicorn_hooks "${target_dir}" "${acme_webroot}")"
+    pre_hook="${hooks_pair%%|*}"
+    post_hook="${hooks_pair##*|}"
+    hook_args="--pre-hook ${pre_hook} --post-hook ${post_hook} --deploy-hook ${hook_file}"
+  fi
+
+  case "${INIT_SYSTEM}" in
+    systemd)
+      echo "==> Configurando renovación automática SSL (${SSL_RENEW_TIMER_NAME}.timer)..."
+      cat > "/etc/systemd/system/${SSL_RENEW_TIMER_NAME}.service" <<EOF
+[Unit]
+Description=Renovación automática de certificados Let's Encrypt para Ánodo
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${certbot_bin} renew --quiet ${hook_args}
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=${SSL_RENEW_TIMER_NAME}
+EOF
+
+      cat > "/etc/systemd/system/${SSL_RENEW_TIMER_NAME}.timer" <<EOF
+[Unit]
+Description=Comprobar y renovar certificados Let's Encrypt de Ánodo dos veces al día
+
+[Timer]
+OnCalendar=*-*-* 03,15:17:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+      systemctl daemon-reload
+      systemctl enable --now "${SSL_RENEW_TIMER_NAME}.timer"
+      ;;
+    sysvinit|openrc)
+      if [[ -d /etc/cron.d ]]; then
+        echo "==> Configurando cron de renovación automática SSL (/etc/cron.d/${SSL_RENEW_TIMER_NAME})..."
+        cat > "/etc/cron.d/${SSL_RENEW_TIMER_NAME}" <<EOF
+17 3,15 * * * root ${certbot_bin} renew --quiet ${hook_args} >> /var/log/${SSL_RENEW_TIMER_NAME}.log 2>&1
+EOF
+        chmod 644 "/etc/cron.d/${SSL_RENEW_TIMER_NAME}"
+      else
+        echo "Advertencia: /etc/cron.d no existe; configura cron manualmente para '${certbot_bin} renew ${hook_args}'." >&2
+      fi
+      ;;
+    *)
+      echo "Advertencia: sistema standalone; configura cron manualmente para '${certbot_bin} renew ${hook_args}'." >&2
+      ;;
+  esac
+}
+
+setup_letsencrypt() {
+  local target_dir="$1"
+  local env_file="${target_dir}/.env"
+
+  if [[ -z "${SSL_DOMAIN}" ]]; then
+    return 0
+  fi
+
+  install_certbot
+  local mode
+  mode="$(resolve_ssl_mode)"
+  local certbot_args=(certonly --non-interactive --agree-tos --keep-until-expiring --email "${SSL_EMAIL}" -d "${SSL_DOMAIN}")
+  local tmp_uvicorn_pid=""
+  local acme_webroot="${target_dir}/acme-webroot"
+
+  if [[ "${mode}" == "webroot" ]]; then
+    if [[ -z "${SSL_WEBROOT}" || ! -d "${SSL_WEBROOT}" ]]; then
+      echo "Error: el directorio indicado en --ssl-webroot no existe: ${SSL_WEBROOT}" >&2
+      exit 1
+    fi
+    certbot_args+=(--webroot -w "${SSL_WEBROOT}")
+  elif [[ "${mode}" == "uvicorn" ]]; then
+    local uvicorn_bin="${target_dir}/.venv/bin/uvicorn"
+    if [[ ! -x "${uvicorn_bin}" || ! -f "${target_dir}/backend/acme_app.py" ]]; then
+      echo "Error: no se encontró uvicorn o backend/acme_app.py en ${target_dir}. Usa --ssl-mode standalone." >&2
+      exit 1
+    fi
+    mkdir -p "${acme_webroot}/.well-known/acme-challenge"
+    chmod 755 "${acme_webroot}" "${acme_webroot}/.well-known" "${acme_webroot}/.well-known/acme-challenge"
+    upsert_env_var "${env_file}" "ACME_WEBROOT" "${acme_webroot}"
+    local hooks_pair pre_hook post_hook
+    hooks_pair="$(setup_ssl_uvicorn_hooks "${target_dir}" "${acme_webroot}")"
+    pre_hook="${hooks_pair%%|*}"
+    post_hook="${hooks_pair##*|}"
+    certbot_args+=(--webroot -w "${acme_webroot}")
+
+    local env_port env_cert
+    env_port="$(read_env_var "${env_file}" "PORT")"
+    env_cert="$(read_env_var "${env_file}" "SSL_CERT_PATH")"
+    if [[ "${env_port}" == "80" && -z "${env_cert}" ]] && is_anodo_service_active "${INIT_SYSTEM}"; then
+      echo "==> Usando uvicorn activo de Ánodo en el puerto 80 para validar Let's Encrypt..."
+    else
+      if ! python3 -c "import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('0.0.0.0', 80)); s.close()" 2>/dev/null; then
+        echo "Error: el puerto 80 ya está ocupado por otro proceso. Usa --ssl-webroot <ruta> o libera el puerto 80." >&2
+        exit 1
+      fi
+      echo "==> Iniciando uvicorn (backend.acme_app:app) temporalmente en el puerto 80 para validar ${SSL_DOMAIN}..."
+      (
+        cd "${target_dir}"
+        ACME_WEBROOT="${acme_webroot}" "${uvicorn_bin}" backend.acme_app:app --host 0.0.0.0 --port 80
+      ) >> "/var/log/${SERVICE_NAME}-acme.log" 2>&1 &
+      tmp_uvicorn_pid=$!
+      local ready="false"
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        if command -v curl >/dev/null 2>&1 && curl -sf --max-time 1 http://127.0.0.1:80/healthz >/dev/null 2>&1; then
+          ready="true"
+          break
+        fi
+        sleep 0.3
+      done
+      if [[ "${ready}" != "true" ]]; then
+        kill -TERM "${tmp_uvicorn_pid}" 2>/dev/null || true
+        echo "Error: uvicorn temporal no respondió en el puerto 80. Revisa /var/log/${SERVICE_NAME}-acme.log" >&2
+        exit 1
+      fi
+    fi
+  else
+    certbot_args+=(--standalone)
+  fi
+  if [[ "${SSL_STAGING}" == "true" ]]; then
+    certbot_args+=(--staging)
+  fi
+
+  echo "==> Solicitando/verificando certificado Let's Encrypt para ${SSL_DOMAIN} (modo ${mode})..."
+  local cb_rc=0
+  certbot "${certbot_args[@]}" || cb_rc=$?
+
+  if [[ -n "${tmp_uvicorn_pid}" ]]; then
+    kill -TERM "${tmp_uvicorn_pid}" 2>/dev/null || true
+    wait "${tmp_uvicorn_pid}" 2>/dev/null || true
+  fi
+  if [[ "${cb_rc}" -ne 0 ]]; then
+    exit "${cb_rc}"
+  fi
+
+  local cert_file="/etc/letsencrypt/live/${SSL_DOMAIN}/fullchain.pem"
+  local key_file="/etc/letsencrypt/live/${SSL_DOMAIN}/privkey.pem"
+  if [[ ! -f "${cert_file}" || ! -f "${key_file}" ]]; then
+    echo "Error: certbot terminó pero no se encontraron ${cert_file} o ${key_file}." >&2
+    exit 1
+  fi
+
+  SSL_CERT_PATH="${cert_file}"
+  SSL_KEY_PATH="${key_file}"
+  upsert_env_var "${env_file}" "SSL_DOMAIN" "${SSL_DOMAIN}"
+  upsert_env_var "${env_file}" "SSL_CERT_PATH" "${SSL_CERT_PATH}"
+  upsert_env_var "${env_file}" "SSL_KEY_PATH" "${SSL_KEY_PATH}"
+  setup_ssl_deploy_hook "${target_dir}" >/dev/null
+  echo "==> Certificado configurado en ${env_file} (HTTPS activo para ${SSL_DOMAIN})."
+}
 
 # ------------------------------------------------------------------------------
 # Helper: Verificar / aplicar actualizaciones vía Git, recompilar y republicar
@@ -720,25 +1125,52 @@ finalize_update_service() {
     chmod 600 "${target_dir}/.anodo/anodo.db"* 2>/dev/null || true
   fi
 
+  if [[ -n "${SSL_DOMAIN}" ]]; then
+    setup_letsencrypt "${target_dir}"
+  fi
+  if [[ "${SSL_AUTO_RENEW}" == "true" ]]; then
+    setup_ssl_auto_renew "${target_dir}"
+  fi
+
+  # Asegurar que el servicio FastAPI en systemd incluya --ssl-certfile/--ssl-keyfile si .env tiene certificados
+  if [[ "${INIT_SYSTEM}" == "systemd" && -f "/etc/systemd/system/${SERVICE_NAME}.service" && -f "${target_dir}/.env" ]]; then
+    local sync_cert sync_key
+    sync_cert="$(read_env_var "${target_dir}/.env" "SSL_CERT_PATH")"
+    sync_key="$(read_env_var "${target_dir}/.env" "SSL_KEY_PATH")"
+    if [[ -n "${sync_cert}" && -n "${sync_key}" && -f "${sync_cert}" && -f "${sync_key}" ]]; then
+      if grep -qE '^ExecStart=.*uvicorn backend\.main:app' "/etc/systemd/system/${SERVICE_NAME}.service" && ! grep -q -- '--ssl-certfile' "/etc/systemd/system/${SERVICE_NAME}.service"; then
+        sed -i -E "s|^(ExecStart=.*uvicorn backend\.main:app.*)|\1 --ssl-certfile ${sync_cert} --ssl-keyfile ${sync_key}|" "/etc/systemd/system/${SERVICE_NAME}.service"
+      fi
+    fi
+  fi
+
   echo "==> Republicando servicio ${SERVICE_NAME} (${INIT_SYSTEM})..."
   restart_anodo_service "${INIT_SYSTEM}" "${target_dir}"
   sleep 2
 
   local check_port="${APP_PORT}"
+  local check_scheme="http"
+  local curl_extra=""
   if [[ -f "${target_dir}/.env" ]]; then
-    local env_port
-    env_port="$(grep -E '^PORT=' "${target_dir}/.env" | tail -n 1 | cut -d= -f2- | tr -d ' "\r' || true)"
+    local env_port env_cert env_key
+    env_port="$(read_env_var "${target_dir}/.env" "PORT")"
     if [[ "${env_port}" =~ ^[0-9]+$ ]]; then
       check_port="${env_port}"
+    fi
+    env_cert="$(read_env_var "${target_dir}/.env" "SSL_CERT_PATH")"
+    env_key="$(read_env_var "${target_dir}/.env" "SSL_KEY_PATH")"
+    if [[ -n "${env_cert}" && -n "${env_key}" && -f "${env_cert}" && -f "${env_key}" ]]; then
+      check_scheme="https"
+      curl_extra="-k"
     fi
   fi
 
   if is_anodo_service_active "${INIT_SYSTEM}"; then
     local http_code="000"
     if command -v curl >/dev/null 2>&1; then
-      http_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${check_port}/api/auth/status" || echo '000')"
+      http_code="$(curl -s ${curl_extra} -o /dev/null -w '%{http_code}' --max-time 5 "${check_scheme}://127.0.0.1:${check_port}/api/auth/status" || echo '000')"
     fi
-    echo "==> Actualización publicada correctamente (${rev_label}) · HTTP /api/auth/status -> ${http_code}"
+    echo "==> Actualización publicada correctamente (${rev_label}) · ${check_scheme^^} /api/auth/status -> ${http_code}"
   else
     if [[ "${INIT_SYSTEM}" == "systemd" ]]; then
       echo "Error: el servicio ${SERVICE_NAME} no arrancó tras actualizar. Revisa: sudo journalctl -u ${SERVICE_NAME} -n 50" >&2
@@ -1071,17 +1503,38 @@ NUT_UPS_NAME=
 # Alertas automáticas y bot de comandos por Telegram (opcional; también configurable desde la UI)
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_CHAT_ID=
+
+# Certificados HTTPS / Let's Encrypt (opcional; activado con --ssl-domain y --ssl-email)
+SSL_DOMAIN=
+SSL_CERT_PATH=
+SSL_KEY_PATH=
 EOF
   chmod 600 "${ENV_FILE}"
 else
   echo "==> Se conservó el archivo existente ${ENV_FILE}."
 fi
 
+if [[ -n "${SSL_DOMAIN}" ]]; then
+  setup_letsencrypt "${INSTALL_DIR}"
+fi
+if [[ "${SSL_AUTO_RENEW}" == "true" ]]; then
+  setup_ssl_auto_renew "${INSTALL_DIR}"
+fi
+
+# Detectar certificados configurados (recién emitidos o heredados de .env)
+ACTIVE_SSL_DOMAIN="$(read_env_var "${ENV_FILE}" "SSL_DOMAIN")"
+ACTIVE_SSL_CERT="$(read_env_var "${ENV_FILE}" "SSL_CERT_PATH")"
+ACTIVE_SSL_KEY="$(read_env_var "${ENV_FILE}" "SSL_KEY_PATH")"
+UVICORN_SSL_FLAGS=""
+if [[ -n "${ACTIVE_SSL_CERT}" && -n "${ACTIVE_SSL_KEY}" && -f "${ACTIVE_SSL_CERT}" && -f "${ACTIVE_SSL_KEY}" ]]; then
+  UVICORN_SSL_FLAGS=" --ssl-certfile ${ACTIVE_SSL_CERT} --ssl-keyfile ${ACTIVE_SSL_KEY}"
+fi
+
 echo "==> Instalando servicio (${INIT_SYSTEM} · modo ${RUNTIME_MODE})..."
 if [[ "${RUNTIME_MODE}" == "fastapi" ]]; then
-  EXEC_CMD="${INSTALL_DIR}/.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port ${APP_PORT}"
+  EXEC_CMD="${INSTALL_DIR}/.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port ${APP_PORT}${UVICORN_SSL_FLAGS}"
   RUNTIME_EXEC_BIN="${INSTALL_DIR}/.venv/bin/uvicorn"
-  RUNTIME_EXEC_ARGS="backend.main:app --host 0.0.0.0 --port \${PORT:-${APP_PORT}}"
+  RUNTIME_EXEC_ARGS="backend.main:app --host 0.0.0.0 --port \${PORT:-${APP_PORT}}${UVICORN_SSL_FLAGS}"
 else
   NODE_BIN="$(command -v node)"
   EXEC_CMD="${NODE_BIN} --import tsx ${INSTALL_DIR}/server.ts"
@@ -1277,7 +1730,7 @@ EOF
 
   openrc)
     echo "==> Sistema OpenRC detectado; creando /etc/init.d/${SERVICE_NAME}..."
-    OPENRC_ARGS="backend.main:app --host 0.0.0.0 --port ${APP_PORT}"
+    OPENRC_ARGS="backend.main:app --host 0.0.0.0 --port ${APP_PORT}${UVICORN_SSL_FLAGS}"
     if [[ "${RUNTIME_MODE}" != "fastapi" ]]; then
       OPENRC_ARGS="${RUNTIME_EXEC_ARGS}"
     fi
@@ -1386,12 +1839,34 @@ if [[ -f "${ENV_FILE}" ]]; then
 fi
 
 IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
+URL_SCHEME="http"
+if [[ -n "${ACTIVE_SSL_CERT}" && -n "${ACTIVE_SSL_KEY}" && -f "${ACTIVE_SSL_CERT}" && -f "${ACTIVE_SSL_KEY}" ]]; then
+  URL_SCHEME="https"
+fi
+SSL_RENEW_INFO="activo (2 veces/día)"
+if [[ "${INIT_SYSTEM}" == "systemd" ]]; then
+  SSL_RENEW_INFO="activo 2 veces/día (sudo systemctl status ${SSL_RENEW_TIMER_NAME}.timer)"
+elif [[ -f "/etc/cron.d/${SSL_RENEW_TIMER_NAME}" ]]; then
+  SSL_RENEW_INFO="activo 2 veces/día (/etc/cron.d/${SSL_RENEW_TIMER_NAME})"
+fi
 echo ""
 echo "=================================================================="
 echo "  Ánodo se ha instalado y está activo (${RUNTIME_MODE} · ${INIT_SYSTEM})."
 echo "=================================================================="
-echo "  URL local:          http://localhost:${DISPLAY_PORT}"
-echo "  URL red:            http://${IP_ADDR}:${DISPLAY_PORT}"
+if [[ "${URL_SCHEME}" == "https" && -n "${ACTIVE_SSL_DOMAIN}" ]]; then
+  if [[ "${DISPLAY_PORT}" == "443" ]]; then
+    echo "  URL HTTPS:          https://${ACTIVE_SSL_DOMAIN}"
+  else
+    echo "  URL HTTPS:          https://${ACTIVE_SSL_DOMAIN}:${DISPLAY_PORT}"
+  fi
+  echo "  Certificado SSL:    ${ACTIVE_SSL_CERT}"
+  if [[ "${SSL_AUTO_RENEW}" == "true" ]]; then
+    echo "  Auto-renovación:    ${SSL_RENEW_INFO}"
+  fi
+else
+  echo "  URL local:          http://localhost:${DISPLAY_PORT}"
+  echo "  URL red:            http://${IP_ADDR}:${DISPLAY_PORT}"
+fi
 echo "  Base SQLite3:       ${INSTALL_DIR}/.anodo/anodo.db"
 echo "  Autenticación:      PAM nativo (/etc/pam.d/anodo)"
 echo "  Admin inicial:      ${INITIAL_ADMIN:-usuarios en root/sudo/wheel}"
@@ -1404,5 +1879,8 @@ if [[ "${ENABLE_AUTO_UPDATE}" == "true" ]]; then
 fi
 echo "=================================================================="
 echo ""
-echo "Recomendación: expón el panel detrás de Nginx o Caddy con HTTPS"
-echo "(habilitando Upgrade para WebSocket en /ws) para instalar la PWA en tu teléfono."
+if [[ "${URL_SCHEME}" == "https" ]]; then
+  echo "HTTPS (Let's Encrypt) activo directamente en la interfaz y WebSocket (/ws -> wss://)."
+else
+  echo "Sugerencia: usa --ssl-domain <dominio> --ssl-email <correo> --ssl-auto-renew para activar HTTPS con Let's Encrypt."
+fi
