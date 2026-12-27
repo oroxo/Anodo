@@ -399,6 +399,22 @@ export interface VaultBackup {
   exists: boolean;
 }
 
+export interface VaultBackupProgress {
+  vaultId: string;
+  active: boolean;
+  phase: 'scanning' | 'archiving' | 'finalizing' | 'done' | 'error';
+  percent: number;
+  processedFiles: number;
+  totalFiles: number;
+  processedBytes: number;
+  totalBytes: number;
+  currentFile: string;
+  error: string | null;
+  backupId: string | null;
+  startedAt?: string;
+  updatedAt?: string;
+}
+
 export interface KeyfileDownload {
   filename: string;
   fingerprint: string;
@@ -422,6 +438,7 @@ export interface EncryptedVault {
   lastAccessedAt: string | null;
   lastBackupAt: string | null;
   backupCount: number;
+  backupProgress?: VaultBackupProgress | null;
   hasKeyfileRecovery: boolean;
   hasGocryptfsConf: boolean;
   initialized: boolean;

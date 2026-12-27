@@ -113,6 +113,13 @@ def _notify_vault_opened(vault: dict[str, Any], method: str, actor: str) -> None
                 except OSError:
                     host = "servidor"
             engine = str(vault.get("engine") or "encfs")
+            auto_lock_raw = vault.get("autoLockMinutes")
+            auto_lock_min = int(auto_lock_raw) if auto_lock_raw is not None else 10
+            lock_line = (
+                f"Cierre automático: {auto_lock_min} min sin acceso a archivos."
+                if auto_lock_min > 0
+                else "Cierre automático: desactivado."
+            )
             text = (
                 f"Ánodo — Baúl cifrado abierto\n"
                 f"Baúl: {vault.get('name')}\n"
@@ -120,7 +127,7 @@ def _notify_vault_opened(vault: dict[str, Any], method: str, actor: str) -> None
                 f"Abierto por: {actor}\n"
                 f"Método: {method} ({engine})\n"
                 f"Servidor: {host}\n"
-                f"Cierre automático: {int(vault.get('autoLockMinutes') or 10)} min sin acceso a archivos."
+                f"{lock_line}"
             )
             res = telegram.send_to_user(owner, text)
             if not res.get("ok"):
@@ -1572,22 +1579,54 @@ async def convert_vault(vault_id: str, request: Request, user: dict[str, Any] = 
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.patch("/api/vaults/{vault_id}/settings")
+async def update_vault_settings(
+    vault_id: str, request: Request, user: dict[str, Any] = Depends(require_permission("vault:manage"))
+):
+    try:
+        vault = vault_manager.update_vault_settings(
+            vault_id, await request.json(), user["username"], user["roleName"]
+        )
+        return {
+            "ok": True,
+            "vault": vault,
+            **_vaults_meta(user["username"]),
+        }
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.get("/api/vaults/{vault_id}/backups")
 def list_vault_backups(vault_id: str, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
     try:
-        return {"backups": vault_manager.list_backups(vault_id, user["username"])}
+        return {
+            "backups": vault_manager.list_backups(vault_id, user["username"]),
+            "progress": vault_manager.get_backup_progress(vault_id, user["username"]),
+        }
     except VaultOwnershipError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
 
-@app.post("/api/vaults/{vault_id}/backups", status_code=201)
+@app.get("/api/vaults/{vault_id}/backups/progress")
+def get_vault_backup_progress(vault_id: str, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
+    try:
+        return {"progress": vault_manager.get_backup_progress(vault_id, user["username"])}
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/vaults/{vault_id}/backups", status_code=202)
 async def create_vault_backup(vault_id: str, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
     try:
-        backup = await asyncio.get_running_loop().run_in_executor(
-            None,
-            vault_manager.create_backup,
+        progress = vault_manager.start_backup_async(
             vault_id,
             "manual",
             user["username"],
@@ -1595,7 +1634,8 @@ async def create_vault_backup(vault_id: str, user: dict[str, Any] = Depends(requ
         )
         return {
             "ok": True,
-            "backup": backup,
+            "started": True,
+            "progress": progress,
             "backups": vault_manager.list_backups(vault_id, user["username"]),
             **_vaults_meta(user["username"]),
         }

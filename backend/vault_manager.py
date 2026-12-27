@@ -34,10 +34,81 @@ from .vault_crypto import (
 )
 
 DEFAULT_AUTO_LOCK_MINUTES = 10
+MAX_AUTO_LOCK_MINUTES = 1440
 WEEKLY_BACKUP_INTERVAL_SEC = 7 * 24 * 60 * 60
 MAX_VAULT_BACKUPS = 3
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_SECONDS = 60
+BACKUP_CHUNK_BYTES = 256 * 1024
+BACKUP_YIELD_EVERY_BYTES = 4 * 1024 * 1024
+
+
+def _normalize_auto_lock_minutes(raw: Any, default: int = DEFAULT_AUTO_LOCK_MINUTES) -> int:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        return default if raw else 0
+    try:
+        val = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return default
+    if val <= 0:
+        return 0
+    return max(1, min(MAX_AUTO_LOCK_MINUTES, val))
+
+
+class _HashingWriter:
+    """Envuelve un archivo abierto para calcular SHA-256 mientras se escribe sin releer el disco."""
+
+    def __init__(self, fh: Any) -> None:
+        self._fh = fh
+        self._hasher = hashlib.sha256()
+        self.bytes_written = 0
+
+    def write(self, data: bytes) -> int:
+        if data:
+            self._hasher.update(data)
+            self.bytes_written += len(data)
+        return self._fh.write(data)
+
+    def tell(self) -> int:
+        return self.bytes_written
+
+    def writable(self) -> bool:
+        return True
+
+    def flush(self) -> None:
+        self._fh.flush()
+
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
+
+
+class _ProgressReader:
+    """Lee un archivo en bloques grandes para tarfile, actualizando progreso y cediendo CPU."""
+
+    def __init__(
+        self,
+        fh: Any,
+        on_chunk: Callable[[int], None],
+        chunk_bytes: int = BACKUP_CHUNK_BYTES,
+    ) -> None:
+        self._fh = fh
+        self._on_chunk = on_chunk
+        self._chunk_bytes = chunk_bytes
+        self._since_yield = 0
+
+    def read(self, size: int = -1) -> bytes:
+        to_read = self._chunk_bytes if (size is None or size < 0 or size > self._chunk_bytes) else size
+        data = self._fh.read(to_read)
+        if data:
+            n = len(data)
+            self._on_chunk(n)
+            self._since_yield += n
+            if self._since_yield >= BACKUP_YIELD_EVERY_BYTES:
+                self._since_yield = 0
+                time.sleep(0.002)
+        return data
 
 
 class VaultOwnershipError(Exception):
@@ -142,9 +213,9 @@ def _copy_tree_preserving(src: Path, dst: Path, skip_root_files: set[str] | None
 
 
 def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
-    """Extrae un archivo tar.gz validando rutas contra path traversal y symlinks peligrosos."""
+    """Extrae un archivo tar/tar.gz validando rutas contra path traversal y symlinks peligrosos."""
     dest_resolved = dest_dir.resolve()
-    with tarfile.open(archive_path, "r:gz") as tf:
+    with tarfile.open(archive_path, "r:*") as tf:
         for member in tf.getmembers():
             if member.isdev() or member.isfifo() or member.ischr() or member.isblk():
                 continue
@@ -195,6 +266,7 @@ class VaultManager:
         self._last_activity: dict[str, float] = {}
         self._failed_attempts: dict[str, list[float]] = {}
         self._backup_running: set[str] = set()
+        self._backup_progress: dict[str, dict[str, Any]] = {}
 
     def set_capabilities(
         self,
@@ -376,10 +448,11 @@ class VaultManager:
         has_env = self._envelope_path(v["id"]).is_file()
         if has_env:
             key_mode = "envelope"
-        auto_lock_min = max(1, int(v.get("autoLockMinutes") or DEFAULT_AUTO_LOCK_MINUTES))
+        raw_lock = v.get("autoLockMinutes")
+        auto_lock_min = _normalize_auto_lock_minutes(raw_lock, DEFAULT_AUTO_LOCK_MINUTES)
         mounted = self._is_mounted(v["mountDir"])
         idle_remaining: int | None = None
-        if mounted:
+        if mounted and auto_lock_min > 0:
             with self._lock:
                 last_mono = self._last_activity.get(v["id"])
             if last_mono is None:
@@ -403,6 +476,9 @@ class VaultManager:
         has_encfs_xml = self._has_encfs_xml(cipher)
         has_gocryptfs_conf = self._has_gocryptfs_conf(cipher)
         initialized = has_gocryptfs_conf if engine == "gocryptfs" else has_encfs_xml
+        with self._lock:
+            prog = self._backup_progress.get(v["id"])
+            progress_copy = dict(prog) if prog and prog.get("active") else None
         return {
             **v,
             "engine": engine,
@@ -419,6 +495,7 @@ class VaultManager:
             "hasKeyfileRecovery": key_mode == "envelope" and has_env,
             "backupCount": len(backups),
             "lastBackupAt": backups[0]["createdAt"] if backups else v.get("lastBackupAt"),
+            "backupProgress": progress_copy,
         }
 
     def list_vaults(self, username: str) -> list[dict[str, Any]]:
@@ -449,12 +526,13 @@ class VaultManager:
     ) -> tuple[bool, str]:
         if not self.encfs_path:
             return False, "encfs no está instalado en este equipo."
-        idle_flag = f"--idle={max(1, int(auto_lock_minutes))}"
-        args = (
-            [self.encfs_path, "--standard", "--stdinpass", idle_flag, cipher_dir, mount_dir]
-            if is_new
-            else [self.encfs_path, "--stdinpass", idle_flag, cipher_dir, mount_dir]
-        )
+        args = [self.encfs_path]
+        if is_new:
+            args.append("--standard")
+        args.append("--stdinpass")
+        if auto_lock_minutes > 0:
+            args.append(f"--idle={max(1, int(auto_lock_minutes))}")
+        args.extend([cipher_dir, mount_dir])
         try:
             proc = subprocess.run(
                 args,
@@ -504,14 +582,10 @@ class VaultManager:
     ) -> tuple[bool, str]:
         if not self.gocryptfs_path:
             return False, "gocryptfs no está instalado en este equipo."
-        args = [
-            self.gocryptfs_path,
-            "-q",
-            "-idle",
-            f"{max(1, int(auto_lock_minutes))}m",
-            cipher_dir,
-            mount_dir,
-        ]
+        args = [self.gocryptfs_path, "-q"]
+        if auto_lock_minutes > 0:
+            args.extend(["-idle", f"{max(1, int(auto_lock_minutes))}m"])
+        args.extend([cipher_dir, mount_dir])
         try:
             proc = subprocess.run(
                 args,
@@ -572,6 +646,9 @@ class VaultManager:
         raw_mount = str(payload.get("mountDir") or "").strip()
         passphrase = str(payload.get("passphrase") or payload.get("password") or "")
         req_engine = str(payload.get("engine") or "").strip().lower()
+        auto_lock_minutes = _normalize_auto_lock_minutes(
+            payload.get("autoLockMinutes"), DEFAULT_AUTO_LOCK_MINUTES
+        )
 
         if not name or not is_valid_slug(slug):
             raise ValueError("Nombre o identificador (slug) de baúl inválido.")
@@ -663,7 +740,7 @@ class VaultManager:
                     )
                 self._save_envelope(vault_id, envelope)
                 ok_m, err_m = self._run_gocryptfs_mount(
-                    str(cipher_dir), str(mount_dir), master_key, DEFAULT_AUTO_LOCK_MINUTES
+                    str(cipher_dir), str(mount_dir), master_key, auto_lock_minutes
                 )
                 if ok_m:
                     initialized_now = True
@@ -689,7 +766,7 @@ class VaultManager:
                     )
                 else:
                     ok, err = self._run_encfs_mount(
-                        str(cipher_dir), str(mount_dir), master_key, True, DEFAULT_AUTO_LOCK_MINUTES
+                        str(cipher_dir), str(mount_dir), master_key, True, auto_lock_minutes
                     )
                     if not ok:
                         try:
@@ -728,7 +805,7 @@ class VaultManager:
             "keyMode": key_mode,
             "keyfileFingerprint": keyfile_fp,
             "keyfileCreatedAt": keyfile_created,
-            "autoLockMinutes": DEFAULT_AUTO_LOCK_MINUTES,
+            "autoLockMinutes": auto_lock_minutes,
             "lastAccessedAt": last_opened_at,
             "lastBackupAt": None,
             "lastOpenedAt": last_opened_at,
@@ -819,7 +896,9 @@ class VaultManager:
 
         cipher_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         mount_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        auto_lock_min = max(1, int(v.get("autoLockMinutes") or DEFAULT_AUTO_LOCK_MINUTES))
+        auto_lock_min = _normalize_auto_lock_minutes(
+            v.get("autoLockMinutes"), DEFAULT_AUTO_LOCK_MINUTES
+        )
 
         if engine == "gocryptfs":
             if not self._has_gocryptfs_conf(cipher_dir):
@@ -848,16 +927,55 @@ class VaultManager:
         with self._lock:
             self._last_activity[vault_id] = time.monotonic()
 
+        lock_label = f"{auto_lock_min} min" if auto_lock_min > 0 else "desactivado"
         evt = self.store.add_event(
             "info",
             "baul",
             actor,
             actor_role,
             f"Baúl cifrado abierto ({engine}): {v['name']}",
-            f"Método: {unlock_method}. Cierre automático: {auto_lock_min} min.",
+            f"Método: {unlock_method}. Cierre automático: {lock_label}.",
         )
         self.on_event(evt)
         self._notify_opened(v, unlock_method, actor)
+        return self._public_view(v)
+
+    def update_vault_settings(
+        self, vault_id: str, payload: dict[str, Any], actor: str, actor_role: str
+    ) -> dict[str, Any]:
+        v = self._find_owned(vault_id, actor)
+        if not v:
+            raise LookupError("Baúl cifrado no encontrado.")
+        if "autoLockMinutes" not in payload:
+            raise ValueError("Debes indicar autoLockMinutes (0 para desactivar o 1–1440 minutos).")
+        raw = payload.get("autoLockMinutes")
+        if raw is None or isinstance(raw, bool):
+            raise ValueError("Valor inválido para el cierre automático.")
+        try:
+            minutes = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("El tiempo de cierre automático debe ser un número entero.") from exc
+        if minutes < 0 or minutes > MAX_AUTO_LOCK_MINUTES:
+            raise ValueError(
+                f"El tiempo de cierre automático debe ser 0 (desactivado) o entre 1 y {MAX_AUTO_LOCK_MINUTES} minutos."
+            )
+        v["autoLockMinutes"] = minutes
+        self.store.upsert_vault(v)
+        if minutes > 0 and self._is_mounted(v["mountDir"]):
+            with self._lock:
+                self._last_activity.setdefault(vault_id, time.monotonic())
+        label = f"{minutes} min sin acceso" if minutes > 0 else "desactivado"
+        evt = self.store.add_event(
+            "info",
+            "baul",
+            actor,
+            actor_role,
+            f"Cierre automático actualizado ({v['name']}): {label}",
+            "El monitoreo de inactividad aplica el nuevo valor de inmediato."
+            if not self._is_mounted(v["mountDir"])
+            else "El cambio se aplica en el monitor de inactividad; el parámetro nativo del motor se actualiza en la próxima apertura.",
+        )
+        self.on_event(evt)
         return self._public_view(v)
 
     # ---- Recuperación / cambio de contraseña con key file ----
@@ -1113,7 +1231,7 @@ class VaultManager:
         return self._public_view(v)
 
     def enforce_idle_locks(self) -> list[str]:
-        """Cierra cualquier baúl montado que supere los 10 minutos sin acceso a sus archivos."""
+        """Cierra cualquier baúl montado con cierre automático activo que supere su tiempo límite."""
         closed: list[str] = []
         now_mono = time.monotonic()
         now_wall = time.time()
@@ -1122,7 +1240,12 @@ class VaultManager:
                 with self._lock:
                     self._last_activity.pop(v["id"], None)
                 continue
-            limit_sec = max(1, int(v.get("autoLockMinutes") or DEFAULT_AUTO_LOCK_MINUTES)) * 60
+            auto_lock_min = _normalize_auto_lock_minutes(
+                v.get("autoLockMinutes"), DEFAULT_AUTO_LOCK_MINUTES
+            )
+            if auto_lock_min <= 0:
+                continue
+            limit_sec = auto_lock_min * 60
             with self._lock:
                 last_mono = self._last_activity.get(v["id"])
             if last_mono is not None:
@@ -1183,6 +1306,95 @@ class VaultManager:
                 pass
             self.store.delete_vault_backup_row(old["id"])
 
+    def _set_backup_progress(self, vault_id: str, **fields: Any) -> dict[str, Any]:
+        with self._lock:
+            current = dict(self._backup_progress.get(vault_id) or {"vaultId": vault_id})
+            current.update(fields)
+            current["updatedAt"] = now_iso()
+            self._backup_progress[vault_id] = current
+            return dict(current)
+
+    def get_backup_progress(self, vault_id: str, username: str) -> dict[str, Any] | None:
+        v = self._find_owned(vault_id, username)
+        if not v:
+            raise LookupError("Baúl cifrado no encontrado.")
+        with self._lock:
+            prog = self._backup_progress.get(vault_id)
+            return dict(prog) if prog else None
+
+    def start_backup_async(
+        self,
+        vault_id: str,
+        reason: str = "manual",
+        actor: str | None = None,
+        actor_role: str | None = None,
+    ) -> dict[str, Any]:
+        if actor:
+            v = self._find_owned(vault_id, actor)
+            if not v:
+                raise LookupError("Baúl cifrado no encontrado.")
+        with self._lock:
+            if vault_id in self._backup_running:
+                raise RuntimeError("Ya hay una copia de seguridad en curso para este baúl.")
+        initial = self._set_backup_progress(
+            vault_id,
+            active=True,
+            phase="scanning",
+            percent=0,
+            processedFiles=0,
+            totalFiles=0,
+            processedBytes=0,
+            totalBytes=0,
+            currentFile="",
+            error=None,
+            backupId=None,
+            startedAt=now_iso(),
+        )
+
+        def _worker() -> None:
+            try:
+                self.create_backup(vault_id, reason=reason, actor=actor, actor_role=actor_role)
+            except Exception as exc:
+                self._set_backup_progress(
+                    vault_id,
+                    active=False,
+                    phase="error",
+                    error=str(exc)[:240],
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return initial
+
+    def _scan_cipher_entries(self, cipher_dir: Path) -> tuple[list[tuple[Path, str, int]], int]:
+        """Escanea archivos/directorios dentro de cipher_dir para estimar el progreso exacto."""
+        entries: list[tuple[Path, str, int]] = []
+        total_bytes = 0
+        stack = [cipher_dir]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    children = sorted(it, key=lambda e: e.name)
+            except OSError:
+                continue
+            for child in children:
+                p = Path(child.path)
+                rel = p.relative_to(cipher_dir).as_posix()
+                arcname = f"cipher/{rel}"
+                try:
+                    if child.is_symlink():
+                        entries.append((p, arcname, 0))
+                    elif child.is_dir(follow_symlinks=False):
+                        entries.append((p, arcname, 0))
+                        stack.append(p)
+                    elif child.is_file(follow_symlinks=False):
+                        sz = int(child.stat(follow_symlinks=False).st_size)
+                        entries.append((p, arcname, sz))
+                        total_bytes += sz
+                except OSError:
+                    continue
+        return entries, total_bytes
+
     def create_backup(
         self,
         vault_id: str,
@@ -1194,6 +1406,7 @@ class VaultManager:
             if vault_id in self._backup_running:
                 raise RuntimeError("Ya hay una copia de seguridad en curso para este baúl.")
             self._backup_running.add(vault_id)
+        started_at = now_iso()
         try:
             target_vault = None
             for v in self.store.list_vaults():
@@ -1211,9 +1424,26 @@ class VaultManager:
 
             backup_id = generate_id("vbk")
             created_at = now_iso()
+            self._set_backup_progress(
+                vault_id,
+                active=True,
+                phase="scanning",
+                percent=2,
+                processedFiles=0,
+                totalFiles=0,
+                processedBytes=0,
+                totalBytes=0,
+                currentFile="",
+                error=None,
+                backupId=backup_id,
+                startedAt=started_at,
+            )
+
             backup_dir = (self.backups_root / vault_id / backup_id).resolve()
             backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            archive_path = backup_dir / "backup.tar.gz"
+            # Sin compresión gzip: los datos cifrados tienen alta entropía, por lo que
+            # gzip solo quema CPU sin ahorrar espacio. .tar mantiene el CPU muy bajo.
+            archive_path = backup_dir / "backup.tar"
 
             engine = "gocryptfs" if self._has_gocryptfs_conf(cipher_dir) else (target_vault.get("engine") or "encfs")
             env_path = self._envelope_path(vault_id)
@@ -1227,20 +1457,116 @@ class VaultManager:
                 "keyMode": key_mode,
                 "keyfileFingerprint": target_vault.get("keyfileFingerprint"),
                 "reason": reason,
+                "format": "tar",
                 "createdAt": created_at,
             }
             meta_file = backup_dir / "meta.json"
             meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-            with tarfile.open(archive_path, "w:gz") as tf:
-                # Se respalda únicamente contenido cifrado + envolvente cifrada (nunca texto plano)
-                tf.add(cipher_dir, arcname="cipher")
-                if env_path.is_file():
-                    tf.add(env_path, arcname="envelope.json")
-                tf.add(meta_file, arcname="meta.json")
+            entries, total_bytes = self._scan_cipher_entries(cipher_dir)
+            total_files = len(entries)
+            processed_files = 0
+            processed_bytes = 0
+            last_progress_emit = 0.0
 
-            size_bytes = archive_path.stat().st_size
-            digest = _sha256_file(archive_path)
+            def _emit_progress(cur_file: str, force: bool = False) -> None:
+                nonlocal last_progress_emit
+                now_m = time.monotonic()
+                if not force and (now_m - last_progress_emit) < 0.2:
+                    return
+                last_progress_emit = now_m
+                if total_bytes > 0:
+                    ratio = processed_bytes / total_bytes
+                elif total_files > 0:
+                    ratio = processed_files / total_files
+                else:
+                    ratio = 1.0
+                pct = max(5, min(95, int(5 + ratio * 90)))
+                self._set_backup_progress(
+                    vault_id,
+                    active=True,
+                    phase="archiving",
+                    percent=pct,
+                    processedFiles=processed_files,
+                    totalFiles=total_files,
+                    processedBytes=processed_bytes,
+                    totalBytes=total_bytes,
+                    currentFile=cur_file,
+                )
+
+            def _on_chunk(n: int) -> None:
+                nonlocal processed_bytes
+                processed_bytes += n
+                _emit_progress(current_name)
+
+            current_name = ""
+            _emit_progress("", force=True)
+
+            try:
+                with open(archive_path, "wb", buffering=BACKUP_CHUNK_BYTES) as raw_fh:
+                    hash_writer = _HashingWriter(raw_fh)
+                    with tarfile.open(fileobj=hash_writer, mode="w") as tf:
+                        # Carpeta raíz cipher/
+                        root_ti = tf.gettarinfo(str(cipher_dir), arcname="cipher")
+                        root_ti.size = 0
+                        tf.addfile(root_ti)
+
+                        for p, arcname, _expected_sz in entries:
+                            current_name = arcname.removeprefix("cipher/")
+                            try:
+                                st = os.lstat(p)
+                            except OSError:
+                                processed_files += 1
+                                continue
+                            ti = tarfile.TarInfo(name=arcname)
+                            ti.mtime = int(st.st_mtime)
+                            ti.mode = stat.S_IMODE(st.st_mode)
+                            ti.uid = st.st_uid
+                            ti.gid = st.st_gid
+                            if stat.S_ISLNK(st.st_mode):
+                                ti.type = tarfile.SYMTYPE
+                                ti.linkname = os.readlink(p)
+                                tf.addfile(ti)
+                            elif stat.S_ISDIR(st.st_mode):
+                                ti.type = tarfile.DIRTYPE
+                                tf.addfile(ti)
+                            elif stat.S_ISREG(st.st_mode):
+                                ti.type = tarfile.REGTYPE
+                                ti.size = st.st_size
+                                with open(p, "rb", buffering=BACKUP_CHUNK_BYTES) as src_fh:
+                                    reader = _ProgressReader(src_fh, _on_chunk)
+                                    tf.addfile(ti, reader)
+                            processed_files += 1
+                            _emit_progress(current_name)
+
+                        if env_path.is_file():
+                            tf.add(env_path, arcname="envelope.json")
+                        tf.add(meta_file, arcname="meta.json")
+                    hash_writer.flush()
+                    digest = hash_writer.hexdigest()
+                    size_bytes = hash_writer.bytes_written
+            except Exception:
+                try:
+                    if archive_path.exists():
+                        os.chmod(archive_path, 0o600)
+                        archive_path.unlink(missing_ok=True)
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                except OSError:
+                    pass
+                raise
+
+            self._set_backup_progress(
+                vault_id,
+                active=True,
+                phase="finalizing",
+                percent=98,
+                processedFiles=processed_files,
+                totalFiles=total_files,
+                processedBytes=processed_bytes,
+                totalBytes=total_bytes,
+                currentFile="",
+            )
+
             # Marcar solo lectura para reforzar inmutabilidad
             try:
                 os.chmod(archive_path, 0o400)
@@ -1275,7 +1601,28 @@ class VaultManager:
                 f"Tamaño: {size_bytes} bytes · SHA-256: {digest[:16]}… (retención máxima: {MAX_VAULT_BACKUPS}).",
             )
             self.on_event(evt)
+            self._set_backup_progress(
+                vault_id,
+                active=False,
+                phase="done",
+                percent=100,
+                processedFiles=processed_files,
+                totalFiles=total_files,
+                processedBytes=total_bytes or processed_bytes,
+                totalBytes=total_bytes or processed_bytes,
+                currentFile="",
+                error=None,
+                backupId=backup_id,
+            )
             return self._public_backup(rec)
+        except Exception as exc:
+            self._set_backup_progress(
+                vault_id,
+                active=False,
+                phase="error",
+                error=str(exc)[:240],
+            )
+            raise
         finally:
             with self._lock:
                 self._backup_running.discard(vault_id)

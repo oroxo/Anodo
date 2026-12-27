@@ -1450,6 +1450,195 @@ setup_letsencrypt() {
 }
 
 # ------------------------------------------------------------------------------
+# Helper: Verificar / instalar gocryptfs (paquete del sistema o binario estático)
+# ------------------------------------------------------------------------------
+find_gocryptfs_bin() {
+  local candidate=""
+  for candidate in \
+    "$(command -v gocryptfs 2>/dev/null || true)" \
+    "/usr/bin/gocryptfs" \
+    "/usr/local/bin/gocryptfs"; do
+    if [[ -n "${candidate}" && -x "${candidate}" ]]; then
+      if "${candidate}" -version >/dev/null 2>&1; then
+        echo "${candidate}"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+install_gocryptfs_from_release() {
+  local raw_arch=""
+  raw_arch="$(uname -m 2>/dev/null || echo 'unknown')"
+  local release_arch=""
+  case "${raw_arch}" in
+    x86_64|amd64)
+      release_arch="amd64"
+      ;;
+    aarch64|arm64)
+      release_arch="arm64"
+      ;;
+    armv7l|armv6l|armhf|arm)
+      release_arch="arm"
+      ;;
+    *)
+      echo "Nota: arquitectura ${raw_arch} sin binario estático oficial de gocryptfs; verifica si tu repositorio de sistema ofrece el paquete gocryptfs." >&2
+      return 1
+      ;;
+  esac
+
+  if ! command -v curl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+    return 1
+  fi
+  if ! command -v tar >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+    return 1
+  fi
+
+  echo "==> Descargando binario estático oficial de gocryptfs (${release_arch})..."
+  local tmp_gc=""
+  tmp_gc="$(mktemp -d /tmp/anodo-gocryptfs.XXXXXX)"
+  local api_url="https://api.github.com/repos/rfjakob/gocryptfs/releases/latest"
+  local meta_file="${tmp_gc}/release.json"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time 20 -o "${meta_file}" "${api_url}" || true
+  else
+    python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "${api_url}" "${meta_file}" 2>/dev/null || true
+  fi
+  if [[ ! -s "${meta_file}" ]]; then
+    rm -rf "${tmp_gc}"
+    echo "Advertencia: no se pudo consultar la última versión de gocryptfs en GitHub." >&2
+    return 1
+  fi
+
+  local parsed_urls=""
+  parsed_urls="$(python3 - "${meta_file}" "${release_arch}" <<'PY' 2>/dev/null || true
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+arch = sys.argv[2]
+asset_url = ""
+asset_name = ""
+sums_url = ""
+target_suffix = f"_linux-static_{arch}.tar.gz"
+for a in data.get("assets") or []:
+    name = str(a.get("name") or "")
+    url = str(a.get("browser_download_url") or "")
+    if name.endswith(target_suffix) and url.startswith("https://"):
+        asset_url = url
+        asset_name = name
+    elif name == "SHA256SUMS" and url.startswith("https://"):
+        sums_url = url
+if asset_url and asset_name:
+    print(f"{asset_name}|{asset_url}|{sums_url}")
+PY
+)"
+  if [[ -z "${parsed_urls}" ]]; then
+    rm -rf "${tmp_gc}"
+    echo "Advertencia: no se encontró el archivo linux-static_${release_arch} en la última release de gocryptfs." >&2
+    return 1
+  fi
+
+  local asset_name asset_url sums_url
+  IFS='|' read -r asset_name asset_url sums_url <<< "${parsed_urls}"
+
+  local tarball="${tmp_gc}/${asset_name}"
+  local ok_dl="false"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time 60 -o "${tarball}" "${asset_url}" && ok_dl="true" || true
+  else
+    python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "${asset_url}" "${tarball}" && ok_dl="true" || true
+  fi
+  if [[ "${ok_dl}" != "true" || ! -s "${tarball}" ]]; then
+    rm -rf "${tmp_gc}"
+    echo "Advertencia: falló la descarga de ${asset_name}." >&2
+    return 1
+  fi
+
+  if [[ -n "${sums_url}" ]] && command -v sha256sum >/dev/null 2>&1; then
+    local sums_file="${tmp_gc}/SHA256SUMS"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL --max-time 20 -o "${sums_file}" "${sums_url}" || true
+    else
+      python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "${sums_url}" "${sums_file}" 2>/dev/null || true
+    fi
+    if [[ -s "${sums_file}" ]]; then
+      local expected_line=""
+      expected_line="$(grep -F " ${asset_name}" "${sums_file}" | head -n 1 || true)"
+      if [[ -n "${expected_line}" ]]; then
+        if ! (cd "${tmp_gc}" && echo "${expected_line}" | sha256sum -c - >/dev/null 2>&1); then
+          rm -rf "${tmp_gc}"
+          echo "Error: el checksum SHA-256 de ${asset_name} no coincide. Instalación abortada por seguridad." >&2
+          return 1
+        fi
+      fi
+    fi
+  fi
+
+  if ! tar -xzf "${tarball}" -C "${tmp_gc}" gocryptfs; then
+    rm -rf "${tmp_gc}"
+    echo "Advertencia: no se pudo extraer el binario gocryptfs de ${asset_name}." >&2
+    return 1
+  fi
+
+  install -m 755 "${tmp_gc}/gocryptfs" /usr/local/bin/gocryptfs
+  rm -rf "${tmp_gc}"
+  if /usr/local/bin/gocryptfs -version >/dev/null 2>&1; then
+    echo "==> gocryptfs instalado en /usr/local/bin/gocryptfs ($(/usr/local/bin/gocryptfs -version 2>&1 | head -n 1))."
+    return 0
+  fi
+  rm -f /usr/local/bin/gocryptfs
+  echo "Advertencia: el binario descargado de gocryptfs no se pudo ejecutar en este sistema." >&2
+  return 1
+}
+
+ensure_gocryptfs() {
+  local existing=""
+  if existing="$(find_gocryptfs_bin)"; then
+    echo "==> gocryptfs disponible: ${existing} ($("${existing}" -version 2>&1 | head -n 1))"
+    return 0
+  fi
+
+  echo "==> Instalando gocryptfs (motor cifrado recomendado para Baúles)..."
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    if ! apt-get install -y gocryptfs; then
+      echo "==> Reintentando tras actualizar índices apt..."
+      apt-get update -y || true
+      apt-get install -y gocryptfs || echo "Nota: apt-get no pudo instalar gocryptfs." >&2
+    fi
+  elif command -v dnf >/dev/null 2>&1; then
+    if ! dnf install -y gocryptfs; then
+      echo "==> Habilitando EPEL e intentando instalar gocryptfs..."
+      dnf install -y epel-release || true
+      dnf makecache -y || true
+      dnf install -y gocryptfs || echo "Nota: dnf no pudo instalar gocryptfs." >&2
+    fi
+  elif command -v yum >/dev/null 2>&1; then
+    if ! yum install -y gocryptfs; then
+      yum install -y epel-release || true
+      yum install -y gocryptfs || echo "Nota: yum no pudo instalar gocryptfs." >&2
+    fi
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache gocryptfs || true
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm gocryptfs || true
+  fi
+
+  if existing="$(find_gocryptfs_bin)"; then
+    echo "==> gocryptfs instalado: ${existing} ($("${existing}" -version 2>&1 | head -n 1))"
+    return 0
+  fi
+
+  if install_gocryptfs_from_release; then
+    return 0
+  fi
+
+  echo "Nota: no fue posible instalar gocryptfs automáticamente en ${HOST_ARCH}. Podrás seguir usando EncFS." >&2
+  return 0
+}
+
+# ------------------------------------------------------------------------------
 # Helper: Verificar / aplicar actualizaciones vía Git, recompilar y republicar
 # ------------------------------------------------------------------------------
 finalize_update_service() {
@@ -1504,6 +1693,9 @@ finalize_update_service() {
       esac
     fi
   fi
+
+  # Asegurar disponibilidad de gocryptfs incluso en actualizaciones (--update)
+  ensure_gocryptfs
 
   echo "==> Republicando servicio ${SERVICE_NAME} (${INIT_SYSTEM})..."
   restart_anodo_service "${INIT_SYSTEM}" "${target_dir}"
@@ -1727,7 +1919,7 @@ if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -y
   apt-get install -y git curl ca-certificates python3 python3-venv python3-pip pamtester libpam0g encfs fuse3
-  apt-get install -y gocryptfs 2>/dev/null || echo "Nota: gocryptfs no está disponible en los repositorios; podrás seguir usando EncFS."
+  ensure_gocryptfs
   if [[ "${NODE_ARCH_SUPPORTED}" == "true" ]]; then
     if [[ "$(node_major_version)" -lt 20 ]]; then
       echo "==> Instalando Node.js 22 LTS (${HOST_ARCH})..."
@@ -1742,8 +1934,8 @@ if command -v apt-get >/dev/null 2>&1; then
   PAM_ACCT_FILE="common-account"
 elif command -v dnf >/dev/null 2>&1; then
   dnf install -y git curl ca-certificates python3 python3-pip pamtester pam fuse3
-  dnf install -y encfs 2>/dev/null || echo "Nota: instala encfs desde EPEL/RPM Fusion si deseas usar Baúl cifrado."
-  dnf install -y gocryptfs 2>/dev/null || echo "Nota: instala gocryptfs desde EPEL si deseas usar el motor cifrado recomendado."
+  dnf install -y encfs || echo "Nota: instala encfs desde EPEL/RPM Fusion si deseas usar Baúl cifrado."
+  ensure_gocryptfs
   if [[ "${NODE_ARCH_SUPPORTED}" == "true" ]]; then
     if [[ "$(node_major_version)" -lt 20 ]]; then
       echo "==> Instalando Node.js 22 LTS (${HOST_ARCH})..."
@@ -1758,10 +1950,12 @@ elif command -v dnf >/dev/null 2>&1; then
   PAM_ACCT_FILE="system-auth"
 elif command -v yum >/dev/null 2>&1; then
   yum install -y git curl ca-certificates python3 python3-pip pam
+  yum install -y fuse3 encfs || echo "Nota: instala fuse3/encfs desde EPEL si deseas usar Baúl cifrado."
+  ensure_gocryptfs
   PAM_COMMON_FILE="system-auth"
   PAM_ACCT_FILE="system-auth"
 else
-  echo "Advertencia: gestor de paquetes no reconocido. Asegúrate de tener git, python3, python3-venv, pamtester y encfs." >&2
+  echo "Advertencia: gestor de paquetes no reconocido. Asegúrate de tener git, python3, python3-venv, pamtester, encfs y gocryptfs." >&2
   PAM_COMMON_FILE="common-auth"
   PAM_ACCT_FILE="common-account"
 fi

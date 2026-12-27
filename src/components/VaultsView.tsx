@@ -14,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   Upload,
   X,
@@ -23,6 +24,7 @@ import type {
   KeyfileDownload,
   UserFilePrefs,
   VaultBackup,
+  VaultBackupProgress,
   VaultEngine,
 } from '../shared/types.ts';
 import { apiFetch } from '../lib/api.ts';
@@ -147,6 +149,16 @@ export function VaultsView({
   const [backups, setBackups] = useState<VaultBackup[]>([]);
   const [backupsLoading, setBackupsLoading] = useState(false);
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
+  const [backupProgressByVault, setBackupProgressByVault] = useState<
+    Record<string, VaultBackupProgress>
+  >({});
+
+  const [createAutoLockEnabled, setCreateAutoLockEnabled] = useState(true);
+  const [createAutoLockMinutes, setCreateAutoLockMinutes] = useState('10');
+
+  const [settingsTarget, setSettingsTarget] = useState<EncryptedVault | null>(null);
+  const [editAutoLockEnabled, setEditAutoLockEnabled] = useState(true);
+  const [editAutoLockMinutes, setEditAutoLockMinutes] = useState('10');
 
   const [generatedKeyfile, setGeneratedKeyfile] = useState<KeyfileDownload | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -167,6 +179,15 @@ export function VaultsView({
       setGocryptfsAvailable(gcAvail);
       setFusermountAvailable(res.fusermountAvailable);
       setEngine((prev) => (prev === 'gocryptfs' && !gcAvail && res.encfsAvailable ? 'encfs' : prev));
+      setBackupProgressByVault((prev) => {
+        const next = { ...prev };
+        for (const v of res.vaults) {
+          if (v.backupProgress && v.backupProgress.active) {
+            next[v.id] = v.backupProgress;
+          }
+        }
+        return next;
+      });
     } catch (err) {
       onNotify(err instanceof Error ? err.message : dict.vaults.errLoad, 'error');
     } finally {
@@ -182,6 +203,63 @@ export function VaultsView({
     return () => window.clearInterval(timer);
   }, [token]);
 
+  const activeBackupIdsKey = Object.values(backupProgressByVault)
+    .filter((p) => p.active)
+    .map((p) => p.vaultId)
+    .sort()
+    .join(',');
+
+  useEffect(() => {
+    if (!activeBackupIdsKey) return;
+    const ids = activeBackupIdsKey.split(',');
+    let cancelled = false;
+    const poll = async () => {
+      for (const vid of ids) {
+        try {
+          const res = await apiFetch<{ progress: VaultBackupProgress | null }>(
+            `/api/vaults/${vid}/backups/progress`,
+            { token }
+          );
+          if (cancelled || !res.progress) continue;
+          const prog = res.progress;
+          setBackupProgressByVault((prev) => ({ ...prev, [vid]: prog }));
+          if (!prog.active) {
+            if (prog.phase === 'done') {
+              onNotify(dict.vaults.backupCreatedToast, 'info');
+            } else if (prog.phase === 'error') {
+              onNotify(
+                fmt(dict.vaults.backupFailedToast, { error: prog.error || 'Error' }),
+                'error'
+              );
+            }
+            void loadVaults();
+            if (backupTarget?.id === vid) {
+              try {
+                const listRes = await apiFetch<{ backups: VaultBackup[] }>(
+                  `/api/vaults/${vid}/backups`,
+                  { token }
+                );
+                if (!cancelled) setBackups(listRes.backups);
+              } catch {
+                // ignore refresh failure
+              }
+            }
+          }
+        } catch {
+          // keep polling next tick
+        }
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 800);
+    void poll();
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeBackupIdsKey, token, backupTarget?.id]);
+
   function resetCreateForm() {
     setName('');
     setSlug('');
@@ -193,6 +271,8 @@ export function VaultsView({
     setConfirmPassphrase('');
     setCipherHasXml(null);
     setPickerTarget(null);
+    setCreateAutoLockEnabled(true);
+    setCreateAutoLockMinutes('10');
   }
 
   function resetUnlockForm() {
@@ -309,6 +389,9 @@ export function VaultsView({
           cipherDir: cipherDir.trim() || undefined,
           mountDir: mountDir.trim() || undefined,
           passphrase: mode === 'create' ? initPassphrase : undefined,
+          autoLockMinutes: createAutoLockEnabled
+            ? Math.max(1, Math.min(1440, parseInt(createAutoLockMinutes, 10) || 10))
+            : 0,
           createDirs: true,
         },
       });
@@ -436,11 +519,15 @@ export function VaultsView({
     setConfirmRestoreId(null);
     setBackupsLoading(true);
     try {
-      const res = await apiFetch<{ backups: VaultBackup[] }>(
-        `/api/vaults/${vault.id}/backups`,
-        { token }
-      );
+      const res = await apiFetch<{
+        backups: VaultBackup[];
+        progress?: VaultBackupProgress | null;
+      }>(`/api/vaults/${vault.id}/backups`, { token });
       setBackups(res.backups);
+      if (res.progress) {
+        const prog = res.progress;
+        setBackupProgressByVault((prev) => ({ ...prev, [vault.id]: prog }));
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : dict.vaults.errLoad, 'error');
     } finally {
@@ -452,18 +539,115 @@ export function VaultsView({
     if (!backupTarget) return;
     setBusyId(`backup:${backupTarget.id}`);
     try {
-      const res = await apiFetch<{ backups: VaultBackup[]; vaults: EncryptedVault[] }>(
-        `/api/vaults/${backupTarget.id}/backups`,
-        { method: 'POST', token }
-      );
+      const res = await apiFetch<{
+        started?: boolean;
+        progress?: VaultBackupProgress | null;
+        backups: VaultBackup[];
+        vaults: EncryptedVault[];
+      }>(`/api/vaults/${backupTarget.id}/backups`, { method: 'POST', token });
       setBackups(res.backups);
       setVaults(res.vaults);
-      onNotify(dict.vaults.backupCreatedToast, 'info');
+      if (res.progress) {
+        const prog = res.progress;
+        setBackupProgressByVault((prev) => ({ ...prev, [backupTarget.id]: prog }));
+      }
+      if (res.started) {
+        onNotify(dict.vaults.backupStartedToast, 'info');
+      } else {
+        onNotify(dict.vaults.backupCreatedToast, 'info');
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : dict.vaults.errCreate, 'error');
     } finally {
       setBusyId(null);
     }
+  }
+
+  async function handleSaveAutoLockSettings(e: React.FormEvent) {
+    e.preventDefault();
+    if (!settingsTarget) return;
+    const minutes = editAutoLockEnabled
+      ? Math.max(1, Math.min(1440, parseInt(editAutoLockMinutes, 10) || 10))
+      : 0;
+    setBusyId(`settings:${settingsTarget.id}`);
+    try {
+      const res = await apiFetch<{ vaults: EncryptedVault[] }>(
+        `/api/vaults/${settingsTarget.id}/settings`,
+        {
+          method: 'PATCH',
+          token,
+          body: { autoLockMinutes: minutes },
+        }
+      );
+      setVaults(res.vaults);
+      setSettingsTarget(null);
+      onNotify(dict.vaults.autoLockSettingsSaved, 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : dict.vaults.errCreate, 'error');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  function backupPhaseLabel(phase: VaultBackupProgress['phase']) {
+    if (phase === 'scanning') return dict.vaults.backupPhaseScanning;
+    if (phase === 'archiving') return dict.vaults.backupPhaseArchiving;
+    if (phase === 'finalizing') return dict.vaults.backupPhaseFinalizing;
+    if (phase === 'done') return dict.vaults.backupPhaseDone;
+    return dict.vaults.backupPhaseError;
+  }
+
+  function renderBackupProgressBar(progress: VaultBackupProgress) {
+    const pct = Math.max(0, Math.min(100, Math.round(progress.percent || 0)));
+    const isError = progress.phase === 'error';
+    const isDone = progress.phase === 'done';
+    return (
+      <div
+        className={`rounded-lg border px-3.5 py-3 space-y-2 text-xs ${
+          isError
+            ? 'bg-red-500/10 border-red-500/30'
+            : 'bg-[#0D1117] border-[#14B8A6]/30'
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className={isError ? 'text-red-300 font-medium' : 'text-[#CBD5E1] font-medium'}>
+            {backupPhaseLabel(progress.phase)}
+          </span>
+          <span className="font-mono tabular-nums text-white">{pct}%</span>
+        </div>
+        <div className="h-2 w-full rounded-full bg-slate-800/90 overflow-hidden">
+          <div
+            className={`h-full transition-all duration-300 ${
+              isError ? 'bg-red-500' : isDone ? 'bg-emerald-400' : 'bg-[#14B8A6]'
+            }`}
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8A96A8] font-mono tabular-nums">
+          <span>
+            {progress.totalFiles > 0
+              ? fmt(dict.vaults.backupFilesProgress, {
+                  done: progress.processedFiles,
+                  total: progress.totalFiles,
+                })
+              : '—'}
+          </span>
+          <span>
+            {progress.totalBytes > 0
+              ? `${formatBytes(progress.processedBytes)} / ${formatBytes(progress.totalBytes)}`
+              : formatBytes(progress.processedBytes || 0)}
+          </span>
+        </div>
+        {progress.currentFile && progress.active && (
+          <div className="text-[11px] text-[#64748B] font-mono truncate" title={progress.currentFile}>
+            {progress.currentFile}
+          </div>
+        )}
+        {isError && progress.error && (
+          <div className="text-[11px] text-red-300">{progress.error}</div>
+        )}
+      </div>
+    );
   }
 
   async function handleRestoreBackup(backupId: string) {
@@ -876,6 +1060,32 @@ export function VaultsView({
             </div>
           )}
 
+          {/* Optional auto-lock configuration on create/link */}
+          <div className="pt-3 border-t border-slate-800/70 flex flex-wrap items-center justify-between gap-3">
+            <label className="flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={createAutoLockEnabled}
+                onChange={(e) => setCreateAutoLockEnabled(e.target.checked)}
+                className="accent-[#14B8A6] w-4 h-4 rounded"
+              />
+              <span>{dict.vaults.autoLockEnableLabel}</span>
+            </label>
+            {createAutoLockEnabled && (
+              <div className="flex items-center gap-2 text-xs">
+                <label className="text-[#8A96A8]">{dict.vaults.autoLockMinutesLabel}:</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={createAutoLockMinutes}
+                  onChange={(e) => setCreateAutoLockMinutes(e.target.value)}
+                  className="w-20 px-2.5 py-1 text-xs font-mono tabular-nums rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+                />
+              </div>
+            )}
+          </div>
+
           <div className="flex justify-end gap-2">
             <button
               type="button"
@@ -1141,6 +1351,61 @@ export function VaultsView({
         </form>
       )}
 
+      {/* Auto-lock settings panel */}
+      {settingsTarget && (
+        <form
+          onSubmit={handleSaveAutoLockSettings}
+          className="surface-card rounded-xl p-6 space-y-4 border-[#14B8A6]/40"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">
+                {fmt(dict.vaults.autoLockSettingsTitle, { name: settingsTarget.name })}
+              </h3>
+              <p className="text-xs text-[#8A96A8] mt-0.5">{dict.vaults.autoLockSettingsHint}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSettingsTarget(null)}
+              className="p-1 text-[#8A96A8] hover:text-white"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={editAutoLockEnabled}
+                onChange={(e) => setEditAutoLockEnabled(e.target.checked)}
+                className="accent-[#14B8A6] w-4 h-4 rounded"
+              />
+              <span>{dict.vaults.autoLockEnableLabel}</span>
+            </label>
+            {editAutoLockEnabled && (
+              <div className="flex items-center gap-2 text-xs">
+                <label className="text-[#8A96A8]">{dict.vaults.autoLockMinutesLabel}:</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={editAutoLockMinutes}
+                  onChange={(e) => setEditAutoLockMinutes(e.target.value)}
+                  className="w-24 px-2.5 py-1.5 text-xs font-mono tabular-nums rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+                />
+              </div>
+            )}
+            <button
+              type="submit"
+              disabled={busyId === `settings:${settingsTarget.id}`}
+              className="ml-auto px-4 py-1.5 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60"
+            >
+              {busyId === `settings:${settingsTarget.id}` ? dict.common.saving : dict.common.save}
+            </button>
+          </div>
+        </form>
+      )}
+
       {/* Immutable Weekly Backups panel (restore-only, no delete) */}
       {backupTarget && (
         <div className="surface-card rounded-xl p-6 space-y-4 border-slate-700/80">
@@ -1157,12 +1422,16 @@ export function VaultsView({
               {canManage && (
                 <button
                   type="button"
-                  disabled={busyId === `backup:${backupTarget.id}`}
+                  disabled={
+                    busyId === `backup:${backupTarget.id}` ||
+                    Boolean(backupProgressByVault[backupTarget.id]?.active)
+                  }
                   onClick={() => void handleCreateBackup()}
                   className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60 whitespace-nowrap"
                 >
                   <ArchiveRestore className="w-3.5 h-3.5" />
-                  {busyId === `backup:${backupTarget.id}`
+                  {busyId === `backup:${backupTarget.id}` ||
+                  backupProgressByVault[backupTarget.id]?.active
                     ? dict.vaults.creatingBackup
                     : dict.vaults.createBackupNow}
                 </button>
@@ -1181,6 +1450,9 @@ export function VaultsView({
           </div>
 
           <div className="text-[11px] text-[#5EEAD4]">{dict.vaults.immutableNotice}</div>
+
+          {backupProgressByVault[backupTarget.id] &&
+            renderBackupProgressBar(backupProgressByVault[backupTarget.id])}
 
           {backupsLoading ? (
             <div className="h-20 rounded-lg bg-[#0D1117] animate-pulse" />
@@ -1326,11 +1598,13 @@ export function VaultsView({
                     <div className="text-[#7C8BA1]">{dict.vaults.autoLockLabel}</div>
                     <div className="text-[#CBD5E1] mt-0.5 flex items-center gap-1.5 tabular-nums">
                       <Clock className="w-3 h-3 text-[#7C8BA1] shrink-0" />
-                      {vault.mounted && vault.idleSecondsRemaining !== null
-                        ? fmt(dict.vaults.autoLockRemaining, {
-                            time: formatCountdown(vault.idleSecondsRemaining),
-                          })
-                        : fmt(dict.vaults.autoLockValue, { min: vault.autoLockMinutes || 10 })}
+                      {vault.autoLockMinutes === 0
+                        ? dict.vaults.autoLockDisabled
+                        : vault.mounted && vault.idleSecondsRemaining !== null
+                          ? fmt(dict.vaults.autoLockRemaining, {
+                              time: formatCountdown(vault.idleSecondsRemaining),
+                            })
+                          : fmt(dict.vaults.autoLockValue, { min: vault.autoLockMinutes })}
                     </div>
                   </div>
                   <div>
@@ -1384,6 +1658,20 @@ export function VaultsView({
                       {fmt(dict.vaults.backupsBtn, { count: vault.backupCount || 0 })}
                     </button>
                   )}
+                  {canManage && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsTarget(vault);
+                        setEditAutoLockEnabled(vault.autoLockMinutes > 0);
+                        setEditAutoLockMinutes(String(vault.autoLockMinutes > 0 ? vault.autoLockMinutes : 10));
+                      }}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700/70 text-[#CBD5E1] hover:text-white hover:border-slate-500 transition-colors whitespace-nowrap"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      {dict.vaults.autoLockSettingsBtn}
+                    </button>
+                  )}
                   {canManage && needsUpgrade && vault.initialized && (
                     <button
                       type="button"
@@ -1410,6 +1698,9 @@ export function VaultsView({
                     </button>
                   )}
                 </div>
+
+                {backupProgressByVault[vault.id]?.active &&
+                  renderBackupProgressBar(backupProgressByVault[vault.id])}
               </div>
             );
           })}

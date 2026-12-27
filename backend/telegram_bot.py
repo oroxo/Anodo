@@ -426,7 +426,7 @@ class TelegramNotifier:
                 return {"ok": False, "detail": msg}
 
             has_unlinked = any(not r["chatId"] for r in recipients)
-            if force and has_unlinked:
+            if has_unlinked:
                 self._sync_pending_links(token)
                 recipients = self._get_authorized_recipients()
 
@@ -507,6 +507,13 @@ class TelegramNotifier:
 
     def notify_event(self, kind: str, title: str, detail: str, cooldown_key: str | None = None) -> None:
         cfg = self.store.get_telegram()
+        enabled, token, _ = self._effective_credentials()
+        if not enabled:
+            logger.warning("Evento Telegram omitido (%s: %s): alertas deshabilitadas.", kind, title)
+            return
+        if not token:
+            logger.warning("Evento Telegram omitido (%s: %s): falta token del bot.", kind, title)
+            return
         rules = cfg["rules"]
         if kind == "service" and not rules.get("alertOnServiceEvent"):
             return
@@ -516,7 +523,13 @@ class TelegramNotifier:
             return
         if kind == "power" and not rules.get("alertOnPowerDisconnect"):
             return
-        self.send_message(f"Ánodo — {title}\n{detail}", cooldown_key=cooldown_key)
+
+        def _dispatch() -> None:
+            res = self.send_message(f"Ánodo — {title}\n{detail}", cooldown_key=cooldown_key)
+            if not res.get("ok") and "enfriamiento" not in str(res.get("detail") or "").lower():
+                logger.warning("Fallo enviando evento Telegram (%s): %s", title, res.get("detail"))
+
+        threading.Thread(target=_dispatch, daemon=True).start()
 
     def send_to_user(self, username: str, text: str) -> dict[str, Any]:
         """Envía una notificación directa por Telegram al titular de una cuenta si tiene @usuario vinculado."""
@@ -524,10 +537,11 @@ class TelegramNotifier:
         if not token:
             return {"ok": False, "detail": "Token de Telegram no configurado."}
 
-        admin = self.store.find_admin(username)
-        if not admin:
-            return {"ok": False, "detail": "Usuario no encontrado."}
-        tg_user = normalize_telegram_username(str(admin.get("telegramUsername") or ""))
+        tg_user = self.store.get_user_telegram_username(username)
+        if not tg_user:
+            admin = self.store.find_admin(username)
+            if admin:
+                tg_user = normalize_telegram_username(str(admin.get("telegramUsername") or ""))
         if not tg_user:
             return {"ok": False, "detail": f"{username} no tiene @usuario de Telegram configurado."}
 
@@ -540,7 +554,9 @@ class TelegramNotifier:
             linked_map = cfg.get("linkedChatIds") if isinstance(cfg.get("linkedChatIds"), dict) else {}
             chat_id = str(linked_map.get(tg_user) or "")
         if not chat_id:
-            return {"ok": False, "detail": f"@{tg_user} aún no ha iniciado el bot con /start."}
+            detail = f"@{tg_user} aún no ha iniciado el bot con /start."
+            logger.warning("Alerta directa Telegram omitida para %s: %s", username, detail)
+            return {"ok": False, "detail": detail}
 
         try:
             res = self._tg_request(
@@ -549,12 +565,24 @@ class TelegramNotifier:
                 {"chat_id": chat_id, "text": text[:3900], "disable_web_page_preview": True},
                 timeout=8,
             )
-            if res.get("ok"):
-                return {"ok": True, "detail": f"Notificación enviada a @{tg_user}."}
-            return {"ok": False, "detail": self._describe_tg_error(res)}
+            with self._cfg_lock:
+                latest_cfg = self.store.get_telegram()
+                latest_cfg["lastSentAt"] = now_iso()
+                if res.get("ok"):
+                    detail = f"Notificación directa enviada a @{tg_user}."
+                    latest_cfg["lastStatus"] = detail
+                    self.store.set_telegram(latest_cfg)
+                    return {"ok": True, "detail": detail}
+                err_detail = self._describe_tg_error(res)
+                latest_cfg["lastStatus"] = f"Error al enviar a @{tg_user}: {err_detail}"
+                self.store.set_telegram(latest_cfg)
+                logger.warning("Error enviando alerta directa Telegram a @%s: %s", tg_user, err_detail)
+                return {"ok": False, "detail": err_detail}
         except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError) as exc:
             reason = getattr(exc, "reason", None)
-            return {"ok": False, "detail": str(reason or exc or type(exc).__name__)}
+            err_detail = str(reason or exc or type(exc).__name__)
+            logger.warning("Excepción enviando alerta directa Telegram a @%s: %s", tg_user, err_detail)
+            return {"ok": False, "detail": err_detail}
 
     def evaluate_telemetry(self, snapshot: dict[str, Any]) -> None:
         enabled, token, _ = self._effective_credentials()

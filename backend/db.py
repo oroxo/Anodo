@@ -1078,7 +1078,11 @@ class SQLiteStore:
                     "keyMode": v["key_mode"] if "key_mode" in keys and v["key_mode"] else "legacy",
                     "keyfileFingerprint": v["keyfile_fingerprint"] if "keyfile_fingerprint" in keys else None,
                     "keyfileCreatedAt": v["keyfile_created_at"] if "keyfile_created_at" in keys else None,
-                    "autoLockMinutes": int(v["auto_lock_minutes"] or 10) if "auto_lock_minutes" in keys else 10,
+                    "autoLockMinutes": (
+                        int(v["auto_lock_minutes"])
+                        if "auto_lock_minutes" in keys and v["auto_lock_minutes"] is not None
+                        else 10
+                    ),
                     "lastAccessedAt": v["last_accessed_at"] if "last_accessed_at" in keys else None,
                     "lastBackupAt": v["last_backup_at"] if "last_backup_at" in keys else None,
                     "lastOpenedAt": v["last_opened_at"],
@@ -1123,7 +1127,7 @@ class SQLiteStore:
                     v.get("keyMode") or "legacy",
                     v.get("keyfileFingerprint"),
                     v.get("keyfileCreatedAt"),
-                    int(v.get("autoLockMinutes") or 10),
+                    int(v["autoLockMinutes"]) if v.get("autoLockMinutes") is not None else 10,
                     v.get("lastAccessedAt"),
                     v.get("lastBackupAt"),
                     v.get("lastOpenedAt"),
