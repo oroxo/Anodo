@@ -186,6 +186,179 @@ def _read_uptime_seconds() -> int:
         return 0
 
 
+_PREFERRED_TEMP_TOKENS = (
+    "package",
+    "tctl",
+    "tdie",
+    "coretemp",
+    "k10temp",
+    "zenpower",
+    "x86_pkg_temp",
+    "cpu-thermal",
+    "cpu_thermal",
+    "soc-thermal",
+    "soc_thermal",
+    "core 0",
+    "cpu",
+    "soc",
+)
+
+
+def _read_text_file(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _parse_millidegrees(raw: str, *, allow_negative: bool = False) -> float | None:
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    # Linux sysfs reports millidegrees Celsius; some rare drivers expose whole degrees.
+    celsius = val / 1000.0 if abs(val) > 200 else val
+    low = -40.0 if allow_negative else 0.0
+    high = 150.0 if allow_negative else 200.0
+    if celsius <= low or celsius >= high:
+        return None
+    return round(celsius, 1)
+
+
+def _is_preferred_temp_sensor(reading: dict[str, Any]) -> bool:
+    haystack = f"{reading.get('chip', '')} {reading.get('label', '')}".lower()
+    return any(tok in haystack for tok in _PREFERRED_TEMP_TOKENS)
+
+
+def _read_temperature() -> dict[str, Any]:
+    checked_at = datetime.utcnow().isoformat() + "Z"
+    readings: list[dict[str, Any]] = []
+
+    hwmon_root = "/sys/class/hwmon"
+    if os.path.isdir(hwmon_root):
+        try:
+            entries = sorted(os.listdir(hwmon_root))
+        except OSError:
+            entries = []
+        for entry in entries:
+            hw_dir = os.path.join(hwmon_root, entry)
+            if not os.path.isdir(hw_dir):
+                continue
+            chip = _read_text_file(os.path.join(hw_dir, "name")) or entry
+            try:
+                files = sorted(os.listdir(hw_dir))
+            except OSError:
+                continue
+            for fname in files:
+                if not (fname.startswith("temp") and fname.endswith("_input")):
+                    continue
+                idx = fname[4:-6]
+                if not idx.isdigit():
+                    continue
+                temp_c = _parse_millidegrees(
+                    _read_text_file(os.path.join(hw_dir, fname)),
+                    allow_negative=True,
+                )
+                if temp_c is None:
+                    continue
+                label = _read_text_file(os.path.join(hw_dir, f"temp{idx}_label"))
+                if not label:
+                    label = f"{chip} #{idx}"
+                max_c = _parse_millidegrees(_read_text_file(os.path.join(hw_dir, f"temp{idx}_max")))
+                crit_c = _parse_millidegrees(_read_text_file(os.path.join(hw_dir, f"temp{idx}_crit")))
+                readings.append(
+                    {
+                        "label": label,
+                        "chip": chip,
+                        "source": "hwmon",
+                        "celsius": temp_c,
+                        "maxCelsius": max_c,
+                        "criticalCelsius": crit_c,
+                    }
+                )
+
+    if not readings:
+        tz_root = "/sys/class/thermal"
+        if os.path.isdir(tz_root):
+            try:
+                zones = sorted(os.listdir(tz_root))
+            except OSError:
+                zones = []
+            for zone in zones:
+                if not zone.startswith("thermal_zone"):
+                    continue
+                z_dir = os.path.join(tz_root, zone)
+                if not os.path.isdir(z_dir):
+                    continue
+                temp_c = _parse_millidegrees(
+                    _read_text_file(os.path.join(z_dir, "temp")),
+                    allow_negative=True,
+                )
+                if temp_c is None:
+                    continue
+                zone_type = _read_text_file(os.path.join(z_dir, "type")) or zone
+                max_c: float | None = None
+                crit_c: float | None = None
+                try:
+                    z_files = sorted(os.listdir(z_dir))
+                except OSError:
+                    z_files = []
+                for zf in z_files:
+                    if not (zf.startswith("trip_point_") and zf.endswith("_type")):
+                        continue
+                    tp_idx = zf[len("trip_point_") : -len("_type")]
+                    tp_type = _read_text_file(os.path.join(z_dir, zf)).lower()
+                    tp_temp = _parse_millidegrees(
+                        _read_text_file(os.path.join(z_dir, f"trip_point_{tp_idx}_temp"))
+                    )
+                    if tp_temp is None:
+                        continue
+                    if tp_type == "critical" and (crit_c is None or tp_temp < crit_c):
+                        crit_c = tp_temp
+                    elif tp_type in ("hot", "passive") and (max_c is None or tp_temp < max_c):
+                        max_c = tp_temp
+                readings.append(
+                    {
+                        "label": zone_type,
+                        "chip": zone_type,
+                        "source": "thermal_zone",
+                        "celsius": temp_c,
+                        "maxCelsius": max_c,
+                        "criticalCelsius": crit_c,
+                    }
+                )
+
+    if not readings:
+        return {
+            "detected": False,
+            "source": "none",
+            "sensorName": None,
+            "celsius": None,
+            "maxCelsius": None,
+            "criticalCelsius": None,
+            "sensors": [],
+            "checkedAt": checked_at,
+        }
+
+    readings.sort(
+        key=lambda r: (0 if _is_preferred_temp_sensor(r) else 1, -float(r["celsius"]))
+    )
+    primary = readings[0]
+    return {
+        "detected": True,
+        "source": primary["source"],
+        "sensorName": primary["label"],
+        "celsius": primary["celsius"],
+        "maxCelsius": primary["maxCelsius"],
+        "criticalCelsius": primary["criticalCelsius"],
+        "sensors": readings[:12],
+        "checkedAt": checked_at,
+    }
+
+
 def _primary_ip() -> str:
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -369,6 +542,8 @@ class TelemetryCollector:
             }
         )
 
+        temperature = _read_temperature()
+
         now_ms = int(time.time() * 1000)
         label = datetime.now().strftime("%H:%M:%S")
         point = {
@@ -379,6 +554,7 @@ class TelemetryCollector:
             "diskPercent": primary_disk,
             "load1m": round(load1, 2),
             "batteryPercent": battery.get("percent"),
+            "temperatureCelsius": temperature.get("celsius") if temperature.get("detected") else None,
         }
         self._history.append(point)
 
@@ -397,6 +573,7 @@ class TelemetryCollector:
             "disks": disks,
             "primaryDiskPercent": primary_disk,
             "battery": battery,
+            "temperature": temperature,
             "host": {
                 "hostname": socket.gethostname(),
                 "platform": platform.system().lower(),

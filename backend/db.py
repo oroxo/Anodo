@@ -290,6 +290,8 @@ def default_telegram() -> dict[str, Any]:
             "batteryLowThresholdPercent": 20,
             "batteryCriticalThresholdPercent": 10,
             "autoShutdownOnCriticalBattery": False,
+            "alertOnHighTemperature": True,
+            "temperatureThresholdCelsius": 80,
             "enableCommands": True,
         },
         "lastSentAt": None,
@@ -307,7 +309,7 @@ def _safe_json(raw: Any, fallback: Any) -> Any:
 
 
 class SQLiteStore:
-    """Almacén transaccional SQLite3 con el mismo esquema que server/store.ts."""
+    """Almacén transaccional SQLite3 de Ánodo (modo WAL)."""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         env_path = os.environ.get("ANODO_DB_PATH", "").strip()

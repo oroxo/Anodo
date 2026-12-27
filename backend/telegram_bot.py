@@ -174,6 +174,7 @@ class TelegramNotifier:
                     ("cooldownMinutes", 1, 120),
                     ("batteryLowThresholdPercent", 5, 95),
                     ("batteryCriticalThresholdPercent", 2, 50),
+                    ("temperatureThresholdCelsius", 40, 115),
                 ):
                     if isinstance(rules.get(int_key), (int, float)):
                         current[int_key] = int(max(lo, min(hi, round(rules[int_key]))))
@@ -187,6 +188,7 @@ class TelegramNotifier:
                     "alertOnAuthFailure",
                     "alertOnPowerDisconnect",
                     "autoShutdownOnCriticalBattery",
+                    "alertOnHighTemperature",
                     "enableCommands",
                 ):
                     if isinstance(rules.get(bool_key), bool):
@@ -546,6 +548,22 @@ class TelegramNotifier:
                 f"Ánodo — Alerta de Almacenamiento\nDisco principal al {disk:.1f}% ({snapshot['host']['hostname']}).",
                 cooldown_key="metric_disk",
             )
+
+        temp_info = snapshot.get("temperature") or {}
+        if (
+            rules.get("alertOnHighTemperature", True)
+            and temp_info.get("detected")
+            and isinstance(temp_info.get("celsius"), (int, float))
+        ):
+            temp_c = float(temp_info["celsius"])
+            temp_threshold = float(rules.get("temperatureThresholdCelsius", 80))
+            if temp_c >= temp_threshold:
+                sensor_label = str(temp_info.get("sensorName") or "sensor")
+                self.send_message(
+                    f"Ánodo — Alerta de Temperatura\n"
+                    f"{sensor_label}: {temp_c:.1f}°C (umbral {temp_threshold:.0f}°C) en {snapshot['host']['hostname']}.",
+                    cooldown_key="metric_temp",
+                )
 
     def _check_polling_state(self, *, update_status: bool = True) -> tuple[bool, str, list[dict[str, str]], str]:
         cfg = self.store.get_telegram()

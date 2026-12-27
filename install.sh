@@ -159,7 +159,7 @@ Opciones:
   --dir <ruta>            Directorio de instalación (por defecto: /opt/anodo)
   --port <puerto>         Puerto HTTP/WebSocket del panel (por defecto: 3000)
   --admin <usuario>       Usuario del SO autorizado como primer Superadministrador
-  --runtime <modo>        Backend a ejecutar: fastapi (por defecto) o node
+  --runtime <modo>        Backend a ejecutar: fastapi (único backend disponible)
   --dist <ruta>           Carpeta dist/ o archivo .tar.gz precompilado (útil en i386/32 bits)
   --ssh <usuario@host>    Compila en este equipo cliente (x64/arm64) e instala/actualiza/desinstala vía SSH
   --ssh-port <puerto>     Puerto SSH para --ssh (por defecto: 22)
@@ -481,8 +481,8 @@ if supports_nodesource_arch "${HOST_ARCH}"; then
   NODE_ARCH_SUPPORTED="true"
 fi
 
-if [[ "${RUNTIME_MODE}" != "fastapi" && "${RUNTIME_MODE}" != "node" ]]; then
-  echo "Error: --runtime debe ser 'fastapi' o 'node'." >&2
+if [[ "${RUNTIME_MODE}" != "fastapi" ]]; then
+  echo "Error: el backend de Node.js fue eliminado; Ánodo usa únicamente '--runtime fastapi'." >&2
   exit 1
 fi
 
@@ -756,11 +756,6 @@ if [[ -n "${SSH_TARGET}" ]]; then
   exit $?
 fi
 
-if [[ "${RUNTIME_MODE}" == "node" && "${NODE_ARCH_SUPPORTED}" != "true" && "$(node_major_version)" -lt 20 ]]; then
-  echo "Error: Node.js 20+ (NodeSource) no está disponible para la arquitectura ${HOST_ARCH}. Usa '--runtime fastapi' (por defecto)." >&2
-  exit 1
-fi
-
 if [[ "${MODE}" != "check" && "${EUID}" -ne 0 ]]; then
   echo "Error: ejecuta este comando con privilegios de administrador: sudo bash install.sh" >&2
   exit 1
@@ -831,23 +826,132 @@ read_env_var() {
   grep -E "^${key}=" "${env_file}" | tail -n 1 | cut -d= -f2- | tr -d ' "\r' || true
 }
 
+CERTBOT_BIN=""
+
+find_certbot_bin() {
+  local candidate=""
+  for candidate in \
+    "$(command -v certbot 2>/dev/null || true)" \
+    "/usr/bin/certbot" \
+    "/usr/local/bin/certbot" \
+    "/snap/bin/certbot" \
+    "/opt/certbot/bin/certbot"; do
+    if [[ -n "${candidate}" && -x "${candidate}" ]]; then
+      if "${candidate}" --version >/dev/null 2>&1; then
+        echo "${candidate}"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+install_certbot_via_venv() {
+  local venv_dir="/opt/certbot"
+  echo "==> Intentando instalar certbot en entorno virtual aislado (${venv_dir})..."
+  if ! command -v python3 >/dev/null 2>&1; then
+    return 1
+  fi
+  rm -rf "${venv_dir}"
+  if ! python3 -m venv "${venv_dir}" 2>/dev/null; then
+    if command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv || return 1
+      python3 -m venv "${venv_dir}" || return 1
+    else
+      return 1
+    fi
+  fi
+  if ! "${venv_dir}/bin/pip" install --quiet --upgrade pip 2>/dev/null; then
+    true
+  fi
+  if ! "${venv_dir}/bin/pip" install --quiet certbot; then
+    rm -rf "${venv_dir}"
+    return 1
+  fi
+  ln -sf "${venv_dir}/bin/certbot" /usr/local/bin/certbot
+  return 0
+}
+
 install_certbot() {
-  if command -v certbot >/dev/null 2>&1; then
+  local existing=""
+  if existing="$(find_certbot_bin)"; then
+    CERTBOT_BIN="${existing}"
     return 0
   fi
+
+  local broken_path=""
+  broken_path="$(command -v certbot 2>/dev/null || true)"
+  if [[ -n "${broken_path}" ]]; then
+    echo "Advertencia: se detectó '${broken_path}' pero no funciona ('certbot --version' falló). Intentando reinstalar..." >&2
+  fi
+
   echo "==> Instalando certbot para Let's Encrypt..."
+  local installed="false"
+
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -y
-    apt-get install -y certbot
+    if ! apt-get update -y; then
+      echo "Advertencia: 'apt-get update' reportó errores en algún repositorio; intentando instalar certbot igualmente..." >&2
+    fi
+    if apt-get install -y certbot || apt-get install -y --no-install-recommends certbot; then
+      installed="true"
+    elif [[ -n "${broken_path}" && "${broken_path}" == /usr/bin/certbot ]]; then
+      apt-get install --reinstall -y certbot && installed="true" || true
+    fi
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y certbot
+    if dnf install -y certbot; then
+      installed="true"
+    else
+      echo "==> Habilitando repositorio EPEL e intentando instalar certbot..."
+      dnf install -y epel-release || true
+      dnf makecache -y || true
+      if dnf install -y certbot; then
+        installed="true"
+      fi
+    fi
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y certbot
-  else
-    echo "Error: no se pudo instalar certbot automáticamente. Instálalo manualmente y reintenta." >&2
+    if yum install -y certbot; then
+      installed="true"
+    else
+      echo "==> Habilitando repositorio EPEL e intentando instalar certbot..."
+      yum install -y epel-release || true
+      yum makecache -y || true
+      if yum install -y certbot; then
+        installed="true"
+      fi
+    fi
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache certbot && installed="true" || true
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm certbot && installed="true" || true
+  fi
+
+  if [[ "${installed}" != "true" ]] || ! existing="$(find_certbot_bin)"; then
+    if command -v snap >/dev/null 2>&1; then
+      echo "==> Intentando instalar certbot mediante snap..."
+      if snap install --classic certbot; then
+        if [[ -x /snap/bin/certbot ]]; then
+          ln -sf /snap/bin/certbot /usr/local/bin/certbot
+        fi
+        installed="true"
+      fi
+    fi
+  fi
+
+  if ! existing="$(find_certbot_bin)"; then
+    if install_certbot_via_venv; then
+      installed="true"
+    fi
+  fi
+
+  if ! existing="$(find_certbot_bin)"; then
+    echo "Error: no se pudo instalar o ejecutar certbot automáticamente." >&2
+    echo "       Instálalo manualmente (apt/dnf+epel/snap/pip) y verifica con: certbot --version" >&2
     exit 1
   fi
+
+  CERTBOT_BIN="${existing}"
+  echo "==> Certbot listo: ${CERTBOT_BIN} ($("${CERTBOT_BIN}" --version 2>&1 | head -n 1))"
 }
 
 setup_ssl_deploy_hook() {
@@ -900,8 +1004,13 @@ if python3 -c "import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,
   cd "\${APP_DIR}"
   nohup "\${UVICORN_BIN}" backend.acme_app:app --host 0.0.0.0 --port 80 >> /var/log/${SERVICE_NAME}-acme.log 2>&1 < /dev/null &
   echo \$! > "\${PIDFILE}"
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    if ! kill -0 "\$(cat "\${PIDFILE}" 2>/dev/null || echo 0)" 2>/dev/null; then
+      break
+    fi
     if command -v curl >/dev/null 2>&1 && curl -sf --max-time 1 http://127.0.0.1:80/healthz >/dev/null 2>&1; then
+      break
+    elif python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:80/healthz', timeout=1).read()" >/dev/null 2>&1; then
       break
     fi
     sleep 0.3
@@ -936,10 +1045,8 @@ resolve_ssl_mode() {
     echo "${SSL_MODE}"
   elif [[ -n "${SSL_WEBROOT}" ]]; then
     echo "webroot"
-  elif [[ "${RUNTIME_MODE}" == "fastapi" ]]; then
-    echo "uvicorn"
   else
-    echo "standalone"
+    echo "uvicorn"
   fi
 }
 
@@ -948,8 +1055,10 @@ setup_ssl_auto_renew() {
   install_certbot
   local hook_file
   hook_file="$(setup_ssl_deploy_hook "${target_dir}")"
-  local certbot_bin
-  certbot_bin="$(command -v certbot)"
+  local certbot_bin="${CERTBOT_BIN}"
+  if [[ -z "${certbot_bin}" ]]; then
+    certbot_bin="$(find_certbot_bin)"
+  fi
   local renew_mode
   renew_mode="$(resolve_ssl_mode)"
   local hook_args="--deploy-hook ${hook_file}"
@@ -1060,12 +1169,18 @@ setup_letsencrypt() {
       echo "==> Iniciando uvicorn (backend.acme_app:app) temporalmente en el puerto 80 para validar ${SSL_DOMAIN}..."
       (
         cd "${target_dir}"
-        ACME_WEBROOT="${acme_webroot}" "${uvicorn_bin}" backend.acme_app:app --host 0.0.0.0 --port 80
-      ) >> "/var/log/${SERVICE_NAME}-acme.log" 2>&1 &
+        ACME_WEBROOT="${acme_webroot}" exec "${uvicorn_bin}" backend.acme_app:app --host 0.0.0.0 --port 80
+      ) >> "/var/log/${SERVICE_NAME}-acme.log" 2>&1 < /dev/null &
       tmp_uvicorn_pid=$!
       local ready="false"
-      for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        if ! kill -0 "${tmp_uvicorn_pid}" 2>/dev/null; then
+          break
+        fi
         if command -v curl >/dev/null 2>&1 && curl -sf --max-time 1 http://127.0.0.1:80/healthz >/dev/null 2>&1; then
+          ready="true"
+          break
+        elif python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:80/healthz', timeout=1).read()" >/dev/null 2>&1; then
           ready="true"
           break
         fi
@@ -1073,7 +1188,9 @@ setup_letsencrypt() {
       done
       if [[ "${ready}" != "true" ]]; then
         kill -TERM "${tmp_uvicorn_pid}" 2>/dev/null || true
-        echo "Error: uvicorn temporal no respondió en el puerto 80. Revisa /var/log/${SERVICE_NAME}-acme.log" >&2
+        wait "${tmp_uvicorn_pid}" 2>/dev/null || true
+        echo "Error: uvicorn temporal no respondió en el puerto 80. Últimas líneas de /var/log/${SERVICE_NAME}-acme.log:" >&2
+        tail -n 20 "/var/log/${SERVICE_NAME}-acme.log" >&2 || true
         exit 1
       fi
     fi
@@ -1084,15 +1201,24 @@ setup_letsencrypt() {
     certbot_args+=(--staging)
   fi
 
+  local certbot_bin="${CERTBOT_BIN}"
+  if [[ -z "${certbot_bin}" ]]; then
+    certbot_bin="$(find_certbot_bin)"
+  fi
+
   echo "==> Solicitando/verificando certificado Let's Encrypt para ${SSL_DOMAIN} (modo ${mode})..."
   local cb_rc=0
-  certbot "${certbot_args[@]}" || cb_rc=$?
+  "${certbot_bin}" "${certbot_args[@]}" || cb_rc=$?
 
   if [[ -n "${tmp_uvicorn_pid}" ]]; then
     kill -TERM "${tmp_uvicorn_pid}" 2>/dev/null || true
     wait "${tmp_uvicorn_pid}" 2>/dev/null || true
   fi
   if [[ "${cb_rc}" -ne 0 ]]; then
+    if [[ "${mode}" == "uvicorn" && -f "/var/log/${SERVICE_NAME}-acme.log" ]]; then
+      echo "Últimas líneas de /var/log/${SERVICE_NAME}-acme.log:" >&2
+      tail -n 20 "/var/log/${SERVICE_NAME}-acme.log" >&2 || true
+    fi
     exit "${cb_rc}"
   fi
 
@@ -1132,15 +1258,39 @@ finalize_update_service() {
     setup_ssl_auto_renew "${target_dir}"
   fi
 
-  # Asegurar que el servicio FastAPI en systemd incluya --ssl-certfile/--ssl-keyfile si .env tiene certificados
-  if [[ "${INIT_SYSTEM}" == "systemd" && -f "/etc/systemd/system/${SERVICE_NAME}.service" && -f "${target_dir}/.env" ]]; then
+  # Asegurar que el servicio FastAPI incluya --ssl-certfile/--ssl-keyfile actualizados si .env tiene certificados
+  if [[ -f "${target_dir}/.env" ]]; then
     local sync_cert sync_key
     sync_cert="$(read_env_var "${target_dir}/.env" "SSL_CERT_PATH")"
     sync_key="$(read_env_var "${target_dir}/.env" "SSL_KEY_PATH")"
     if [[ -n "${sync_cert}" && -n "${sync_key}" && -f "${sync_cert}" && -f "${sync_key}" ]]; then
-      if grep -qE '^ExecStart=.*uvicorn backend\.main:app' "/etc/systemd/system/${SERVICE_NAME}.service" && ! grep -q -- '--ssl-certfile' "/etc/systemd/system/${SERVICE_NAME}.service"; then
-        sed -i -E "s|^(ExecStart=.*uvicorn backend\.main:app.*)|\1 --ssl-certfile ${sync_cert} --ssl-keyfile ${sync_key}|" "/etc/systemd/system/${SERVICE_NAME}.service"
-      fi
+      local ssl_flags="--ssl-certfile ${sync_cert} --ssl-keyfile ${sync_key}"
+      case "${INIT_SYSTEM}" in
+        systemd)
+          if [[ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]]; then
+            sed -i -E 's| --ssl-certfile [^ "]+ --ssl-keyfile [^ "]+||g' "/etc/systemd/system/${SERVICE_NAME}.service"
+            sed -i -E "s|^(ExecStart=.*uvicorn backend\.main:app.*)|\1 ${ssl_flags}|" "/etc/systemd/system/${SERVICE_NAME}.service"
+          fi
+          ;;
+        sysvinit)
+          if [[ -f "/etc/init.d/${SERVICE_NAME}" ]]; then
+            sed -i -E 's| --ssl-certfile [^ "]+ --ssl-keyfile [^ "]+||g' "/etc/init.d/${SERVICE_NAME}"
+            sed -i -E "s|^(.*uvicorn\"? backend\.main:app.*) >>|\1 ${ssl_flags} >>|" "/etc/init.d/${SERVICE_NAME}"
+          fi
+          ;;
+        openrc)
+          if [[ -f "/etc/init.d/${SERVICE_NAME}" ]]; then
+            sed -i -E 's| --ssl-certfile [^ "]+ --ssl-keyfile [^ "]+||g' "/etc/init.d/${SERVICE_NAME}"
+            sed -i -E "s|^(command_args=\".*backend\.main:app.*)\"$|\1 ${ssl_flags}\"|" "/etc/init.d/${SERVICE_NAME}"
+          fi
+          ;;
+        standalone)
+          if [[ -f "${target_dir}/run_anodo.sh" ]]; then
+            sed -i -E 's| --ssl-certfile [^ "]+ --ssl-keyfile [^ "]+||g' "${target_dir}/run_anodo.sh"
+            sed -i -E "s|^(.*uvicorn\"? backend\.main:app.*) >>|\1 ${ssl_flags} >>|" "${target_dir}/run_anodo.sh"
+          fi
+          ;;
+      esac
     fi
   fi
 
@@ -1235,11 +1385,9 @@ apply_local_bundle_update() {
     npm run build
   fi
 
-  if [[ "${RUNTIME_MODE}" == "fastapi" ]]; then
-    if [[ ! -d "${target_dir}/.venv" || "${req_changed}" == "true" ]]; then
-      echo "==> Actualizando dependencias Python (FastAPI)..."
-      install_python_deps "${target_dir}"
-    fi
+  if [[ ! -d "${target_dir}/.venv" || "${req_changed}" == "true" ]]; then
+    echo "==> Actualizando dependencias Python (FastAPI)..."
+    install_python_deps "${target_dir}"
   fi
 
   finalize_update_service "${target_dir}" "paquete cliente"
@@ -1449,10 +1597,8 @@ else
   echo "=================================================================="
 fi
 
-if [[ "${RUNTIME_MODE}" == "fastapi" ]]; then
-  echo "==> Configurando entorno virtual Python para backend FastAPI..."
-  install_python_deps "${INSTALL_DIR}"
-fi
+echo "==> Configurando entorno virtual Python para backend FastAPI..."
+install_python_deps "${INSTALL_DIR}"
 
 echo "==> Configurando regla PAM /etc/pam.d/anodo..."
 if [[ "${PAM_COMMON_FILE}" == "system-auth" ]]; then
@@ -1530,17 +1676,10 @@ if [[ -n "${ACTIVE_SSL_CERT}" && -n "${ACTIVE_SSL_KEY}" && -f "${ACTIVE_SSL_CERT
   UVICORN_SSL_FLAGS=" --ssl-certfile ${ACTIVE_SSL_CERT} --ssl-keyfile ${ACTIVE_SSL_KEY}"
 fi
 
-echo "==> Instalando servicio (${INIT_SYSTEM} · modo ${RUNTIME_MODE})..."
-if [[ "${RUNTIME_MODE}" == "fastapi" ]]; then
-  EXEC_CMD="${INSTALL_DIR}/.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port ${APP_PORT}${UVICORN_SSL_FLAGS}"
-  RUNTIME_EXEC_BIN="${INSTALL_DIR}/.venv/bin/uvicorn"
-  RUNTIME_EXEC_ARGS="backend.main:app --host 0.0.0.0 --port \${PORT:-${APP_PORT}}${UVICORN_SSL_FLAGS}"
-else
-  NODE_BIN="$(command -v node)"
-  EXEC_CMD="${NODE_BIN} --import tsx ${INSTALL_DIR}/server.ts"
-  RUNTIME_EXEC_BIN="${NODE_BIN}"
-  RUNTIME_EXEC_ARGS="--import tsx ${INSTALL_DIR}/server.ts"
-fi
+echo "==> Instalando servicio (${INIT_SYSTEM} · modo fastapi)..."
+EXEC_CMD="${INSTALL_DIR}/.venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port ${APP_PORT}${UVICORN_SSL_FLAGS}"
+RUNTIME_EXEC_BIN="${INSTALL_DIR}/.venv/bin/uvicorn"
+RUNTIME_EXEC_ARGS="backend.main:app --host 0.0.0.0 --port \${PORT:-${APP_PORT}}${UVICORN_SSL_FLAGS}"
 
 BRANCH_FLAG=""
 if [[ -n "${GIT_BRANCH}" ]]; then
@@ -1731,9 +1870,6 @@ EOF
   openrc)
     echo "==> Sistema OpenRC detectado; creando /etc/init.d/${SERVICE_NAME}..."
     OPENRC_ARGS="backend.main:app --host 0.0.0.0 --port ${APP_PORT}${UVICORN_SSL_FLAGS}"
-    if [[ "${RUNTIME_MODE}" != "fastapi" ]]; then
-      OPENRC_ARGS="${RUNTIME_EXEC_ARGS}"
-    fi
     cat > "/etc/init.d/${SERVICE_NAME}" <<EOF
 #!/sbin/openrc-run
 

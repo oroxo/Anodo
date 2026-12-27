@@ -199,7 +199,7 @@ async def _handle_telegram_command(cmd: str, args: list[str]) -> str:
         return "\n".join(
             [
                 f"Comandos disponibles — Ánodo ({host})",
-                "/estado — CPU, RAM, disco, uptime y batería",
+                "/estado — CPU, RAM, disco, temperatura, uptime y batería",
                 "/energia — Perfil de energía y estado de batería",
                 "/perfil <ahorro|equilibrado|rendimiento>",
                 "/servicios — Estado de servicios",
@@ -216,6 +216,12 @@ async def _handle_telegram_command(cmd: str, args: list[str]) -> str:
         bat_line = (
             f"Batería: {bat['percent']}% ({bat['state']})" if bat.get("detected") else "Energía: AC (sin batería)"
         )
+        temp_info = latest.get("temperature") or {}
+        temp_line = (
+            f"\nTemperatura: {float(temp_info['celsius']):.1f}°C ({temp_info.get('sensorName') or 'sensor'})"
+            if temp_info.get("detected") and isinstance(temp_info.get("celsius"), (int, float))
+            else ""
+        )
         uptime_sec = int(latest["host"].get("uptimeSeconds") or 0)
         up_hours = uptime_sec // 3600
         up_mins = (uptime_sec % 3600) // 60
@@ -223,7 +229,8 @@ async def _handle_telegram_command(cmd: str, args: list[str]) -> str:
             f"Estado — {host}\n"
             f"CPU: {latest['cpu']['usagePercent']}%\n"
             f"RAM: {latest['memory']['usagePercent']}%\n"
-            f"Disco: {latest['primaryDiskPercent']}%\n"
+            f"Disco: {latest['primaryDiskPercent']}%"
+            f"{temp_line}\n"
             f"Uptime: {up_hours}h {up_mins}m\n"
             f"{bat_line}"
         )
@@ -857,6 +864,7 @@ async def update_user(username: str, request: Request, user: dict[str, Any] = De
             raise HTTPException(status_code=400, detail="La contraseña debe tener al menos 8 caracteres.")
         admin["passwordHash"] = hash_password(body["password"])
     store.upsert_admin(admin)
+    telegram.restart_polling()
     emit_event(store.add_event("info", "usuarios", user["username"], user["roleName"], f"Administrador actualizado: {username}", ""))
     return {"admins": store.list_admins(), "roles": store.list_roles()}
 
@@ -1534,5 +1542,13 @@ def serve_spa(full_path: str):
         and str(candidate).startswith(str(DIST_DIR) + os.sep)
         and candidate.is_file()
     ):
-        return FileResponse(candidate)
+        headers: dict[str, str] = {}
+        media_type: str | None = None
+        if candidate.name == "manifest.webmanifest":
+            media_type = "application/manifest+json"
+            headers["Cache-Control"] = "no-cache"
+        elif candidate.name == "sw.js":
+            media_type = "text/javascript"
+            headers["Cache-Control"] = "no-cache"
+        return FileResponse(candidate, media_type=media_type, headers=headers)
     return FileResponse(DIST_DIR / "index.html")

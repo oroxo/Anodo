@@ -26,6 +26,8 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
   const [alertOnFastApi, setAlertOnFastApi] = useState(true);
   const [alertOnAuth, setAlertOnAuth] = useState(true);
   const [alertOnPower, setAlertOnPower] = useState(true);
+  const [alertOnTemp, setAlertOnTemp] = useState(true);
+  const [tempThreshold, setTempThreshold] = useState(80);
   const [batteryLow, setBatteryLow] = useState(20);
   const [batteryCritical, setBatteryCritical] = useState(10);
   const [autoShutdown, setAutoShutdown] = useState(false);
@@ -46,6 +48,12 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
     setAlertOnFastApi(cfg.rules.alertOnFastApiEvent);
     setAlertOnAuth(cfg.rules.alertOnAuthFailure);
     setAlertOnPower(cfg.rules.alertOnPowerDisconnect ?? true);
+    setAlertOnTemp(cfg.rules.alertOnHighTemperature !== false);
+    setTempThreshold(
+      typeof cfg.rules.temperatureThresholdCelsius === 'number'
+        ? cfg.rules.temperatureThresholdCelsius
+        : 80
+    );
     setBatteryLow(cfg.rules.batteryLowThresholdPercent ?? 20);
     setBatteryCritical(cfg.rules.batteryCriticalThresholdPercent ?? 10);
     setAutoShutdown(Boolean(cfg.rules.autoShutdownOnCriticalBattery));
@@ -116,6 +124,8 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
             alertOnFastApiEvent: alertOnFastApi,
             alertOnAuthFailure: alertOnAuth,
             alertOnPowerDisconnect: alertOnPower,
+            alertOnHighTemperature: alertOnTemp,
+            temperatureThresholdCelsius: tempThreshold,
             batteryLowThresholdPercent: batteryLow,
             batteryCriticalThresholdPercent: batteryCritical,
             autoShutdownOnCriticalBattery: autoShutdown,
@@ -249,6 +259,12 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
               </>
             )}
           </div>
+
+          {!enabled && (
+            <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed">
+              {dict.telegram.pausedHint}
+            </div>
+          )}
 
           <div>
             <label className="block text-xs text-[#8A96A8] mb-1.5">
@@ -411,6 +427,22 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
               />
             </div>
 
+            <div className={alertOnTemp ? '' : 'opacity-50'}>
+              <div className="flex justify-between text-xs mb-1.5">
+                <span className="text-[#CBD5E1]">{dict.telegram.tempThreshold}</span>
+                <span className="font-mono tabular-nums text-[#F97316]">{tempThreshold}°C</span>
+              </div>
+              <input
+                type="range"
+                min={40}
+                max={115}
+                disabled={!canManage || !alertOnTemp}
+                value={tempThreshold}
+                onChange={(e) => setTempThreshold(Number(e.target.value))}
+                className="w-full accent-[#F97316]"
+              />
+            </div>
+
             <div className="grid grid-cols-2 gap-4 pt-1">
               <div>
                 <label className="block text-xs text-[#8A96A8] mb-1.5">
@@ -475,6 +507,16 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
           </div>
 
           <div className="pt-3 border-t border-slate-800/80 space-y-2.5 text-xs text-[#CBD5E1]">
+            <label className="flex items-center gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!canManage}
+                checked={alertOnTemp}
+                onChange={(e) => setAlertOnTemp(e.target.checked)}
+                className="accent-[#F97316]"
+              />
+              {dict.telegram.ruleTemp}
+            </label>
             <label className="flex items-center gap-2.5 cursor-pointer">
               <input
                 type="checkbox"

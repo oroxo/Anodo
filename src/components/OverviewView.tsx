@@ -18,6 +18,7 @@ import {
   HardDrive,
   MemoryStick,
   Clock,
+  Thermometer,
 } from 'lucide-react';
 import type {
   BatterySummary,
@@ -119,7 +120,7 @@ export function OverviewView({
     );
   }
 
-  const { cpu, memory, disks, host, history, battery } = telemetry;
+  const { cpu, memory, disks, host, history, battery, temperature } = telemetry;
   const rootDisk = disks.find((d) => d.mount === '/') || disks[0];
   const coreData = cpu.cores.map((pct, index) => ({
     core: `C${index}`,
@@ -130,11 +131,40 @@ export function OverviewView({
   const runningFastApiCount = fastapiApps.filter((a) => a.state === 'running').length;
   const isDischarging = battery.detected && battery.state === 'discharging';
   const isCharging = battery.detected && battery.state === 'charging';
+  const hasTemperature = Boolean(temperature?.detected && typeof temperature.celsius === 'number');
+  const tempCelsius = hasTemperature ? (temperature.celsius as number) : 0;
+  const tempScaleMax =
+    temperature?.criticalCelsius ?? temperature?.maxCelsius ?? 100;
+  const tempBarPct = Math.max(0, Math.min(100, (tempCelsius / Math.max(1, tempScaleMax)) * 100));
+  const isTempHot =
+    tempCelsius >= 80 ||
+    (temperature?.maxCelsius != null && tempCelsius >= temperature.maxCelsius) ||
+    (temperature?.criticalCelsius != null && tempCelsius >= temperature.criticalCelsius - 10);
+  const isTempWarm = !isTempHot && tempCelsius >= 65;
+  const tempColorClass = isTempHot
+    ? 'text-[#EF4444]'
+    : isTempWarm
+      ? 'text-[#F59E0B]'
+      : 'text-[#14B8A6]';
+  const tempBarBgClass = isTempHot
+    ? 'bg-[#EF4444]'
+    : isTempWarm
+      ? 'bg-[#F59E0B]'
+      : 'bg-[#14B8A6]';
+  const tempStateLabel = isTempHot
+    ? dict.overview.tempHot
+    : isTempWarm
+      ? dict.overview.tempWarm
+      : dict.overview.tempNormal;
 
   return (
     <div className="space-y-6">
       {/* KPI Strip */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+      <section
+        className={`grid grid-cols-1 sm:grid-cols-2 ${
+          hasTemperature ? 'lg:grid-cols-3 xl:grid-cols-5' : 'xl:grid-cols-4'
+        } gap-4`}
+      >
         <div className="surface-card rounded-xl p-5 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between text-xs text-[#8A96A8]">
             <span>{dict.overview.cpuUsage}</span>
@@ -218,6 +248,46 @@ export function OverviewView({
               : dict.overview.noPartitions}
           </p>
         </div>
+
+        {hasTemperature && (
+          <div className="surface-card rounded-xl p-5 flex flex-col justify-between gap-3">
+            <div className="flex items-center justify-between text-xs text-[#8A96A8]">
+              <span>{dict.overview.temperatureTitle}</span>
+              <Thermometer className={`w-4 h-4 ${tempColorClass}`} />
+            </div>
+            <div className="flex items-baseline gap-2">
+              <span className="text-3xl font-semibold font-mono tabular-nums text-white">
+                {tempCelsius.toFixed(1)}°C
+              </span>
+              <span className={`text-xs font-medium ${tempColorClass}`}>{tempStateLabel}</span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-[width] duration-300 ${tempBarBgClass}`}
+                style={{ width: `${tempBarPct}%` }}
+              />
+            </div>
+            <p
+              className="text-xs text-[#8A96A8] font-mono tabular-nums truncate"
+              title={temperature.sensorName || undefined}
+            >
+              {temperature.maxCelsius != null && temperature.criticalCelsius != null
+                ? fmt(dict.overview.tempMaxCrit, {
+                    max: temperature.maxCelsius.toFixed(0),
+                    crit: temperature.criticalCelsius.toFixed(0),
+                  })
+                : temperature.maxCelsius != null
+                  ? fmt(dict.overview.tempMaxOnly, { max: temperature.maxCelsius.toFixed(0) })
+                  : temperature.criticalCelsius != null
+                    ? fmt(dict.overview.tempCritOnly, {
+                        crit: temperature.criticalCelsius.toFixed(0),
+                      })
+                    : fmt(dict.overview.tempSensorSource, {
+                        source: temperature.sensorName || temperature.source,
+                      })}
+            </p>
+          </div>
+        )}
 
         <div className="surface-card rounded-xl p-5 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between text-xs text-[#8A96A8]">
@@ -634,10 +704,10 @@ export function OverviewView({
           </div>
 
           <div className="mt-5 pt-4 border-t border-slate-800/80 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#8A96A8]">
-            <span>Node {host.nodeVersion}</span>
-            <span aria-hidden="true">·</span>
             <span>
-              Python {host.pythonVersion ? host.pythonVersion : dict.common.notDetected}
+              {host.nodeVersion && !host.nodeVersion.toLowerCase().includes('python')
+                ? `Python ${host.pythonVersion || dict.common.notDetected} (FastAPI)`
+                : host.nodeVersion || `Python ${host.pythonVersion || dict.common.notDetected}`}
             </span>
             <span aria-hidden="true">·</span>
             <span>

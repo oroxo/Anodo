@@ -155,6 +155,28 @@ export interface BatterySummary {
   lowBatteryShutdownCount: number;
 }
 
+export type TemperatureSource = 'hwmon' | 'thermal_zone' | 'none';
+
+export interface TemperatureSensorReading {
+  label: string;
+  chip: string;
+  source: TemperatureSource;
+  celsius: number;
+  maxCelsius: number | null;
+  criticalCelsius: number | null;
+}
+
+export interface TemperatureStatus {
+  detected: boolean;
+  source: TemperatureSource;
+  sensorName: string | null;
+  celsius: number | null;
+  maxCelsius: number | null;
+  criticalCelsius: number | null;
+  sensors: TemperatureSensorReading[];
+  checkedAt: string;
+}
+
 export interface TelemetryPoint {
   timestamp: number;
   label: string;
@@ -163,6 +185,7 @@ export interface TelemetryPoint {
   diskPercent: number;
   load1m: number;
   batteryPercent: number | null;
+  temperatureCelsius?: number | null;
 }
 
 export type InitSystem = 'systemd' | 'sysvinit' | 'openrc' | 'none';
@@ -191,6 +214,7 @@ export interface TelemetrySnapshot {
   disks: DiskPartition[];
   primaryDiskPercent: number;
   battery: BatteryStatus;
+  temperature: TemperatureStatus;
   host: HostInfo;
   history: TelemetryPoint[];
 }
@@ -268,6 +292,8 @@ export interface TelegramRules {
   batteryLowThresholdPercent: number;
   batteryCriticalThresholdPercent: number;
   autoShutdownOnCriticalBattery: boolean;
+  alertOnHighTemperature: boolean;
+  temperatureThresholdCelsius: number;
   enableCommands: boolean;
 }
 

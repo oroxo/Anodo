@@ -1,6 +1,6 @@
 # Ánodo
 
-Panel web de administración y monitoreo para servidores Linux, diseñado como aplicación web progresiva (PWA) adaptable a escritorio y móvil, con backend en **FastAPI + SQLite3** (y entorno alternativo en Node.js 22), control de acceso por roles y soporte bilingüe (español e inglés) configurable por usuario.
+Panel web de administración y monitoreo para servidores Linux, diseñado como aplicación web progresiva (PWA) adaptable a escritorio y móvil, con backend en **FastAPI + SQLite3**, control de acceso por roles y soporte bilingüe (español e inglés) configurable por usuario.
 
 ---
 
@@ -30,12 +30,11 @@ Panel web de administración y monitoreo para servidores Linux, diseñado como a
 | Capa | Tecnología | Ubicación |
 | --- | --- | --- |
 | Interfaz web (PWA) | React, Vite, Tailwind CSS, TypeScript | `src/`, `public/` |
-| Backend principal | FastAPI, Uvicorn, Python 3 | `backend/` |
-| Backend alternativo | Node.js 22, Express, `tsx`, `node:sqlite` | `server.ts`, `server/` |
+| Backend | FastAPI, Uvicorn, Python 3 | `backend/` |
 | Persistencia | SQLite3 en modo WAL | `.anodo/anodo.db` |
-| Instalación y actualización | Bash + `systemd` | `install.sh` |
+| Instalación y actualización | Bash + `systemd` / `SysVinit` / `OpenRC` | `install.sh` |
 
-Ambos backends comparten la misma estructura de base de datos SQLite3 (`.anodo/anodo.db`), incluyendo métricas históricas, registro de eventos, usuarios, preferencias de idioma, aplicaciones FastAPI, reglas de energía, baúles cifrados y configuración de Telegram.
+El backend FastAPI gestiona la base de datos SQLite3 (`.anodo/anodo.db`), incluyendo métricas históricas, registro de eventos, usuarios, preferencias de idioma, aplicaciones FastAPI, reglas de energía, baúles cifrados y configuración de Telegram.
 
 ---
 
@@ -44,7 +43,7 @@ Ambos backends comparten la misma estructura de base de datos SQLite3 (`.anodo/a
 - Servidor Linux basado en **Ubuntu / Debian** o **RHEL / CentOS / Rocky / Fedora** (compatible con `amd64`, `arm64` y servidores de 32 bits `i386`/`i686` usando backend FastAPI).
 - Permisos de superusuario (`root` / `sudo`) en el servidor destino para instalación de paquetes, servicio `systemd`, PAM y gestión de energía/OpenVPN.
 - **Python 3.10+** con `venv` y `pip`.
-- **Node.js 20+** únicamente para compilar el frontend (en un servidor `amd64`/`arm64` o en un equipo cliente mediante `--ssh`) o para ejecutar el runtime alternativo en Node.js.
+- **Node.js 20+** únicamente para compilar el frontend (en un servidor `amd64`/`arm64` o en un equipo cliente mediante `--ssh`).
 - Utilidades del sistema: `git`, `curl`, `ca-certificates`, `pamtester`, `libpam0g`, `encfs`, `fuse3`.
 - Para despliegue remoto desde cliente: `ssh` y `tar`.
 - Opcional según módulos usados: `openvpn` + `easy-rsa` (VPN), `nut` (UPS), `power-profiles-daemon` o `cpufreq` (perfiles de energía).
@@ -67,7 +66,7 @@ sudo ./install.sh
 | `--dir <ruta>` | Directorio de instalación | `/opt/anodo` |
 | `--port <puerto>` | Puerto HTTP de escucha | `3000` |
 | `--admin <usuario>` | Usuario administrador inicial | — |
-| `--runtime fastapi\|node` | Motor de ejecución del backend | `fastapi` |
+| `--runtime fastapi` | Motor de ejecución del backend (FastAPI) | `fastapi` |
 | `--dist <ruta>` | Carpeta `dist/` o archivo `.tar.gz` precompilado (para equipos de 32 bits como `i386`/`i686`) | — |
 | `--ssh <usuario@host>` | Compila el frontend en el equipo cliente (x64/arm64) e instala o actualiza en el servidor remoto vía SSH | — |
 | `--ssh-port <puerto>` | Puerto SSH para `--ssh` | `22` |
@@ -170,12 +169,6 @@ También puede ejecutarse directamente con Uvicorn:
 .venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 3000
 ```
 
-### 3. Iniciar con el runtime alternativo (Node.js 22)
-
-```bash
-node --import tsx server.ts
-```
-
 ---
 
 ## Variables de entorno (`.env`)
@@ -255,8 +248,6 @@ Solo responde a mensajes enviados desde el `TELEGRAM_CHAT_ID` autorizado.
 | `/openvpn` | Muestra el estado de OpenVPN y los clientes conectados |
 | `/apagar confirmar` | Envía una orden de apagado controlado al servidor |
 | `/ayuda` | Muestra la lista de comandos disponibles |
-
-*Nota*: en el runtime alternativo de Node.js también están disponibles `/restartapi <id>` y `/baules`.
 
 ---
 

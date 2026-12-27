@@ -122,6 +122,16 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      proxy: {
+        '/api': {
+          target: process.env.FASTAPI_URL || `http://127.0.0.1:${process.env.BACKEND_PORT || 8000}`,
+          changeOrigin: true,
+        },
+        '/ws': {
+          target: (process.env.FASTAPI_URL || `http://127.0.0.1:${process.env.BACKEND_PORT || 8000}`).replace(/^http/, 'ws'),
+          ws: true,
+        },
+      },
     },
   };
 });
