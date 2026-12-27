@@ -42,6 +42,7 @@ import { TelegramView } from './components/TelegramView.tsx';
 import { EventsView } from './components/EventsView.tsx';
 import { AccessView } from './components/AccessView.tsx';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { AppUpdateBanner } from './components/AppUpdateBanner.tsx';
 import { UserSettingsModal } from './components/UserSettingsModal.tsx';
 
 type TabId =
@@ -344,7 +345,12 @@ export default function App() {
   };
 
   if (!token || !user) {
-    return <AuthGate onAuthenticated={handleAuthenticated} />;
+    return (
+      <>
+        <AuthGate onAuthenticated={handleAuthenticated} />
+        <AppUpdateBanner />
+      </>
+    );
   }
 
   const visibleNav = NAV_ITEMS.filter((item) => hasPerm(item.requiredPerm));
@@ -641,6 +647,7 @@ export default function App() {
       />
 
       <OfflineIndicator />
+      <AppUpdateBanner />
 
       {/* Inline Toast */}
       {toast && (

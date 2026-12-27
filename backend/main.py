@@ -41,6 +41,7 @@ from .security import (
     verify_password,
     verify_session_token,
 )
+from .security_monitor import SecurityMonitor, extract_client_ip
 from .telegram_bot import TelegramNotifier
 from .telemetry import TelemetryCollector, get_suggested_os_user, list_os_users
 from .vault_manager import VaultManager, VaultOwnershipError
@@ -147,8 +148,34 @@ def _notify_vault_opened(vault: dict[str, Any], method: str, actor: str) -> None
     threading.Thread(target=_send, daemon=True).start()
 
 
+def _notify_vault_security(vault: dict[str, Any], title: str, detail: str, _actor: str) -> None:
+    def _send() -> None:
+        try:
+            owner = str(vault.get("ownerUsername") or _actor)
+            latest = telemetry.get_latest()
+            host = str(((latest or {}).get("host") or {}).get("hostname") or "servidor")
+            text = (
+                f"Ánodo — {title}\n"
+                f"Baúl: {vault.get('name')}\n"
+                f"Titular: {owner}\n"
+                f"Servidor: {host}\n"
+                f"{detail}"
+            )
+            telegram.send_to_user(owner, text)
+        except Exception:
+            pass
+
+    threading.Thread(target=_send, daemon=True).start()
+
+
+security_monitor = SecurityMonitor(store, telegram, emit_event)
 vault_manager = VaultManager(
-    store, VAULT_BASE_DIR, FILE_BROWSER_ROOT, emit_event, on_vault_opened=_notify_vault_opened
+    store,
+    VAULT_BASE_DIR,
+    FILE_BROWSER_ROOT,
+    emit_event,
+    on_vault_opened=_notify_vault_opened,
+    on_vault_security_event=_notify_vault_security,
 )
 telemetry.set_battery_provider(battery_monitor.get_latest)
 
@@ -399,6 +426,7 @@ async def _background_loops() -> None:
                 await _broadcast_ws("telemetry:tick", snap)
             if tick % 5 == 0:
                 openvpn_manager.poll_connections()
+                asyncio.get_running_loop().run_in_executor(None, security_monitor.poll_ssh_failures)
                 if _ws_clients:
                     await _broadcast_ws("services:update", process_manager.list_services())
                     await _broadcast_ws("fastapi:update", process_manager.list_fastapi_apps())
@@ -461,7 +489,29 @@ async def security_headers_middleware(request: Request, call_next):
 
 
 @app.exception_handler(HTTPException)
-async def http_exception_handler(_request: Request, exc: HTTPException):
+async def http_exception_handler(request: Request, exc: HTTPException):
+    try:
+        path = request.url.path
+        if path.startswith("/api/") and not path.startswith("/api/auth/login"):
+            ip = extract_client_ip(request)
+            if exc.status_code == 403:
+                token = extract_bearer_token(request.headers.get("authorization"))
+                session_user = _resolve_session_user(token) if token else None
+                actor = session_user["username"] if session_user else "desconocido"
+                security_monitor.record_unauthorized(
+                    source="API Web (403)",
+                    actor=actor,
+                    ip=ip,
+                    action=f"Acceso denegado a {path[:80]}",
+                    detail=str(exc.detail)[:220],
+                    level="warning",
+                    cooldown_key=f"api403:{ip}:{actor}:{path[:40]}",
+                    event_cooldown_sec=60,
+                )
+            elif exc.status_code == 401 and extract_bearer_token(request.headers.get("authorization")):
+                security_monitor.record_invalid_bearer_hit(ip, path)
+    except Exception:
+        pass
     return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)})
 
 
@@ -536,10 +586,20 @@ async def auth_login(request: Request):
     body = await request.json()
     username = str(body.get("username") or "").strip()
     password = str(body.get("password") or "")
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = extract_client_ip(request)
     rate_key = f"{client_ip}:{username.lower()}"
 
     if login_limiter.is_blocked(rate_key):
+        security_monitor.record_unauthorized(
+            source="Panel Web (bloqueo)",
+            actor=username or "desconocido",
+            ip=client_ip,
+            action="Bloqueo temporal por intentos fallidos",
+            detail=f"Demasiados intentos de acceso para '{username}' desde {client_ip}.",
+            level="critical",
+            cooldown_key=f"login_lock:{client_ip}:{username.lower()}",
+            event_cooldown_sec=60,
+        )
         raise HTTPException(
             status_code=429,
             detail="Demasiados intentos fallidos. Espera 5 minutos antes de reintentar.",
@@ -574,6 +634,16 @@ async def auth_login(request: Request):
         )
         if not allowed:
             login_limiter.record_failure(rate_key)
+            security_monitor.record_unauthorized(
+                source="Panel Web (PAM)",
+                actor=username,
+                ip=client_ip,
+                action="Intento de acceso con usuario sin privilegios",
+                detail=f"El usuario '{username}' intentó acceder desde {client_ip} sin privilegios iniciales.",
+                level="warning",
+                cooldown_key=f"login_nopriv:{client_ip}:{username.lower()}",
+                event_cooldown_sec=30,
+            )
             raise HTTPException(status_code=401, detail="Usuario sin privilegios iniciales.")
         ok, method = verify_os_credentials(
             username,
@@ -585,7 +655,16 @@ async def auth_login(request: Request):
         )
         if not ok:
             login_limiter.record_failure(rate_key)
-            telegram.notify_event("auth", "Fallo de autenticación PAM", f"Usuario: {username}", f"auth_{username}")
+            security_monitor.record_unauthorized(
+                source="Panel Web (PAM)",
+                actor=username,
+                ip=client_ip,
+                action="Fallo de autenticación PAM",
+                detail=f"Contraseña del sistema incorrecta para '{username}' desde {client_ip}.",
+                level="warning",
+                cooldown_key=f"login_pam:{client_ip}:{username.lower()}",
+                event_cooldown_sec=15,
+            )
             raise HTTPException(status_code=401, detail="Usuario o contraseña del sistema incorrectos.")
         now = now_iso()
         admin = {
@@ -606,6 +685,16 @@ async def auth_login(request: Request):
 
     if not admin or not admin["enabled"]:
         login_limiter.record_failure(rate_key)
+        security_monitor.record_unauthorized(
+            source="Panel Web",
+            actor=username,
+            ip=client_ip,
+            action="Intento de acceso con usuario no autorizado",
+            detail=f"Usuario inexistente o deshabilitado: '{username}' desde {client_ip}.",
+            level="warning",
+            cooldown_key=f"login_unknown:{client_ip}:{username.lower()}",
+            event_cooldown_sec=30,
+        )
         raise HTTPException(status_code=401, detail="Credenciales inválidas o usuario sin acceso.")
 
     ok = False
@@ -623,7 +712,16 @@ async def auth_login(request: Request):
 
     if not ok:
         login_limiter.record_failure(rate_key)
-        telegram.notify_event("auth", "Fallo de autenticación", f"Usuario: {username}", f"auth_{username}")
+        security_monitor.record_unauthorized(
+            source="Panel Web",
+            actor=username,
+            ip=client_ip,
+            action="Fallo de autenticación en el panel",
+            detail=f"Contraseña incorrecta para '{username}' desde {client_ip}.",
+            level="warning",
+            cooldown_key=f"login_fail:{client_ip}:{username.lower()}",
+            event_cooldown_sec=15,
+        )
         raise HTTPException(status_code=401, detail="Usuario o contraseña incorrectos.")
 
     login_limiter.reset(rate_key)
@@ -1522,18 +1620,69 @@ async def open_vault(vault_id: str, request: Request, user: dict[str, Any] = Dep
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-@app.post("/api/vaults/{vault_id}/reset-password")
-async def reset_vault_password(vault_id: str, request: Request, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
-    body = await request.json()
-    keyfile_content = str(body.get("keyfileContent") or "")
-    new_password = str(body.get("newPassword") or "")
+@app.post("/api/vaults/{vault_id}/keyfile/download")
+def download_vault_keyfile(vault_id: str, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
     try:
-        vault = vault_manager.reset_password_with_keyfile(
-            vault_id, keyfile_content, new_password, user["username"], user["roleName"]
+        keyfile_download = vault_manager.download_keyfile(vault_id, user["username"], user["roleName"])
+        return {
+            "ok": True,
+            "keyfileDownload": keyfile_download,
+        }
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/vaults/{vault_id}/keyfile/regenerate")
+async def regenerate_vault_keyfile(
+    vault_id: str, request: Request, user: dict[str, Any] = Depends(require_permission("vault:manage"))
+):
+    body = await request.json()
+    current_password = str(body.get("currentPassword") or body.get("password") or "")
+    try:
+        result = vault_manager.regenerate_keyfile(
+            vault_id, current_password, user["username"], user["roleName"]
         )
         return {
             "ok": True,
-            "message": f"Contraseña de \"{vault['name']}\" restablecida correctamente mediante key file.",
+            "message": result["message"],
+            "vault": result["vault"],
+            "keyfileDownload": result["keyfileDownload"],
+            **_vaults_meta(user["username"]),
+        }
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/vaults/{vault_id}/reset-password")
+async def reset_vault_password(vault_id: str, request: Request, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
+    body = await request.json()
+    current_password = str(body.get("currentPassword") or "")
+    keyfile_content = str(body.get("keyfileContent") or "")
+    new_password = str(body.get("newPassword") or "")
+    require_open = bool(body.get("requireOpen"))
+    try:
+        vault = vault_manager.reset_password(
+            vault_id,
+            new_password,
+            user["username"],
+            user["roleName"],
+            current_password=current_password or None,
+            keyfile_content=keyfile_content.strip() or None,
+            require_open=require_open,
+        )
+        used_label = "key file" if keyfile_content.strip() else "contraseña actual"
+        verb = "cambiada" if require_open else "restablecida"
+        return {
+            "ok": True,
+            "message": f"Contraseña de \"{vault['name']}\" {verb} correctamente mediante {used_label}.",
             "vault": vault,
             **_vaults_meta(user["username"]),
         }
@@ -1708,17 +1857,45 @@ def delete_vault(vault_id: str, user: dict[str, Any] = Depends(require_permissio
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     authenticated = False
+    client_ip = extract_client_ip(ws)
     try:
         raw = await asyncio.wait_for(ws.receive_text(), timeout=6.0)
         if len(raw) > 65536:
+            security_monitor.record_unauthorized(
+                source="WebSocket",
+                actor="desconocido",
+                ip=client_ip,
+                action="Handshake WebSocket rechazado (tamaño excedido)",
+                detail=f"Trama de autenticación sobredimensionada desde {client_ip}.",
+                cooldown_key=f"ws_big:{client_ip}",
+                event_cooldown_sec=300,
+            )
             await ws.close(code=4001)
             return
         msg = json.loads(raw)
         if msg.get("type") != "auth" or not isinstance(msg.get("token"), str):
+            security_monitor.record_unauthorized(
+                source="WebSocket",
+                actor="desconocido",
+                ip=client_ip,
+                action="Intento de conexión WebSocket sin autenticación",
+                detail=f"Mensaje inicial inválido desde {client_ip}.",
+                cooldown_key=f"ws_noauth:{client_ip}",
+                event_cooldown_sec=300,
+            )
             await ws.close(code=4001)
             return
         user = _resolve_session_user(msg["token"])
         if not user:
+            security_monitor.record_unauthorized(
+                source="WebSocket",
+                actor="token inválido",
+                ip=client_ip,
+                action="Conexión WebSocket rechazada (token inválido)",
+                detail=f"Se intentó abrir el canal en tiempo real con un token inválido desde {client_ip}.",
+                cooldown_key=f"ws_badtok:{client_ip}",
+                event_cooldown_sec=300,
+            )
             await ws.close(code=4001)
             return
         authenticated = True
@@ -1788,6 +1965,15 @@ def serve_spa(full_path: str):
                 "error": "Interfaz web no compilada (falta dist/index.html). Copia la carpeta dist/ precompilada o usa install.sh --dist."
             },
         )
+    no_store_headers = {
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Pragma": "no-cache",
+    }
+    if full_path.lstrip("/") == "version.json":
+        version_file = (DIST_DIR / "version.json").resolve()
+        if str(version_file).startswith(str(DIST_DIR) + os.sep) and version_file.is_file():
+            return FileResponse(version_file, media_type="application/json", headers=no_store_headers)
+        raise HTTPException(status_code=404, detail="Manifiesto de versión no disponible.")
     candidate = (DIST_DIR / full_path).resolve()
     if (
         full_path
@@ -1802,5 +1988,7 @@ def serve_spa(full_path: str):
         elif candidate.name == "sw.js":
             media_type = "text/javascript"
             headers["Cache-Control"] = "no-cache"
+        elif candidate.name == "index.html":
+            headers = dict(no_store_headers)
         return FileResponse(candidate, media_type=media_type, headers=headers)
-    return FileResponse(DIST_DIR / "index.html")
+    return FileResponse(DIST_DIR / "index.html", headers=no_store_headers)

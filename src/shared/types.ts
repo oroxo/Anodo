@@ -288,6 +288,7 @@ export interface TelegramRules {
   alertOnServiceEvent: boolean;
   alertOnFastApiEvent: boolean;
   alertOnAuthFailure: boolean;
+  alertOnSshFailure?: boolean;
   alertOnPowerDisconnect: boolean;
   batteryLowThresholdPercent: number;
   batteryCriticalThresholdPercent: number;
@@ -440,6 +441,8 @@ export interface EncryptedVault {
   backupCount: number;
   backupProgress?: VaultBackupProgress | null;
   hasKeyfileRecovery: boolean;
+  hasKeyfileDownload?: boolean;
+  keyfileBackupAvailable?: boolean;
   hasGocryptfsConf: boolean;
   initialized: boolean;
   relativeMountPath: string | null;

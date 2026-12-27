@@ -20,7 +20,12 @@ Panel web de administración y monitoreo para servidores Linux, diseñado como a
   - Visualizador de imágenes con ajuste a pantalla / tamaño real y reproductor de video con streaming autenticado mediante tickets temporales.
   - Menú contextual con botón derecho del ratón (abrir, editar código, cargar archivos, descargar, copiar ruta, renombrar y eliminar).
   - Barra de acceso rápido para abrir y cerrar los baúles cifrados del usuario activo.
-- **Baúles cifrados privados (EncFS)**: asistente interactivo para explorar carpetas del servidor y registrar baúles existentes o crear nuevos baúles desde cero. Cada usuario gestiona únicamente sus propios baúles; la contraseña se envía solo por `stdin` y no se almacena.
+- **Baúles cifrados privados (`gocryptfs` y `EncFS`)**:
+  - Cifrado de envolvente de doble ranura: clave maestra aleatoria de 256 bits protegida por **contraseña mínima de 10 caracteres** y archivo único de recuperación **`.anodokey`**, sin almacenar contraseñas ni llaves en texto plano.
+  - Soporte completo para **`gocryptfs`** (recomendado) y **`EncFS`** (heredado y doble ranura), con asistente seguro para convertir baúles EncFS existentes sin perder compatibilidad.
+  - **Copias de seguridad semanales inmutables**: retención automática de las últimas **3** copias por baúl (solo restauración, sin opción ni ruta de borrado), en formato **`.tar` sin compresión** por streaming (bajo uso de CPU), cálculo de **SHA-256 al vuelo** y **barra de progreso en vivo** (compatibles con restauración de copias `.tar.gz` anteriores).
+  - **Cierre automático opcional y configurable** por baúl (activable/desactivable y de 1 a 1440 minutos sin acceso a sus archivos) y **alerta directa por Telegram** al titular cada vez que se abre un baúl.
+  - Desbloqueo por contraseña o archivo `.anodokey` desde la vista de Baúles y la barra rápida en Archivos, además de restablecimiento de contraseña mediante el key file.
 - **OpenVPN**: administración de usuarios VPN, generación/descarga de perfiles `.ovpn`, revocación de certificados y monitoreo de sesiones activas en tiempo real.
 - **Alertas y bot interactivo de Telegram**: avisos ante eventos críticos (incluyendo temperatura y apagado del equipo) y control remoto mediante comandos autorizados por **nombre de usuario de Telegram** configurado por cuenta. Los usuarios no autorizados reciben una respuesta indicando que no tienen privilegios.
 - **Autenticación y control de acceso (RBAC)**: integración nativa con Linux PAM (`/etc/pam.d/anodo`), contraseñas locales cifradas con `scrypt`, permisos granulares por usuario y auditoría de eventos.
@@ -48,7 +53,7 @@ El backend FastAPI gestiona la base de datos SQLite3 (`.anodo/anodo.db`), incluy
 - Permisos de superusuario (`root` / `sudo`) en el servidor destino para instalación de paquetes, servicio `systemd`, PAM y gestión de energía/OpenVPN.
 - **Python 3.10+** con `venv` y `pip`.
 - **Node.js 20+** únicamente para compilar el frontend (en un servidor `amd64`/`arm64` o en un equipo cliente mediante `--ssh`).
-- Utilidades del sistema: `git`, `curl`, `ca-certificates`, `pamtester`, `libpam0g`, `encfs`, `fuse3`.
+- Utilidades del sistema: `git`, `curl`, `ca-certificates`, `pamtester`, `libpam0g`, `encfs`, `fuse3` y `gocryptfs` (instalado automáticamente por `install.sh` tanto en instalaciones nuevas como en `--update`, con respaldo desde release estática oficial verificada por `SHA256SUMS` en `amd64`, `arm64` y `arm`).
 - Para despliegue remoto desde cliente: `ssh` y `tar`.
 - Opcional según módulos usados: `openvpn` + `easy-rsa` (VPN), `nut` (UPS), `power-profiles-daemon` o `cpufreq` (perfiles de energía).
 
@@ -102,6 +107,9 @@ sudo ./install.sh --dir /opt/anodo --port 3000 --admin admin
 # Actualizar un servidor remoto vía SSH usando Git en el equipo cliente
 ./install.sh --ssh usuario@servidor --update --dir /opt/anodo
 
+# Actualización completa remota vía SSH con puerto personalizado, HTTPS por DuckDNS y renovación automática
+sh install.sh --ssh usuario@127.0.0.1 --ssh-port 2122 --dir /opt/anodo --port 9000 --admin usuario --ssl-domain tu.dominio.io --ssl-email TU@MAIL.com --ssl-mode duckdns --duckdns-token TU_TOKEN --ssl-auto-renew --update
+
 # Activar HTTPS con Let's Encrypt usando Apache (plugin python3-certbot-apache o DocumentRoot)
 sudo ./install.sh --ssl-domain panel.tu-dominio.com --ssl-email admin@tu-dominio.com --ssl-mode apache --ssl-auto-renew
 
@@ -126,6 +134,8 @@ sudo ./install.sh --update
 # Desinstalar los servicios de Ánodo
 sudo ./install.sh --uninstall
 ```
+
+> **Nota sobre `--ssl-mode duckdns`**: sustituye `tu.dominio.io` por tu subdominio `*.duckdns.org` (por ejemplo, `mi-panel.duckdns.org`) y evita dejar espacios entre `\` y la siguiente opción si divides el comando en varias líneas.
 
 ### Certificados HTTPS automáticos con Let's Encrypt (`Certbot`)
 
@@ -323,7 +333,7 @@ Solo ejecuta órdenes de usuarios cuyo **nombre de usuario de Telegram** esté c
 
 - **Autenticación PAM**: usa la configuración dedicada `/etc/pam.d/anodo` (`chmod 644`). Las cuentas locales usan hash `scrypt`.
 - **Autorización por roles (RBAC)**: cada módulo y acción sensible valida los permisos de la sesión en el backend.
-- **Protección de archivos y baúles**: validación estricta de rutas dentro de `FILE_BROWSER_ROOT`, acceso a baúles aislado por propietario y contraseña enviada exclusivamente por `stdin` a `encfs`.
+- **Protección de archivos y baúles**: validación estricta de rutas dentro de `FILE_BROWSER_ROOT`, acceso a baúles aislado por propietario, cifrado de doble ranura con `scrypt` y verificación en tiempo constante, contraseñas/llaves enviadas exclusivamente por `stdin` a `gocryptfs`/`encfs`, copias inmutables (`chmod 400`) ocultas del explorador (incluso para administradores) y verificación `SHA-256` + protección contra *path traversal* y enlaces simbólicos inseguros antes de restaurar.
 - **Ejecución segura de comandos**: los subprocesos del sistema se ejecutan con argumentos parametrizados sin invocación de shell (`shell=False` / `execFile`).
 - **Archivos sensibles restringidos**: `.env` y la base de datos SQLite3 en `.anodo/anodo.db` se mantienen con permisos `600` y el directorio `.anodo` con `700`.
 - **Streaming multimedia con tickets**: los videos se reproducen mediante tickets temporales firmados y de corto alcance en lugar de exponer el token principal en la URL.
@@ -340,7 +350,8 @@ Solo ejecuta órdenes de usuarios cuyo **nombre de usuario de Telegram** esté c
 - **Fallo al usar `--ssh`**: verifica que `ssh` y `tar` estén instalados en el equipo cliente, que el usuario remoto tenga permisos `sudo` y que el puerto indicado en `--ssh-port` sea accesible.
 - **Error de autenticación PAM**: verifica que `/etc/pam.d/anodo` exista y que `pamtester` esté instalado en el sistema.
 - **No aparecen tarjetas de energía**: Ánodo oculta las tarjetas de batería/UPS cuando `/sys/class/power_supply` no reporta batería ni hay un dispositivo NUT configurado en `NUT_UPS_NAME`.
-- **No se pueden abrir baúles EncFS**: confirma que `encfs` y `fuse3` estén instalados y que el usuario del servicio tenga acceso a `/dev/fuse`.
+- **No se pueden abrir baúles `gocryptfs`/`EncFS`**: confirma que `gocryptfs` o `encfs` y `fuse3` estén instalados y que el usuario del servicio tenga acceso a `/dev/fuse`. Si falta `gocryptfs`, vuelve a ejecutar `install.sh --update` para instalarlo automáticamente.
+- **El botón de prueba de Telegram funciona pero no llegan alertas de eventos**: verifica que el interruptor **Activas** esté encendido y guardado en el módulo **Alertas** (el botón de prueba fuerza el envío aunque las alertas estén pausadas), y que cada usuario tenga su `@usuario` configurado en **Parámetros de usuario** y haya enviado `/start` al bot.
 - **La actualización automática no se ejecuta**: comprueba el estado del temporizador con `systemctl status anodo-update.timer` y sus registros con `journalctl -u anodo-update.service -n 50`.
 - **El botón de instalar PWA no aparece en móvil**: accede al panel mediante un certificado HTTPS válido; los navegadores móviles restringen la instalación de PWAs a contextos seguros.
 
@@ -348,6 +359,8 @@ Solo ejecuta órdenes de usuarios cuyo **nombre de usuario de Telegram** esté c
 
 ## Cambios recientes
 
+- **Baúles de doble ranura (`gocryptfs` + `EncFS`), copias inmutables y progreso en vivo**: incorporada clave maestra aleatoria de 256 bits con contraseña mínima de 10 caracteres + archivo de recuperación `.anodokey`, conversión segura desde EncFS heredado, copias semanales inmutables (últimas 3, solo restauración) en `.tar` por streaming de bajo consumo de CPU con barra de progreso y `SHA-256` al vuelo, cierre automático opcional y configurable (1–1440 min), e instalación automática de `gocryptfs` tanto en instalaciones nuevas como en `--update`.
+- **Alertas de Telegram mejoradas**: corregida la notificación directa al titular del baúl leyendo el `@usuario` configurado en el perfil (incluidas cuentas por entorno), sincronización automática de chats vinculados al enviar eventos y envío asíncrono con registro de errores.
 - **Soporte Apache y DuckDNS en Certbot (`install.sh`)**: añadidos `--ssl-mode apache` (con instalación automática de `python3-certbot-apache` y respaldo al `DocumentRoot` detectado) y `--ssl-mode duckdns --duckdns-token` (validación DNS-01 sin puerto 80). Además se fortaleció la instalación de Certbot (`apt`, `dnf`/`yum` + EPEL, `snap` y `venv` `/opt/certbot`), la gestión del servidor ACME temporal y la sincronización de parámetros SSL en `systemd`, `SysVinit`, `OpenRC` y `standalone`.
 - **Eliminación del backend de Node.js**: Ánodo funciona exclusivamente con backend **FastAPI + SQLite3**; Vite se mantiene solo para desarrollo y compilación de la interfaz PWA.
 - **Detección de temperatura y alertas por Telegram**: lectura automática de sensores Linux (`hwmon` y `thermal_zone`), tarjeta condicional en el resumen, reporte en `/estado` y notificaciones por umbral configurable.

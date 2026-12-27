@@ -34,6 +34,7 @@ import { FolderPickerModal } from './FolderPickerModal.tsx';
 
 type VaultCreateMode = 'create' | 'existing';
 type UnlockMethod = 'password' | 'keyfile' | 'reset';
+type ResetAuthMethod = 'password' | 'keyfile';
 
 const MIN_PW_LEN = 10;
 
@@ -133,11 +134,24 @@ export function VaultsView({
 
   const [unlockTarget, setUnlockTarget] = useState<EncryptedVault | null>(null);
   const [unlockMethod, setUnlockMethod] = useState<UnlockMethod>('password');
+  const [resetAuthMethod, setResetAuthMethod] = useState<ResetAuthMethod>('keyfile');
   const [passphrase, setPassphrase] = useState('');
+  const [resetCurrentPw, setResetCurrentPw] = useState('');
   const [keyfileContent, setKeyfileContent] = useState('');
   const [keyfileName, setKeyfileName] = useState('');
   const [resetNewPw, setResetNewPw] = useState('');
   const [resetConfirmPw, setResetConfirmPw] = useState('');
+
+  const [regenTarget, setRegenTarget] = useState<EncryptedVault | null>(null);
+  const [regenPassword, setRegenPassword] = useState('');
+
+  const [changePwTarget, setChangePwTarget] = useState<EncryptedVault | null>(null);
+  const [changePwMethod, setChangePwMethod] = useState<ResetAuthMethod>('password');
+  const [changePwCurrent, setChangePwCurrent] = useState('');
+  const [changePwKeyfile, setChangePwKeyfile] = useState('');
+  const [changePwKeyfileName, setChangePwKeyfileName] = useState('');
+  const [changePwNew, setChangePwNew] = useState('');
+  const [changePwConfirm, setChangePwConfirm] = useState('');
 
   const [convertTarget, setConvertTarget] = useState<EncryptedVault | null>(null);
   const [convertCurrentPw, setConvertCurrentPw] = useState('');
@@ -278,11 +292,23 @@ export function VaultsView({
   function resetUnlockForm() {
     setUnlockTarget(null);
     setUnlockMethod('password');
+    setResetAuthMethod('keyfile');
     setPassphrase('');
+    setResetCurrentPw('');
     setKeyfileContent('');
     setKeyfileName('');
     setResetNewPw('');
     setResetConfirmPw('');
+  }
+
+  function resetChangePasswordForm() {
+    setChangePwTarget(null);
+    setChangePwMethod('password');
+    setChangePwCurrent('');
+    setChangePwKeyfile('');
+    setChangePwKeyfileName('');
+    setChangePwNew('');
+    setChangePwConfirm('');
   }
 
   async function handleReadKeyfile(file: File | null) {
@@ -294,6 +320,17 @@ export function VaultsView({
     const text = await file.text();
     setKeyfileContent(text);
     setKeyfileName(file.name);
+  }
+
+  async function handleReadChangePwKeyfile(file: File | null) {
+    if (!file) return;
+    if (file.size > 16 * 1024) {
+      onNotify('Key file too large (max 16 KB).', 'error');
+      return;
+    }
+    const text = await file.text();
+    setChangePwKeyfile(text);
+    setChangePwKeyfileName(file.name);
   }
 
   function handlePickerSelect(selectedPath: string, info: { hasEncfsXml: boolean }) {
@@ -415,8 +452,13 @@ export function VaultsView({
     setBusyId(`open:${unlockTarget.id}`);
     try {
       if (unlockMethod === 'reset') {
-        if (!keyfileContent.trim()) {
+        if (resetAuthMethod === 'keyfile' && !keyfileContent.trim()) {
           onNotify(dict.vaults.keyfileRequired, 'error');
+          setBusyId(null);
+          return;
+        }
+        if (resetAuthMethod === 'password' && !resetCurrentPw) {
+          onNotify(dict.vaults.passphrasePlaceholder, 'error');
           setBusyId(null);
           return;
         }
@@ -435,7 +477,10 @@ export function VaultsView({
           {
             method: 'POST',
             token,
-            body: { keyfileContent, newPassword: resetNewPw },
+            body:
+              resetAuthMethod === 'keyfile'
+                ? { keyfileContent, newPassword: resetNewPw }
+                : { currentPassword: resetCurrentPw, newPassword: resetNewPw },
           }
         );
         setVaults(res.vaults);
@@ -466,6 +511,98 @@ export function VaultsView({
       onNotify(res.message, 'info');
     } catch (err) {
       setPassphrase('');
+      onNotify(err instanceof Error ? err.message : dict.vaults.errOpen, 'error');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleDownloadKeyfile(vault: EncryptedVault) {
+    setBusyId(`kf-dl:${vault.id}`);
+    try {
+      const res = await apiFetch<{ keyfileDownload: KeyfileDownload }>(
+        `/api/vaults/${vault.id}/keyfile/download`,
+        { method: 'POST', token }
+      );
+      if (res.keyfileDownload) {
+        setGeneratedKeyfile(res.keyfileDownload);
+        triggerKeyfileDownload(res.keyfileDownload);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : dict.vaults.errOpen, 'error');
+      setRegenTarget(vault);
+      setRegenPassword('');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleRegenerateKeyfile(e: React.FormEvent) {
+    e.preventDefault();
+    if (!regenTarget) return;
+    setBusyId(`kf-regen:${regenTarget.id}`);
+    try {
+      const res = await apiFetch<{
+        message: string;
+        vaults: EncryptedVault[];
+        keyfileDownload: KeyfileDownload;
+      }>(`/api/vaults/${regenTarget.id}/keyfile/regenerate`, {
+        method: 'POST',
+        token,
+        body: { currentPassword: regenPassword },
+      });
+      setVaults(res.vaults);
+      setRegenTarget(null);
+      setRegenPassword('');
+      if (res.keyfileDownload) {
+        setGeneratedKeyfile(res.keyfileDownload);
+      }
+      onNotify(res.message || dict.vaults.regenerateKeyfileSuccess, 'info');
+    } catch (err) {
+      setRegenPassword('');
+      onNotify(err instanceof Error ? err.message : dict.vaults.errOpen, 'error');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (!changePwTarget) return;
+    if (changePwMethod === 'keyfile' && !changePwKeyfile.trim()) {
+      onNotify(dict.vaults.keyfileRequired, 'error');
+      return;
+    }
+    if (changePwMethod === 'password' && !changePwCurrent) {
+      onNotify(dict.vaults.passphrasePlaceholder, 'error');
+      return;
+    }
+    if (changePwNew.length < MIN_PW_LEN) {
+      onNotify(dict.vaults.passphraseTooShort, 'error');
+      return;
+    }
+    if (changePwNew !== changePwConfirm) {
+      onNotify(dict.vaults.passphraseMismatch, 'error');
+      return;
+    }
+    setBusyId(`chpw:${changePwTarget.id}`);
+    try {
+      const res = await apiFetch<{ message: string; vaults: EncryptedVault[] }>(
+        `/api/vaults/${changePwTarget.id}/reset-password`,
+        {
+          method: 'POST',
+          token,
+          body:
+            changePwMethod === 'keyfile'
+              ? { keyfileContent: changePwKeyfile, newPassword: changePwNew, requireOpen: true }
+              : { currentPassword: changePwCurrent, newPassword: changePwNew, requireOpen: true },
+        }
+      );
+      setVaults(res.vaults);
+      resetChangePasswordForm();
+      onNotify(res.message || dict.vaults.changePasswordSuccess, 'info');
+    } catch (err) {
+      setChangePwCurrent('');
       onNotify(err instanceof Error ? err.message : dict.vaults.errOpen, 'error');
     } finally {
       setBusyId(null);
@@ -1186,20 +1323,60 @@ export function VaultsView({
 
           {(unlockMethod === 'keyfile' || unlockMethod === 'reset') && (
             <div className="space-y-3">
-              <label className="flex items-center gap-2.5 px-4 py-3 rounded-lg border border-dashed border-slate-600/80 bg-[#0D1117] text-xs text-[#CBD5E1] hover:border-[#14B8A6]/60 cursor-pointer transition-colors">
-                <Upload className="w-4 h-4 text-[#14B8A6] shrink-0" />
-                <span className="truncate">
-                  {keyfileName
-                    ? fmt(dict.vaults.keyfileLoaded, { name: keyfileName })
-                    : dict.vaults.keyfileUploadLabel}
-                </span>
+              {unlockMethod === 'reset' && (
+                <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-[#0D1117] border border-slate-800 w-fit">
+                  <button
+                    type="button"
+                    onClick={() => setResetAuthMethod('password')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      resetAuthMethod === 'password'
+                        ? 'bg-[#14B8A6]/15 text-[#5EEAD4]'
+                        : 'text-[#8A96A8] hover:text-white'
+                    }`}
+                  >
+                    {dict.vaults.resetMethodPassword}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setResetAuthMethod('keyfile')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      resetAuthMethod === 'keyfile'
+                        ? 'bg-[#14B8A6]/15 text-[#5EEAD4]'
+                        : 'text-[#8A96A8] hover:text-white'
+                    }`}
+                  >
+                    {dict.vaults.resetMethodKeyfile}
+                  </button>
+                </div>
+              )}
+
+              {(unlockMethod === 'keyfile' || resetAuthMethod === 'keyfile') && (
+                <label className="flex items-center gap-2.5 px-4 py-3 rounded-lg border border-dashed border-slate-600/80 bg-[#0D1117] text-xs text-[#CBD5E1] hover:border-[#14B8A6]/60 cursor-pointer transition-colors">
+                  <Upload className="w-4 h-4 text-[#14B8A6] shrink-0" />
+                  <span className="truncate">
+                    {keyfileName
+                      ? fmt(dict.vaults.keyfileLoaded, { name: keyfileName })
+                      : dict.vaults.keyfileUploadLabel}
+                  </span>
+                  <input
+                    type="file"
+                    accept=".anodokey,.json,.key,.txt"
+                    className="hidden"
+                    onChange={(e) => void handleReadKeyfile(e.target.files?.[0] || null)}
+                  />
+                </label>
+              )}
+
+              {unlockMethod === 'reset' && resetAuthMethod === 'password' && (
                 <input
-                  type="file"
-                  accept=".anodokey,.json,.key,.txt"
-                  className="hidden"
-                  onChange={(e) => void handleReadKeyfile(e.target.files?.[0] || null)}
+                  type="password"
+                  required
+                  value={resetCurrentPw}
+                  onChange={(e) => setResetCurrentPw(e.target.value)}
+                  placeholder={dict.vaults.passphrasePlaceholder}
+                  className="w-full px-3.5 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
                 />
-              </label>
+              )}
 
               {unlockMethod === 'reset' && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1242,6 +1419,177 @@ export function VaultsView({
           )}
 
           <p className="text-[11px] text-[#7C8BA1]">{dict.vaults.passphraseNote}</p>
+        </form>
+      )}
+
+      {/* Regenerate Key File panel (requires current password) */}
+      {regenTarget && (
+        <form
+          onSubmit={handleRegenerateKeyfile}
+          className="surface-card rounded-xl p-6 space-y-4 border-[#14B8A6]/40"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">
+                {fmt(dict.vaults.regenerateKeyfileTitle, { name: regenTarget.name })}
+              </h3>
+              <p className="text-xs text-[#8A96A8] mt-1 leading-relaxed">
+                {dict.vaults.regenerateKeyfileHint}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setRegenTarget(null);
+                setRegenPassword('');
+              }}
+              className="p-1 text-[#8A96A8] hover:text-white"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <input
+              type="password"
+              required
+              autoFocus
+              value={regenPassword}
+              onChange={(e) => setRegenPassword(e.target.value)}
+              placeholder={dict.vaults.passphrasePlaceholder}
+              className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[240px] px-3.5 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+            />
+            <button
+              type="submit"
+              disabled={busyId === `kf-regen:${regenTarget.id}`}
+              className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60 whitespace-nowrap"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              {busyId === `kf-regen:${regenTarget.id}`
+                ? dict.common.saving
+                : dict.vaults.regenerateKeyfileSubmit}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Change Password panel (only for open vaults, accepts password OR key file) */}
+      {changePwTarget && (
+        <form
+          onSubmit={handleChangePassword}
+          className="surface-card rounded-xl p-6 space-y-4 border-[#14B8A6]/40"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">
+                {fmt(dict.vaults.changePasswordTitle, { name: changePwTarget.name })}
+              </h3>
+              <p className="text-xs text-[#8A96A8] mt-1 leading-relaxed">
+                {dict.vaults.changePasswordHint}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={resetChangePasswordForm}
+              className="p-1 text-[#8A96A8] hover:text-white"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-[#0D1117] border border-slate-800 w-fit">
+            <button
+              type="button"
+              onClick={() => setChangePwMethod('password')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                changePwMethod === 'password'
+                  ? 'bg-[#14B8A6]/15 text-[#5EEAD4]'
+                  : 'text-[#8A96A8] hover:text-white'
+              }`}
+            >
+              {dict.vaults.resetMethodPassword}
+            </button>
+            <button
+              type="button"
+              onClick={() => setChangePwMethod('keyfile')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                changePwMethod === 'keyfile'
+                  ? 'bg-[#14B8A6]/15 text-[#5EEAD4]'
+                  : 'text-[#8A96A8] hover:text-white'
+              }`}
+            >
+              {dict.vaults.resetMethodKeyfile}
+            </button>
+          </div>
+
+          {changePwMethod === 'password' ? (
+            <input
+              type="password"
+              required
+              autoFocus
+              value={changePwCurrent}
+              onChange={(e) => setChangePwCurrent(e.target.value)}
+              placeholder={dict.vaults.passphrasePlaceholder}
+              className="w-full px-3.5 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+            />
+          ) : (
+            <label className="flex items-center gap-2.5 px-4 py-3 rounded-lg border border-dashed border-slate-600/80 bg-[#0D1117] text-xs text-[#CBD5E1] hover:border-[#14B8A6]/60 cursor-pointer transition-colors">
+              <Upload className="w-4 h-4 text-[#14B8A6] shrink-0" />
+              <span className="truncate">
+                {changePwKeyfileName
+                  ? fmt(dict.vaults.keyfileLoaded, { name: changePwKeyfileName })
+                  : dict.vaults.keyfileUploadLabel}
+              </span>
+              <input
+                type="file"
+                accept=".anodokey,.json,.key,.txt"
+                className="hidden"
+                onChange={(e) => void handleReadChangePwKeyfile(e.target.files?.[0] || null)}
+              />
+            </label>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <input
+              type="password"
+              required
+              minLength={MIN_PW_LEN}
+              autoComplete="new-password"
+              value={changePwNew}
+              onChange={(e) => setChangePwNew(e.target.value)}
+              placeholder={dict.vaults.newPasswordLabel}
+              className="w-full px-3 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+            />
+            <input
+              type="password"
+              required
+              minLength={MIN_PW_LEN}
+              autoComplete="new-password"
+              value={changePwConfirm}
+              onChange={(e) => setChangePwConfirm(e.target.value)}
+              placeholder={dict.vaults.confirmPassphrasePlaceholder}
+              className="w-full px-3 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={resetChangePasswordForm}
+              className="px-4 py-1.5 text-xs font-medium rounded-lg border border-slate-700/70 text-[#CBD5E1] hover:text-white"
+            >
+              {dict.common.cancel}
+            </button>
+            <button
+              type="submit"
+              disabled={busyId === `chpw:${changePwTarget.id}`}
+              className="flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60 whitespace-nowrap"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              {busyId === `chpw:${changePwTarget.id}`
+                ? dict.common.saving
+                : dict.vaults.changePasswordSubmit}
+            </button>
+          </div>
         </form>
       )}
 
@@ -1646,6 +1994,52 @@ export function VaultsView({
                     >
                       <Lock className="w-3.5 h-3.5" />
                       {dict.vaults.closeBtn}
+                    </button>
+                  )}
+                  {canManage && vault.mounted && vault.hasKeyfileRecovery && (
+                    <button
+                      type="button"
+                      disabled={busyId === `kf-dl:${vault.id}`}
+                      onClick={() =>
+                        vault.hasKeyfileDownload
+                          ? void handleDownloadKeyfile(vault)
+                          : (setRegenTarget(vault), setRegenPassword(''))
+                      }
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[#14B8A6]/40 text-[#5EEAD4] hover:bg-[#14B8A6]/10 disabled:opacity-60 transition-colors whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {dict.vaults.redownloadKeyfileBtn}
+                    </button>
+                  )}
+                  {canManage && vault.mounted && vault.hasKeyfileRecovery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setChangePwTarget(vault);
+                        setChangePwMethod('password');
+                        setChangePwCurrent('');
+                        setChangePwKeyfile('');
+                        setChangePwKeyfileName('');
+                        setChangePwNew('');
+                        setChangePwConfirm('');
+                      }}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700/70 text-[#CBD5E1] hover:text-white hover:border-[#14B8A6]/60 transition-colors whitespace-nowrap"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      {dict.vaults.changePasswordBtn}
+                    </button>
+                  )}
+                  {canManage && vault.hasKeyfileRecovery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRegenTarget(vault);
+                        setRegenPassword('');
+                      }}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700/70 text-[#CBD5E1] hover:text-white hover:border-slate-500 transition-colors whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      {dict.vaults.regenerateKeyfileBtn}
                     </button>
                   )}
                   {canManage && (

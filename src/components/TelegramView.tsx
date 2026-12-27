@@ -25,6 +25,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
   const [alertOnService, setAlertOnService] = useState(true);
   const [alertOnFastApi, setAlertOnFastApi] = useState(true);
   const [alertOnAuth, setAlertOnAuth] = useState(true);
+  const [alertOnSsh, setAlertOnSsh] = useState(true);
   const [alertOnPower, setAlertOnPower] = useState(true);
   const [alertOnTemp, setAlertOnTemp] = useState(true);
   const [tempThreshold, setTempThreshold] = useState(80);
@@ -47,6 +48,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
     setAlertOnService(cfg.rules.alertOnServiceEvent);
     setAlertOnFastApi(cfg.rules.alertOnFastApiEvent);
     setAlertOnAuth(cfg.rules.alertOnAuthFailure);
+    setAlertOnSsh(cfg.rules.alertOnSshFailure !== false);
     setAlertOnPower(cfg.rules.alertOnPowerDisconnect ?? true);
     setAlertOnTemp(cfg.rules.alertOnHighTemperature !== false);
     setTempThreshold(
@@ -123,6 +125,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
             alertOnServiceEvent: alertOnService,
             alertOnFastApiEvent: alertOnFastApi,
             alertOnAuthFailure: alertOnAuth,
+            alertOnSshFailure: alertOnSsh,
             alertOnPowerDisconnect: alertOnPower,
             alertOnHighTemperature: alertOnTemp,
             temperatureThresholdCelsius: tempThreshold,
@@ -570,6 +573,16 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
                 className="accent-[#14B8A6]"
               />
               {dict.telegram.ruleAuth}
+            </label>
+            <label className="flex items-center gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!canManage}
+                checked={alertOnSsh}
+                onChange={(e) => setAlertOnSsh(e.target.checked)}
+                className="accent-[#14B8A6]"
+              />
+              {dict.telegram.ruleSshAuth}
             </label>
             <label className="flex items-center gap-2.5 cursor-pointer">
               <input

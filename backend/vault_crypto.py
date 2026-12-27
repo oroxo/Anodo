@@ -127,6 +127,50 @@ def _open_slot(slot: dict[str, Any], secret_bytes: bytes, slot_name: str) -> str
         raise ValueError("Credencial incorrecta.") from exc
 
 
+def _derive_master_subkeys(master_key: str, label: str) -> tuple[bytes, bytes]:
+    mk_bytes = master_key.encode("utf-8")
+    enc_key = hmac.new(mk_bytes, f"v{ENVELOPE_VERSION}:{label}:enc".encode("utf-8"), hashlib.sha256).digest()
+    mac_key = hmac.new(mk_bytes, f"v{ENVELOPE_VERSION}:{label}:mac".encode("utf-8"), hashlib.sha256).digest()
+    return enc_key, mac_key
+
+
+def seal_keyfile_with_master_key(master_key: str, keyfile_bytes: bytes) -> dict[str, Any]:
+    """Cifra el key file de respaldo bajo la clave maestra del baúl (inútil sin contraseña o key file)."""
+    if len(keyfile_bytes) < 32:
+        raise ValueError("El key file debe contener al menos 32 bytes de entropía.")
+    nonce = secrets.token_bytes(16)
+    enc_key, mac_key = _derive_master_subkeys(master_key, "keyfile-backup")
+    ct = _ctr_xor(enc_key, nonce, keyfile_bytes)
+    header = f"v{ENVELOPE_VERSION}|keyfile-backup|".encode("utf-8")
+    tag = hmac.new(mac_key, header + nonce + ct, hashlib.sha256).digest()
+    return {
+        "cipher": "hmac-ctr-v1",
+        "nonce": _b64e(nonce),
+        "ct": _b64e(ct),
+        "tag": _b64e(tag),
+    }
+
+
+def unseal_keyfile_with_master_key(slot: dict[str, Any], master_key: str) -> bytes:
+    if not isinstance(slot, dict) or slot.get("cipher") != "hmac-ctr-v1":
+        raise ValueError("Respaldo interno de key file no válido.")
+    try:
+        nonce = _b64d(str(slot["nonce"]))
+        ct = _b64d(str(slot["ct"]))
+        tag = _b64d(str(slot["tag"]))
+    except (KeyError, ValueError) as exc:
+        raise ValueError("Respaldo interno de key file dañado.") from exc
+    enc_key, mac_key = _derive_master_subkeys(master_key, "keyfile-backup")
+    header = f"v{ENVELOPE_VERSION}|keyfile-backup|".encode("utf-8")
+    expected_tag = hmac.new(mac_key, header + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected_tag):
+        raise ValueError("No se pudo verificar la integridad del key file de respaldo.")
+    raw = _ctr_xor(enc_key, nonce, ct)
+    if len(raw) < 32:
+        raise ValueError("El key file restaurado es inválido.")
+    return raw
+
+
 def create_envelope(
     master_key: str,
     password: str,
@@ -149,6 +193,7 @@ def create_envelope(
             "password": _seal_slot(password.encode("utf-8"), master_key, "password", _PW_SCRYPT_N),
             "keyfile": _seal_slot(kf, master_key, "keyfile", _KF_SCRYPT_N),
         },
+        "keyfileBackup": seal_keyfile_with_master_key(master_key, kf),
     }
     return envelope, kf
 
@@ -186,6 +231,40 @@ def rewrap_password_slot(envelope: dict[str, Any], master_key: str, new_password
         },
     }
     return updated
+
+
+def rewrap_keyfile_slot(
+    envelope: dict[str, Any],
+    master_key: str,
+    new_keyfile_bytes: bytes | None = None,
+) -> tuple[dict[str, Any], bytes]:
+    """Reemplaza la ranura de key file por una nueva llave aleatoria (invalida el archivo anterior)."""
+    kf = new_keyfile_bytes if new_keyfile_bytes is not None else generate_keyfile_bytes()
+    if len(kf) < 32:
+        raise ValueError("El key file debe contener al menos 32 bytes de entropía.")
+    fp = keyfile_fingerprint(kf)
+    updated = {
+        **envelope,
+        "keyfileFingerprint": fp,
+        "slots": {
+            **(envelope.get("slots") or {}),
+            "keyfile": _seal_slot(kf, master_key, "keyfile", _KF_SCRYPT_N),
+        },
+        "keyfileBackup": seal_keyfile_with_master_key(master_key, kf),
+    }
+    return updated, kf
+
+
+def attach_keyfile_backup(
+    envelope: dict[str, Any],
+    master_key: str,
+    keyfile_bytes: bytes,
+) -> dict[str, Any]:
+    """Añade el respaldo cifrado del key file a un envelope anterior sin alterar ranuras existentes."""
+    return {
+        **envelope,
+        "keyfileBackup": seal_keyfile_with_master_key(master_key, keyfile_bytes),
+    }
 
 
 def encode_keyfile_download(

@@ -23,12 +23,15 @@ from .db import SQLiteStore, now_iso
 from .security import generate_id, is_valid_slug
 from .vault_crypto import (
     MIN_VAULT_PASSWORD_LEN,
+    attach_keyfile_backup,
     create_envelope,
     decode_keyfile_upload,
     encode_keyfile_download,
     generate_master_key,
     keyfile_fingerprint,
+    rewrap_keyfile_slot,
     rewrap_password_slot,
+    unseal_keyfile_with_master_key,
     unwrap_with_keyfile,
     unwrap_with_password,
 )
@@ -240,12 +243,14 @@ class VaultManager:
         file_browser_root: str | Path,
         on_event: Callable[[dict[str, Any]], None],
         on_vault_opened: Callable[[dict[str, Any], str, str], None] | None = None,
+        on_vault_security_event: Callable[[dict[str, Any], str, str, str], None] | None = None,
     ) -> None:
         self.store = store
         self.vault_base_dir = Path(vault_base_dir).resolve()
         self.file_browser_root = Path(file_browser_root).resolve()
         self.on_event = on_event
         self.on_vault_opened = on_vault_opened
+        self.on_vault_security_event = on_vault_security_event
         self.encfs_path: str | None = None
         self.gocryptfs_path: str | None = None
         self.fusermount_path: str | None = None
@@ -264,6 +269,7 @@ class VaultManager:
 
         self._lock = threading.RLock()
         self._last_activity: dict[str, float] = {}
+        self._session_keyfiles: dict[str, bytes] = {}
         self._failed_attempts: dict[str, list[float]] = {}
         self._backup_running: set[str] = set()
         self._backup_progress: dict[str, dict[str, Any]] = {}
@@ -479,6 +485,11 @@ class VaultManager:
         with self._lock:
             prog = self._backup_progress.get(v["id"])
             progress_copy = dict(prog) if prog and prog.get("active") else None
+            has_session_kf = mounted and (v["id"] in self._session_keyfiles)
+        keyfile_backup_available = False
+        if has_env:
+            env_data = self._load_envelope(v["id"])
+            keyfile_backup_available = bool(env_data and isinstance(env_data.get("keyfileBackup"), dict))
         return {
             **v,
             "engine": engine,
@@ -493,6 +504,8 @@ class VaultManager:
             "hasGocryptfsConf": has_gocryptfs_conf,
             "initialized": initialized,
             "hasKeyfileRecovery": key_mode == "envelope" and has_env,
+            "hasKeyfileDownload": has_session_kf,
+            "keyfileBackupAvailable": keyfile_backup_available,
             "backupCount": len(backups),
             "lastBackupAt": backups[0]["createdAt"] if backups else v.get("lastBackupAt"),
             "backupProgress": progress_copy,
@@ -633,6 +646,13 @@ class VaultManager:
             except Exception:
                 pass
 
+    def _notify_security(self, vault: dict[str, Any], title: str, detail: str, actor: str) -> None:
+        if self.on_vault_security_event:
+            try:
+                self.on_vault_security_event(vault, title, detail, actor)
+            except Exception:
+                pass
+
     # ---- Registro / creación ----
     def register_vault(
         self, payload: dict[str, Any], actor: str, actor_role: str
@@ -747,6 +767,7 @@ class VaultManager:
                     last_opened_at = now_ts
                     with self._lock:
                         self._last_activity[vault_id] = time.monotonic()
+                        self._session_keyfiles[vault_id] = raw_kf
                     message = (
                         f'Baúl "{name}" creado con gocryptfs y doble ranura. '
                         "Descarga y guarda tu archivo key file de respaldo."
@@ -782,6 +803,7 @@ class VaultManager:
                     last_opened_at = now_ts
                     with self._lock:
                         self._last_activity[vault_id] = time.monotonic()
+                        self._session_keyfiles[vault_id] = raw_kf
                     message = (
                         f'Baúl "{name}" creado con EncFS y clave maestra de doble ranura. '
                         "Descarga y guarda tu key file de respaldo."
@@ -863,16 +885,31 @@ class VaultManager:
 
         envelope = self._load_envelope(vault_id)
         unlock_method = "contraseña"
+        session_kf: bytes | None = None
         if envelope:
             try:
                 if keyfile_content:
                     kf_bytes = decode_keyfile_upload(keyfile_content)
                     mount_secret = unwrap_with_keyfile(envelope, kf_bytes)
                     unlock_method = "key file de respaldo"
+                    session_kf = kf_bytes
+                    if not isinstance(envelope.get("keyfileBackup"), dict):
+                        try:
+                            upgraded_env = attach_keyfile_backup(envelope, mount_secret, kf_bytes)
+                            self._save_envelope(vault_id, upgraded_env)
+                        except (OSError, ValueError):
+                            pass
                 else:
                     if not password:
                         raise ValueError("Debes introducir la contraseña o subir tu key file.")
                     mount_secret = unwrap_with_password(envelope, password)
+                    if isinstance(envelope.get("keyfileBackup"), dict):
+                        try:
+                            session_kf = unseal_keyfile_with_master_key(
+                                envelope["keyfileBackup"], mount_secret
+                            )
+                        except ValueError:
+                            session_kf = None
             except ValueError as exc:
                 self._record_failed_attempt(vault_id)
                 evt = self.store.add_event(
@@ -884,6 +921,12 @@ class VaultManager:
                     f"Motivo: {exc}",
                 )
                 self.on_event(evt)
+                self._notify_security(
+                    v,
+                    "Intento fallido al abrir baúl",
+                    f"Intento con credencial inválida por {actor}.",
+                    actor,
+                )
                 raise ValueError("Credencial incorrecta. Verifica tu contraseña o key file.") from exc
         else:
             if keyfile_content:
@@ -926,6 +969,10 @@ class VaultManager:
         self.store.upsert_vault(v)
         with self._lock:
             self._last_activity[vault_id] = time.monotonic()
+            if session_kf is not None:
+                self._session_keyfiles[vault_id] = session_kf
+            else:
+                self._session_keyfiles.pop(vault_id, None)
 
         lock_label = f"{auto_lock_min} min" if auto_lock_min > 0 else "desactivado"
         evt = self.store.add_event(
@@ -978,12 +1025,46 @@ class VaultManager:
         self.on_event(evt)
         return self._public_view(v)
 
-    # ---- Recuperación / cambio de contraseña con key file ----
-    def reset_password_with_keyfile(
+    # ---- Descarga / regeneración de key file y cambio/restablecimiento de contraseña ----
+    def download_keyfile(self, vault_id: str, actor: str, actor_role: str) -> dict[str, Any]:
+        v = self._find_owned(vault_id, actor)
+        if not v:
+            raise LookupError("Baúl cifrado no encontrado.")
+        if not self._is_mounted(v["mountDir"]):
+            raise ValueError("El baúl debe estar abierto para volver a descargar su key file.")
+        envelope = self._load_envelope(vault_id)
+        if not envelope:
+            raise ValueError("Este baúl heredado no tiene key file configurado.")
+        with self._lock:
+            raw_kf = self._session_keyfiles.get(vault_id)
+        if raw_kf is None:
+            raise ValueError(
+                "No hay copia en memoria del key file para esta sesión. "
+                "Usa 'Regenerar key file' con tu contraseña para crear uno nuevo descargable."
+            )
+        fp = str(envelope.get("keyfileFingerprint") or keyfile_fingerprint(raw_kf))
+        created_at = str(v.get("keyfileCreatedAt") or now_iso())
+        filename = f"{v['slug']}-{fp.lower()}.anodokey"
+        content = encode_keyfile_download(v["name"], v["slug"], fp, raw_kf, created_at)
+        evt = self.store.add_event(
+            "info",
+            "baul",
+            actor,
+            actor_role,
+            f"Key file descargado: {v['name']}",
+            f"Huella: {fp} (baúl abierto).",
+        )
+        self.on_event(evt)
+        return {
+            "filename": filename,
+            "fingerprint": fp,
+            "content": content,
+        }
+
+    def regenerate_keyfile(
         self,
         vault_id: str,
-        keyfile_content: str | bytes,
-        new_password: str,
+        current_password: str,
         actor: str,
         actor_role: str,
     ) -> dict[str, Any]:
@@ -994,33 +1075,139 @@ class VaultManager:
 
         envelope = self._load_envelope(vault_id)
         if not envelope:
-            raise ValueError("Este baúl no usa clave maestra con key file de respaldo.")
-        if len(new_password or "") < MIN_VAULT_PASSWORD_LEN:
-            raise ValueError(
-                f"La nueva contraseña debe tener al menos {MIN_VAULT_PASSWORD_LEN} caracteres."
-            )
+            raise ValueError("Este baúl heredado no usa key file. Conviértelo primero al modelo seguro.")
+        if not current_password:
+            raise ValueError("Debes confirmar la contraseña actual del baúl para regenerar el key file.")
 
         try:
-            kf_bytes = decode_keyfile_upload(keyfile_content)
-            master_key = unwrap_with_keyfile(envelope, kf_bytes)
+            master_key = unwrap_with_password(envelope, current_password)
         except ValueError as exc:
             self._record_failed_attempt(vault_id)
-            raise ValueError("El key file proporcionado no es válido para este baúl.") from exc
+            raise ValueError("La contraseña actual no es correcta.") from exc
 
-        updated_env = rewrap_password_slot(envelope, master_key, new_password)
+        updated_env, raw_kf = rewrap_keyfile_slot(envelope, master_key)
         self._save_envelope(vault_id, updated_env)
         self._clear_failed_attempts(vault_id)
 
+        now_ts = now_iso()
+        fp = str(updated_env["keyfileFingerprint"])
+        v["keyfileFingerprint"] = fp
+        v["keyfileCreatedAt"] = now_ts
+        self.store.upsert_vault(v)
+
+        if self._is_mounted(v["mountDir"]):
+            with self._lock:
+                self._session_keyfiles[vault_id] = raw_kf
+
+        keyfile_download = {
+            "filename": f"{v['slug']}-{fp.lower()}.anodokey",
+            "fingerprint": fp,
+            "content": encode_keyfile_download(v["name"], v["slug"], fp, raw_kf, now_ts),
+        }
         evt = self.store.add_event(
             "warning",
             "baul",
             actor,
             actor_role,
-            f"Contraseña restablecida con key file: {v['name']}",
+            f"Key file regenerado: {v['name']}",
+            f"Nueva huella: {fp}. El key file anterior quedó invalidado.",
+        )
+        self.on_event(evt)
+        self._notify_security(
+            v,
+            "Key file regenerado",
+            f"Se creó un nuevo key file (huella {fp}) por {actor}. El anterior quedó invalidado.",
+            actor,
+        )
+        return {
+            "vault": self._public_view(v),
+            "keyfileDownload": keyfile_download,
+            "message": f'Nuevo key file generado para "{v["name"]}". El archivo anterior ya no es válido.',
+        }
+
+    def reset_password(
+        self,
+        vault_id: str,
+        new_password: str,
+        actor: str,
+        actor_role: str,
+        *,
+        current_password: str | None = None,
+        keyfile_content: str | bytes | None = None,
+        require_open: bool = False,
+    ) -> dict[str, Any]:
+        v = self._find_owned(vault_id, actor)
+        if not v:
+            raise LookupError("Baúl cifrado no encontrado.")
+        if require_open and not self._is_mounted(v["mountDir"]):
+            raise ValueError("El baúl debe estar abierto para cambiar la contraseña desde este menú.")
+        self._check_rate_limit(vault_id)
+
+        envelope = self._load_envelope(vault_id)
+        if not envelope:
+            raise ValueError("Este baúl no usa clave maestra con doble ranura. Conviértelo primero.")
+        if len(new_password or "") < MIN_VAULT_PASSWORD_LEN:
+            raise ValueError(
+                f"La nueva contraseña debe tener al menos {MIN_VAULT_PASSWORD_LEN} caracteres."
+            )
+
+        has_kf = bool(keyfile_content and (str(keyfile_content).strip() if isinstance(keyfile_content, str) else keyfile_content))
+        has_pw = bool(current_password)
+        if not has_kf and not has_pw:
+            raise ValueError("Debes proporcionar la contraseña actual o tu key file de respaldo.")
+
+        method_label = "key file"
+        try:
+            if has_kf:
+                kf_bytes = decode_keyfile_upload(keyfile_content or "")
+                master_key = unwrap_with_keyfile(envelope, kf_bytes)
+                method_label = "key file de respaldo"
+            else:
+                master_key = unwrap_with_password(envelope, current_password or "")
+                method_label = "contraseña actual"
+        except ValueError as exc:
+            self._record_failed_attempt(vault_id)
+            if has_kf:
+                raise ValueError("El key file proporcionado no es válido para este baúl.") from exc
+            raise ValueError("La contraseña actual no es correcta.") from exc
+
+        updated_env = rewrap_password_slot(envelope, master_key, new_password)
+        self._save_envelope(vault_id, updated_env)
+        self._clear_failed_attempts(vault_id)
+
+        action_verb = "cambiada" if require_open else "restablecida"
+        evt = self.store.add_event(
+            "warning",
+            "baul",
+            actor,
+            actor_role,
+            f"Contraseña {action_verb} ({method_label}): {v['name']}",
             "La clave maestra y el key file de respaldo se conservan sin cambios.",
         )
         self.on_event(evt)
+        self._notify_security(
+            v,
+            f"Contraseña de baúl {action_verb}",
+            f"Método: {method_label}. Realizado por: {actor}.",
+            actor,
+        )
         return self._public_view(v)
+
+    def reset_password_with_keyfile(
+        self,
+        vault_id: str,
+        keyfile_content: str | bytes,
+        new_password: str,
+        actor: str,
+        actor_role: str,
+    ) -> dict[str, Any]:
+        return self.reset_password(
+            vault_id,
+            new_password,
+            actor,
+            actor_role,
+            keyfile_content=keyfile_content,
+        )
 
     # ---- Conversión de baúl legado EncFS al modelo seguro (gocryptfs o encfs-envelope) ----
     def convert_vault(
@@ -1071,6 +1258,8 @@ class VaultManager:
                 raise RuntimeError(
                     f"Cierra los archivos abiertos en el baúl antes de convertirlo ({err_u})."
                 )
+            with self._lock:
+                self._session_keyfiles.pop(vault_id, None)
 
         # Paso 1: copia de seguridad inmutable previa a la conversión
         self.create_backup(vault_id, reason="pre_convert", actor=actor, actor_role=actor_role)
@@ -1208,6 +1397,7 @@ class VaultManager:
         if not self._is_mounted(v["mountDir"]):
             with self._lock:
                 self._last_activity.pop(vault_id, None)
+                self._session_keyfiles.pop(vault_id, None)
             return self._public_view(v)
         ok, err = self._unmount_dir(v["mountDir"])
         if not ok:
@@ -1216,6 +1406,7 @@ class VaultManager:
             )
         with self._lock:
             self._last_activity.pop(vault_id, None)
+            self._session_keyfiles.pop(vault_id, None)
         v["lastClosedAt"] = now_iso()
         self.store.upsert_vault(v)
         if auto_reason:
@@ -1239,6 +1430,7 @@ class VaultManager:
             if not self._is_mounted(v["mountDir"]):
                 with self._lock:
                     self._last_activity.pop(v["id"], None)
+                    self._session_keyfiles.pop(v["id"], None)
                 continue
             auto_lock_min = _normalize_auto_lock_minutes(
                 v.get("autoLockMinutes"), DEFAULT_AUTO_LOCK_MINUTES
@@ -1262,6 +1454,7 @@ class VaultManager:
                 if ok:
                     with self._lock:
                         self._last_activity.pop(v["id"], None)
+                        self._session_keyfiles.pop(v["id"], None)
                     v["lastClosedAt"] = now_iso()
                     self.store.upsert_vault(v)
                     mins = max(1, int(limit_sec // 60))
@@ -1671,6 +1864,8 @@ class VaultManager:
             ok_u, err_u = self._unmount_dir(v["mountDir"])
             if not ok_u:
                 raise RuntimeError(f"Cierra el baúl antes de restaurarlo ({err_u}).")
+            with self._lock:
+                self._session_keyfiles.pop(vault_id, None)
 
         tmp_extract = Path(tempfile.mkdtemp(prefix="anodo-restore-"))
         stamp = str(int(time.time()))
@@ -1738,6 +1933,7 @@ class VaultManager:
             self._unmount_dir(v["mountDir"])
         with self._lock:
             self._last_activity.pop(vault_id, None)
+            self._session_keyfiles.pop(vault_id, None)
         self.store.delete_vault(vault_id)
         evt = self.store.add_event(
             "warning",

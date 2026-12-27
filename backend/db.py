@@ -309,6 +309,7 @@ def default_telegram() -> dict[str, Any]:
             "alertOnServiceEvent": True,
             "alertOnFastApiEvent": True,
             "alertOnAuthFailure": True,
+            "alertOnSshFailure": True,
             "alertOnPowerDisconnect": True,
             "batteryLowThresholdPercent": 20,
             "batteryCriticalThresholdPercent": 10,

@@ -186,6 +186,7 @@ class TelegramNotifier:
                     "alertOnServiceEvent",
                     "alertOnFastApiEvent",
                     "alertOnAuthFailure",
+                    "alertOnSshFailure",
                     "alertOnPowerDisconnect",
                     "autoShutdownOnCriticalBattery",
                     "alertOnHighTemperature",
@@ -519,7 +520,9 @@ class TelegramNotifier:
             return
         if kind == "fastapi" and not rules.get("alertOnFastApiEvent"):
             return
-        if kind == "auth" and not rules.get("alertOnAuthFailure"):
+        if kind == "auth" and not rules.get("alertOnAuthFailure", True):
+            return
+        if kind == "ssh" and not rules.get("alertOnSshFailure", True):
             return
         if kind == "power" and not rules.get("alertOnPowerDisconnect"):
             return
