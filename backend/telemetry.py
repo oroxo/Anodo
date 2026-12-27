@@ -421,6 +421,7 @@ class TelemetryCollector:
         self._battery_provider: Callable[[], dict[str, Any]] | None = None
         self._cpu_model = _read_cpu_model()
         self.encfs_path: str | None = None
+        self.gocryptfs_path: str | None = None
         self.fusermount_path: str | None = None
         self.capabilities: dict[str, Any] = {
             "pythonPath": sys.executable,
@@ -433,6 +434,7 @@ class TelemetryCollector:
             "shadowReadable": False,
             "osAuthReady": False,
             "encfsAvailable": False,
+            "gocryptfsAvailable": False,
             "fusermountAvailable": False,
             "upscAvailable": False,
             "apcaccessAvailable": False,
@@ -474,6 +476,7 @@ class TelemetryCollector:
         init_system, _init_bins = detect_init_system()
         service_mgr_ok = init_system in ("systemd", "sysvinit", "openrc")
         self.encfs_path = command_exists("encfs")
+        self.gocryptfs_path = command_exists("gocryptfs")
         self.fusermount_path = command_exists("fusermount3") or command_exists("fusermount")
 
         self.capabilities.update(
@@ -488,6 +491,7 @@ class TelemetryCollector:
                 "shadowReadable": shadow,
                 "osAuthReady": bool(pamtester or (libpam and shadow)),
                 "encfsAvailable": self.encfs_path is not None,
+                "gocryptfsAvailable": self.gocryptfs_path is not None,
                 "fusermountAvailable": self.fusermount_path is not None,
                 "upscAvailable": command_exists("upsc") is not None,
                 "apcaccessAvailable": command_exists("apcaccess") is not None,

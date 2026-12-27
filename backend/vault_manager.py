@@ -1,14 +1,43 @@
-"""Gestor de baúles cifrados EncFS con propiedad exclusiva por usuario."""
+"""Gestor de baúles cifrados (gocryptfs y EncFS) con clave maestra de doble ranura,
+recuperación mediante key file, cierre automático a los 10 minutos y copias semanales
+inmutables (últimas 3 copias, solo restauración).
+"""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import shutil
+import stat
 import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from .db import SQLiteStore, now_iso
 from .security import generate_id, is_valid_slug
+from .vault_crypto import (
+    MIN_VAULT_PASSWORD_LEN,
+    create_envelope,
+    decode_keyfile_upload,
+    encode_keyfile_download,
+    generate_master_key,
+    keyfile_fingerprint,
+    rewrap_password_slot,
+    unwrap_with_keyfile,
+    unwrap_with_password,
+)
+
+DEFAULT_AUTO_LOCK_MINUTES = 10
+WEEKLY_BACKUP_INTERVAL_SEC = 7 * 24 * 60 * 60
+MAX_VAULT_BACKUPS = 3
+MAX_FAILED_ATTEMPTS = 5
+LOCKOUT_SECONDS = 60
 
 
 class VaultOwnershipError(Exception):
@@ -38,6 +67,100 @@ _PROTECTED_SYSTEM_DIRS = {
 }
 
 
+def _parse_iso_epoch(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _dir_stats(root: Path, skip_names: set[str] | None = None) -> tuple[int, int]:
+    """Cuenta archivos regulares y bytes totales (excluyendo metadatos internos indicados)."""
+    count = 0
+    total_bytes = 0
+    skip = skip_names or set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = Path(dirpath).relative_to(root)
+        if str(rel_dir) == ".":
+            filenames = [fn for fn in filenames if fn not in skip]
+        for fn in filenames:
+            fp = Path(dirpath) / fn
+            try:
+                st = fp.lstat()
+                if stat.S_ISREG(st.st_mode):
+                    count += 1
+                    total_bytes += st.st_size
+            except OSError:
+                continue
+        _ = dirnames
+    return count, total_bytes
+
+
+def _copy_tree_preserving(src: Path, dst: Path, skip_root_files: set[str] | None = None) -> None:
+    skip = skip_root_files or set()
+    dst.mkdir(parents=True, exist_ok=True)
+    for dirpath, dirnames, filenames in os.walk(src):
+        rel = Path(dirpath).relative_to(src)
+        target_dir = dst / rel
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for d in dirnames:
+            src_d = Path(dirpath) / d
+            if src_d.is_symlink():
+                link_target = os.readlink(src_d)
+                tgt_link = target_dir / d
+                if tgt_link.exists() or tgt_link.is_symlink():
+                    tgt_link.unlink()
+                os.symlink(link_target, tgt_link)
+        for fn in filenames:
+            if str(rel) == "." and fn in skip:
+                continue
+            src_f = Path(dirpath) / fn
+            tgt_f = target_dir / fn
+            if src_f.is_symlink():
+                link_target = os.readlink(src_f)
+                if tgt_f.exists() or tgt_f.is_symlink():
+                    tgt_f.unlink()
+                os.symlink(link_target, tgt_f)
+            elif src_f.is_file():
+                shutil.copy2(src_f, tgt_f)
+
+
+def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
+    """Extrae un archivo tar.gz validando rutas contra path traversal y symlinks peligrosos."""
+    dest_resolved = dest_dir.resolve()
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            if member.isdev() or member.isfifo() or member.ischr() or member.isblk():
+                continue
+            rel = member.name.lstrip("/")
+            if member.name.startswith("/") or ".." in Path(rel).parts:
+                raise RuntimeError("La copia de seguridad contiene una ruta insegura.")
+            target = (dest_resolved / rel).resolve()
+            if target != dest_resolved and not str(target).startswith(str(dest_resolved) + os.sep):
+                raise RuntimeError("La copia de seguridad intenta escribir fuera del destino.")
+            if member.issym() or member.islnk():
+                link_target = member.linkname or ""
+                if os.path.isabs(link_target) or ".." in Path(link_target).parts:
+                    raise RuntimeError("La copia de seguridad contiene un enlace simbólico inseguro.")
+            tf.extract(member, path=dest_resolved)
+
+
 class VaultManager:
     def __init__(
         self,
@@ -45,18 +168,72 @@ class VaultManager:
         vault_base_dir: str | Path,
         file_browser_root: str | Path,
         on_event: Callable[[dict[str, Any]], None],
+        on_vault_opened: Callable[[dict[str, Any], str, str], None] | None = None,
     ) -> None:
         self.store = store
         self.vault_base_dir = Path(vault_base_dir).resolve()
         self.file_browser_root = Path(file_browser_root).resolve()
         self.on_event = on_event
+        self.on_vault_opened = on_vault_opened
         self.encfs_path: str | None = None
+        self.gocryptfs_path: str | None = None
         self.fusermount_path: str | None = None
-        self.vault_base_dir.mkdir(parents=True, exist_ok=True)
 
-    def set_capabilities(self, encfs_path: str | None, fusermount_path: str | None) -> None:
+        self.key_meta_dir = (self.store.state_dir / "vault_keys").resolve()
+        self.backups_root = (self.vault_base_dir / ".backups").resolve()
+
+        self.vault_base_dir.mkdir(parents=True, exist_ok=True)
+        self.key_meta_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.backups_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.key_meta_dir, 0o700)
+            os.chmod(self.backups_root, 0o700)
+        except OSError:
+            pass
+
+        self._lock = threading.RLock()
+        self._last_activity: dict[str, float] = {}
+        self._failed_attempts: dict[str, list[float]] = {}
+        self._backup_running: set[str] = set()
+
+    def set_capabilities(
+        self,
+        encfs_path: str | None,
+        fusermount_path: str | None,
+        gocryptfs_path: str | None = None,
+    ) -> None:
         self.encfs_path = encfs_path
         self.fusermount_path = fusermount_path
+        self.gocryptfs_path = gocryptfs_path
+
+    def set_open_notifier(self, cb: Callable[[dict[str, Any], str, str], None]) -> None:
+        self.on_vault_opened = cb
+
+    def _envelope_path(self, vault_id: str) -> Path:
+        return (self.key_meta_dir / f"{vault_id}.json").resolve()
+
+    def _load_envelope(self, vault_id: str) -> dict[str, Any] | None:
+        p = self._envelope_path(vault_id)
+        if not p.is_file():
+            return None
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def _save_envelope(self, vault_id: str, envelope: dict[str, Any]) -> None:
+        p = self._envelope_path(vault_id)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, p)
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
 
     def _is_mounted(self, mount_dir: str) -> bool:
         target = str(Path(mount_dir).resolve())
@@ -77,8 +254,13 @@ class VaultManager:
         return t == b or t.startswith(b + os.sep)
 
     def _is_protected_internal(self, abs_path: Path) -> bool:
+        resolved = abs_path.resolve()
+        if self._is_same_or_inside(resolved, self.backups_root):
+            return True
+        if self._is_same_or_inside(resolved, self.key_meta_dir):
+            return True
         try:
-            rel = abs_path.resolve().relative_to(self.file_browser_root)
+            rel = resolved.relative_to(self.file_browser_root)
         except ValueError:
             return False
         parts = rel.parts
@@ -105,8 +287,44 @@ class VaultManager:
     def _has_encfs_xml(self, cipher_dir: Path) -> bool:
         return (cipher_dir / ".encfs6.xml").exists() or (cipher_dir / "encfs6.xml").exists()
 
+    def _has_gocryptfs_conf(self, cipher_dir: Path) -> bool:
+        return (cipher_dir / "gocryptfs.conf").exists()
+
+    def _is_initialized(self, cipher_dir: Path, engine: str) -> bool:
+        if engine == "gocryptfs":
+            return self._has_gocryptfs_conf(cipher_dir)
+        return self._has_encfs_xml(cipher_dir)
+
+    def _check_rate_limit(self, vault_id: str) -> None:
+        now = time.time()
+        with self._lock:
+            attempts = [t for t in self._failed_attempts.get(vault_id, []) if now - t < LOCKOUT_SECONDS]
+            self._failed_attempts[vault_id] = attempts
+            if len(attempts) >= MAX_FAILED_ATTEMPTS:
+                wait_sec = max(1, int(LOCKOUT_SECONDS - (now - attempts[0])))
+                raise ValueError(
+                    f"Demasiados intentos fallidos. Espera {wait_sec}s antes de volver a intentar."
+                )
+
+    def _record_failed_attempt(self, vault_id: str) -> None:
+        now = time.time()
+        with self._lock:
+            attempts = [t for t in self._failed_attempts.get(vault_id, []) if now - t < LOCKOUT_SECONDS]
+            attempts.append(now)
+            self._failed_attempts[vault_id] = attempts
+
+    def _clear_failed_attempts(self, vault_id: str) -> None:
+        with self._lock:
+            self._failed_attempts.pop(vault_id, None)
+
     def is_path_forbidden_for_user(self, abs_path: Path, username: str) -> bool:
-        target = str(abs_path.resolve())
+        resolved = abs_path.resolve()
+        # Las copias de seguridad inmutables y los metadatos de llaves jamás se exponen en el explorador
+        if self._is_same_or_inside(resolved, self.backups_root):
+            return True
+        if self._is_same_or_inside(resolved, self.key_meta_dir):
+            return True
+        target = str(resolved)
         for v in self.store.list_vaults():
             if v["ownerUsername"] == username:
                 continue
@@ -116,21 +334,91 @@ class VaultManager:
                     return True
         return False
 
+    def touch_path(self, abs_path: Path, username: str) -> None:
+        """Actualiza la marca de actividad cuando el titular accede a archivos dentro de un baúl montado."""
+        resolved = abs_path.resolve()
+        now_mono = time.monotonic()
+        now_str = now_iso()
+        for v in self.store.list_vaults():
+            if v["ownerUsername"] != username:
+                continue
+            mount_path = Path(v["mountDir"]).resolve()
+            if self._is_same_or_inside(resolved, mount_path) and self._is_mounted(v["mountDir"]):
+                prev_iso = v.get("lastAccessedAt")
+                with self._lock:
+                    self._last_activity[v["id"]] = now_mono
+                prev_epoch = _parse_iso_epoch(prev_iso)
+                if prev_epoch is None or (time.time() - prev_epoch) >= 20:
+                    v["lastAccessedAt"] = now_str
+                    self.store.upsert_vault(v)
+
+    def _public_backup(self, b: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": b["id"],
+            "vaultId": b["vaultId"],
+            "engine": b["engine"],
+            "keyMode": b["keyMode"],
+            "keyfileFingerprint": b.get("keyfileFingerprint"),
+            "sizeBytes": b["sizeBytes"],
+            "sha256": b["sha256"],
+            "reason": b["reason"],
+            "createdAt": b["createdAt"],
+            "exists": Path(b["archivePath"]).is_file(),
+        }
+
     def _public_view(self, v: dict[str, Any]) -> dict[str, Any]:
         cipher = Path(v["cipherDir"])
         mount = Path(v["mountDir"])
+        engine = v.get("engine") or "encfs"
+        if self._has_gocryptfs_conf(cipher):
+            engine = "gocryptfs"
+        key_mode = v.get("keyMode") or "legacy"
+        has_env = self._envelope_path(v["id"]).is_file()
+        if has_env:
+            key_mode = "envelope"
+        auto_lock_min = max(1, int(v.get("autoLockMinutes") or DEFAULT_AUTO_LOCK_MINUTES))
+        mounted = self._is_mounted(v["mountDir"])
+        idle_remaining: int | None = None
+        if mounted:
+            with self._lock:
+                last_mono = self._last_activity.get(v["id"])
+            if last_mono is None:
+                # Si se montó antes de reiniciar el proceso, usar la última marca conocida
+                last_epoch = _parse_iso_epoch(v.get("lastAccessedAt") or v.get("lastOpenedAt"))
+                if last_epoch is not None:
+                    elapsed = max(0.0, time.time() - last_epoch)
+                else:
+                    elapsed = 0.0
+            else:
+                elapsed = max(0.0, time.monotonic() - last_mono)
+            idle_remaining = max(0, int(auto_lock_min * 60 - elapsed))
+
         rel_mount: str | None = None
         try:
             rel_mount = mount.resolve().relative_to(self.file_browser_root).as_posix()
         except ValueError:
             rel_mount = None
+
+        backups = self.store.list_vault_backups(v["id"])
+        has_encfs_xml = self._has_encfs_xml(cipher)
+        has_gocryptfs_conf = self._has_gocryptfs_conf(cipher)
+        initialized = has_gocryptfs_conf if engine == "gocryptfs" else has_encfs_xml
         return {
             **v,
+            "engine": engine,
+            "keyMode": key_mode,
+            "autoLockMinutes": auto_lock_min,
+            "idleSecondsRemaining": idle_remaining,
             "relativeMountPath": rel_mount,
-            "mounted": self._is_mounted(v["mountDir"]),
+            "mounted": mounted,
             "cipherExists": cipher.exists(),
             "mountExists": mount.exists(),
-            "hasEncfsXml": self._has_encfs_xml(cipher),
+            "hasEncfsXml": has_encfs_xml,
+            "hasGocryptfsConf": has_gocryptfs_conf,
+            "initialized": initialized,
+            "hasKeyfileRecovery": key_mode == "envelope" and has_env,
+            "backupCount": len(backups),
+            "lastBackupAt": backups[0]["createdAt"] if backups else v.get("lastBackupAt"),
         }
 
     def list_vaults(self, username: str) -> list[dict[str, Any]]:
@@ -150,13 +438,22 @@ class VaultManager:
                 return v
         return None
 
+    # ---- Motor de montaje (gocryptfs / encfs) ----
     def _run_encfs_mount(
-        self, cipher_dir: str, mount_dir: str, password: str, is_new: bool
+        self,
+        cipher_dir: str,
+        mount_dir: str,
+        password: str,
+        is_new: bool,
+        auto_lock_minutes: int = DEFAULT_AUTO_LOCK_MINUTES,
     ) -> tuple[bool, str]:
+        if not self.encfs_path:
+            return False, "encfs no está instalado en este equipo."
+        idle_flag = f"--idle={max(1, int(auto_lock_minutes))}"
         args = (
-            [self.encfs_path, "--standard", "--stdinpass", cipher_dir, mount_dir]
+            [self.encfs_path, "--standard", "--stdinpass", idle_flag, cipher_dir, mount_dir]
             if is_new
-            else [self.encfs_path, "--stdinpass", cipher_dir, mount_dir]
+            else [self.encfs_path, "--stdinpass", idle_flag, cipher_dir, mount_dir]
         )
         try:
             proc = subprocess.run(
@@ -166,7 +463,7 @@ class VaultManager:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=15,
+                timeout=20,
                 shell=False,
                 check=False,
             )
@@ -176,6 +473,93 @@ class VaultManager:
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             return False, str(exc)[:220]
 
+    def _run_gocryptfs_init(self, cipher_dir: str, master_key: str) -> tuple[bool, str]:
+        if not self.gocryptfs_path:
+            return False, "gocryptfs no está instalado en este equipo."
+        args = [self.gocryptfs_path, "-init", "-q", cipher_dir]
+        try:
+            proc = subprocess.run(
+                args,
+                input=f"{master_key}\n",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                shell=False,
+                check=False,
+            )
+            ok = proc.returncode == 0 and self._has_gocryptfs_conf(Path(cipher_dir))
+            err = (proc.stderr or proc.stdout or "").strip()[:220]
+            return ok, err
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            return False, str(exc)[:220]
+
+    def _run_gocryptfs_mount(
+        self,
+        cipher_dir: str,
+        mount_dir: str,
+        master_key: str,
+        auto_lock_minutes: int = DEFAULT_AUTO_LOCK_MINUTES,
+    ) -> tuple[bool, str]:
+        if not self.gocryptfs_path:
+            return False, "gocryptfs no está instalado en este equipo."
+        args = [
+            self.gocryptfs_path,
+            "-q",
+            "-idle",
+            f"{max(1, int(auto_lock_minutes))}m",
+            cipher_dir,
+            mount_dir,
+        ]
+        try:
+            proc = subprocess.run(
+                args,
+                input=f"{master_key}\n",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                shell=False,
+                check=False,
+            )
+            ok = proc.returncode == 0 and self._is_mounted(mount_dir)
+            err = (proc.stderr or proc.stdout or "").strip()[:220]
+            return ok, err
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            return False, str(exc)[:220]
+
+    def _unmount_dir(self, mount_dir: str) -> tuple[bool, str]:
+        if not self._is_mounted(mount_dir):
+            return True, ""
+        if not self.fusermount_path:
+            return False, "fusermount no está disponible en este equipo."
+        try:
+            proc = subprocess.run(
+                [self.fusermount_path, "-u", mount_dir],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=12,
+                shell=False,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, ""
+            return False, (proc.stderr or proc.stdout or "").strip()[:180]
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            return False, str(exc)[:180]
+
+    def _notify_opened(self, vault: dict[str, Any], method: str, actor: str) -> None:
+        if self.on_vault_opened:
+            try:
+                self.on_vault_opened(vault, method, actor)
+            except Exception:
+                pass
+
+    # ---- Registro / creación ----
     def register_vault(
         self, payload: dict[str, Any], actor: str, actor_role: str
     ) -> dict[str, Any]:
@@ -187,6 +571,7 @@ class VaultManager:
         raw_cipher = str(payload.get("cipherDir") or "").strip()
         raw_mount = str(payload.get("mountDir") or "").strip()
         passphrase = str(payload.get("passphrase") or payload.get("password") or "")
+        req_engine = str(payload.get("engine") or "").strip().lower()
 
         if not name or not is_valid_slug(slug):
             raise ValueError("Nombre o identificador (slug) de baúl inválido.")
@@ -215,70 +600,146 @@ class VaultManager:
                 "La carpeta cifrada y el punto de montaje deben ser carpetas separadas (no una dentro de la otra)."
             )
 
-        has_config = self._has_encfs_xml(cipher_dir)
+        has_encfs = self._has_encfs_xml(cipher_dir)
+        has_gc = self._has_gocryptfs_conf(cipher_dir)
+        vault_id = generate_id("vlt")
+        now_ts = now_iso()
+        keyfile_download: dict[str, str] | None = None
+        initialized_now = False
+        last_opened_at: str | None = None
+        key_mode = "legacy"
+        keyfile_fp: str | None = None
+        keyfile_created: str | None = None
+
         if mode == "existing":
             if not cipher_dir.is_dir():
                 raise ValueError("La carpeta cifrada seleccionada no existe en el servidor.")
+            if has_gc:
+                engine = "gocryptfs"
+            elif has_encfs:
+                engine = "encfs"
+            else:
+                engine = req_engine if req_engine in ("gocryptfs", "encfs") else (
+                    "gocryptfs" if self.gocryptfs_path else "encfs"
+                )
             if create_dirs:
                 mount_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            message = f'Baúl cifrado "{name}" vinculado correctamente ({engine}).'
         else:
-            if has_config:
+            if has_encfs or has_gc:
                 raise ValueError(
-                    'Esa carpeta ya contiene un baúl EncFS (.encfs6.xml). Usa la opción "Vincular existente".'
+                    'Esa carpeta ya contiene un baúl cifrado existente. Usa la opción "Vincular existente".'
                 )
-            if passphrase and len(passphrase) < 4:
-                raise ValueError("La contraseña inicial debe tener al menos 4 caracteres.")
+            if len(passphrase) < MIN_VAULT_PASSWORD_LEN:
+                raise ValueError(
+                    f"La contraseña del nuevo baúl debe tener al menos {MIN_VAULT_PASSWORD_LEN} caracteres."
+                )
+            if req_engine in ("gocryptfs", "encfs"):
+                engine = req_engine
+            else:
+                engine = "gocryptfs" if self.gocryptfs_path else "encfs"
+
             if create_dirs:
                 cipher_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
                 mount_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-        initialized_now = False
-        last_opened_at: str | None = None
-        message = (
-            f'Baúl cifrado "{name}" vinculado correctamente.'
-            if mode == "existing"
-            else f'Baúl cifrado "{name}" creado correctamente.'
-        )
+            master_key = generate_master_key()
+            envelope, raw_kf = create_envelope(master_key, passphrase)
+            key_mode = "envelope"
+            keyfile_fp = str(envelope["keyfileFingerprint"])
+            keyfile_created = now_ts
 
-        if mode == "create" and passphrase:
-            if not self.encfs_path:
-                message = (
-                    f'Baúl "{name}" registrado. Como encfs no está instalado aquí, '
-                    "se inicializará al abrirlo en tu servidor Linux."
-                )
-            else:
-                ok, err = self._run_encfs_mount(str(cipher_dir), str(mount_dir), passphrase, True)
+            if engine == "gocryptfs":
+                if not self.gocryptfs_path:
+                    raise RuntimeError(
+                        "gocryptfs no está instalado en este equipo. Instala gocryptfs o selecciona EncFS."
+                    )
+                ok, err = self._run_gocryptfs_init(str(cipher_dir), master_key)
                 if not ok:
                     raise RuntimeError(
-                        f"No se pudo inicializar encfs: {err}"
+                        f"No se pudo inicializar gocryptfs: {err}"
                         if err
-                        else "No se pudo inicializar el baúl cifrado con encfs (verifica FUSE)."
+                        else "No se pudo inicializar el baúl con gocryptfs."
                     )
-                initialized_now = True
-                last_opened_at = now_iso()
-                message = f'Baúl cifrado "{name}" creado, inicializado y abierto correctamente.'
+                self._save_envelope(vault_id, envelope)
+                ok_m, err_m = self._run_gocryptfs_mount(
+                    str(cipher_dir), str(mount_dir), master_key, DEFAULT_AUTO_LOCK_MINUTES
+                )
+                if ok_m:
+                    initialized_now = True
+                    last_opened_at = now_ts
+                    with self._lock:
+                        self._last_activity[vault_id] = time.monotonic()
+                    message = (
+                        f'Baúl "{name}" creado con gocryptfs y doble ranura. '
+                        "Descarga y guarda tu archivo key file de respaldo."
+                    )
+                else:
+                    initialized_now = True
+                    message = (
+                        f'Baúl "{name}" inicializado con gocryptfs. '
+                        f"Descarga tu key file. ({err_m or 'listo para abrir'})"
+                    )
+            else:
+                self._save_envelope(vault_id, envelope)
+                if not self.encfs_path:
+                    message = (
+                        f'Baúl "{name}" creado con clave maestra y key file. '
+                        "Como encfs no está instalado aquí, podrás inicializarlo en tu servidor Linux."
+                    )
+                else:
+                    ok, err = self._run_encfs_mount(
+                        str(cipher_dir), str(mount_dir), master_key, True, DEFAULT_AUTO_LOCK_MINUTES
+                    )
+                    if not ok:
+                        try:
+                            self._envelope_path(vault_id).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise RuntimeError(
+                            f"No se pudo inicializar encfs: {err}"
+                            if err
+                            else "No se pudo inicializar el baúl cifrado con encfs (verifica FUSE)."
+                        )
+                    initialized_now = True
+                    last_opened_at = now_ts
+                    with self._lock:
+                        self._last_activity[vault_id] = time.monotonic()
+                    message = (
+                        f'Baúl "{name}" creado con EncFS y clave maestra de doble ranura. '
+                        "Descarga y guarda tu key file de respaldo."
+                    )
+
+            keyfile_download = {
+                "filename": f"{slug}-{keyfile_fp.lower()}.anodokey",
+                "fingerprint": keyfile_fp,
+                "content": encode_keyfile_download(name, slug, keyfile_fp, raw_kf, now_ts),
+            }
 
         rec = {
-            "id": generate_id("vlt"),
+            "id": vault_id,
             "name": name,
             "slug": slug,
             "description": description,
             "ownerUsername": actor,
             "cipherDir": str(cipher_dir),
             "mountDir": str(mount_dir),
+            "engine": engine,
+            "keyMode": key_mode,
+            "keyfileFingerprint": keyfile_fp,
+            "keyfileCreatedAt": keyfile_created,
+            "autoLockMinutes": DEFAULT_AUTO_LOCK_MINUTES,
+            "lastAccessedAt": last_opened_at,
+            "lastBackupAt": None,
             "lastOpenedAt": last_opened_at,
             "lastClosedAt": None,
-            "createdAt": now_iso(),
+            "createdAt": now_ts,
         }
         self.store.upsert_vault(rec)
         action_label = (
-            f"Baúl cifrado vinculado: {name}"
+            f"Baúl cifrado vinculado ({engine}): {name}"
             if mode == "existing"
-            else (
-                f"Baúl cifrado creado e inicializado: {name}"
-                if initialized_now
-                else f"Baúl cifrado registrado: {name}"
-            )
+            else f"Baúl cifrado creado ({engine} · {key_mode}): {name}"
         )
         evt = self.store.add_event(
             "info",
@@ -286,81 +747,650 @@ class VaultManager:
             actor,
             actor_role,
             action_label,
-            f"Propietario exclusivo: {actor}.",
+            f"Propietario: {actor}. Cierre automático: {DEFAULT_AUTO_LOCK_MINUTES} min.",
         )
         self.on_event(evt)
         return {
             "vault": self._public_view(rec),
             "initializedNow": initialized_now,
+            "keyfileDownload": keyfile_download,
             "message": message,
         }
 
+    # ---- Apertura (contraseña o key file) ----
     def open_vault(
-        self, vault_id: str, password: str, actor: str, actor_role: str
+        self,
+        vault_id: str,
+        password: str,
+        actor: str,
+        actor_role: str,
+        keyfile_content: str | bytes | None = None,
     ) -> dict[str, Any]:
         v = self._find_owned(vault_id, actor)
         if not v:
             raise LookupError("Baúl cifrado no encontrado.")
-        if not self.encfs_path:
+        self._check_rate_limit(vault_id)
+
+        cipher_dir = Path(v["cipherDir"])
+        mount_dir = Path(v["mountDir"])
+        engine = "gocryptfs" if self._has_gocryptfs_conf(cipher_dir) else (v.get("engine") or "encfs")
+        if engine == "gocryptfs" and not self.gocryptfs_path:
+            raise RuntimeError("gocryptfs no está instalado en este equipo.")
+        if engine == "encfs" and not self.encfs_path:
             raise RuntimeError("encfs no está instalado en este equipo.")
-        if not password:
-            raise ValueError("Debes introducir la contraseña del baúl cifrado.")
+
         if self._is_mounted(v["mountDir"]):
+            with self._lock:
+                self._last_activity[vault_id] = time.monotonic()
             return self._public_view(v)
 
-        Path(v["cipherDir"]).mkdir(parents=True, exist_ok=True, mode=0o700)
-        Path(v["mountDir"]).mkdir(parents=True, exist_ok=True, mode=0o700)
-        is_new = not self._has_encfs_xml(Path(v["cipherDir"]))
-        ok, err = self._run_encfs_mount(v["cipherDir"], v["mountDir"], password, is_new)
+        envelope = self._load_envelope(vault_id)
+        unlock_method = "contraseña"
+        if envelope:
+            try:
+                if keyfile_content:
+                    kf_bytes = decode_keyfile_upload(keyfile_content)
+                    mount_secret = unwrap_with_keyfile(envelope, kf_bytes)
+                    unlock_method = "key file de respaldo"
+                else:
+                    if not password:
+                        raise ValueError("Debes introducir la contraseña o subir tu key file.")
+                    mount_secret = unwrap_with_password(envelope, password)
+            except ValueError as exc:
+                self._record_failed_attempt(vault_id)
+                evt = self.store.add_event(
+                    "warning",
+                    "baul",
+                    actor,
+                    actor_role,
+                    f"Intento fallido al abrir baúl: {v['name']}",
+                    f"Motivo: {exc}",
+                )
+                self.on_event(evt)
+                raise ValueError("Credencial incorrecta. Verifica tu contraseña o key file.") from exc
+        else:
+            if keyfile_content:
+                raise ValueError(
+                    "Este baúl heredado (EncFS legado) aún no tiene key file. Conviértelo al modelo seguro."
+                )
+            if not password:
+                raise ValueError("Debes introducir la contraseña del baúl cifrado.")
+            mount_secret = password
+
+        cipher_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        mount_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        auto_lock_min = max(1, int(v.get("autoLockMinutes") or DEFAULT_AUTO_LOCK_MINUTES))
+
+        if engine == "gocryptfs":
+            if not self._has_gocryptfs_conf(cipher_dir):
+                ok_i, err_i = self._run_gocryptfs_init(str(cipher_dir), mount_secret)
+                if not ok_i:
+                    raise RuntimeError(f"Error inicializando gocryptfs: {err_i}")
+            ok, err = self._run_gocryptfs_mount(str(cipher_dir), str(mount_dir), mount_secret, auto_lock_min)
+        else:
+            is_new = not self._has_encfs_xml(cipher_dir)
+            ok, err = self._run_encfs_mount(str(cipher_dir), str(mount_dir), mount_secret, is_new, auto_lock_min)
+
         if not ok:
+            self._record_failed_attempt(vault_id)
             raise RuntimeError(
-                f"Error de encfs: {err}"
+                f"Error de {engine}: {err}"
                 if err
-                else "No se pudo abrir el baúl cifrado. Verifica la contraseña o FUSE."
+                else f"No se pudo abrir el baúl cifrado con {engine}. Verifica la credencial o FUSE."
             )
-        v["lastOpenedAt"] = now_iso()
+
+        self._clear_failed_attempts(vault_id)
+        now_ts = now_iso()
+        v["engine"] = engine
+        v["lastOpenedAt"] = now_ts
+        v["lastAccessedAt"] = now_ts
         self.store.upsert_vault(v)
+        with self._lock:
+            self._last_activity[vault_id] = time.monotonic()
+
+        evt = self.store.add_event(
+            "info",
+            "baul",
+            actor,
+            actor_role,
+            f"Baúl cifrado abierto ({engine}): {v['name']}",
+            f"Método: {unlock_method}. Cierre automático: {auto_lock_min} min.",
+        )
+        self.on_event(evt)
+        self._notify_opened(v, unlock_method, actor)
         return self._public_view(v)
 
-    def close_vault(self, vault_id: str, actor: str, actor_role: str) -> dict[str, Any]:
+    # ---- Recuperación / cambio de contraseña con key file ----
+    def reset_password_with_keyfile(
+        self,
+        vault_id: str,
+        keyfile_content: str | bytes,
+        new_password: str,
+        actor: str,
+        actor_role: str,
+    ) -> dict[str, Any]:
+        v = self._find_owned(vault_id, actor)
+        if not v:
+            raise LookupError("Baúl cifrado no encontrado.")
+        self._check_rate_limit(vault_id)
+
+        envelope = self._load_envelope(vault_id)
+        if not envelope:
+            raise ValueError("Este baúl no usa clave maestra con key file de respaldo.")
+        if len(new_password or "") < MIN_VAULT_PASSWORD_LEN:
+            raise ValueError(
+                f"La nueva contraseña debe tener al menos {MIN_VAULT_PASSWORD_LEN} caracteres."
+            )
+
+        try:
+            kf_bytes = decode_keyfile_upload(keyfile_content)
+            master_key = unwrap_with_keyfile(envelope, kf_bytes)
+        except ValueError as exc:
+            self._record_failed_attempt(vault_id)
+            raise ValueError("El key file proporcionado no es válido para este baúl.") from exc
+
+        updated_env = rewrap_password_slot(envelope, master_key, new_password)
+        self._save_envelope(vault_id, updated_env)
+        self._clear_failed_attempts(vault_id)
+
+        evt = self.store.add_event(
+            "warning",
+            "baul",
+            actor,
+            actor_role,
+            f"Contraseña restablecida con key file: {v['name']}",
+            "La clave maestra y el key file de respaldo se conservan sin cambios.",
+        )
+        self.on_event(evt)
+        return self._public_view(v)
+
+    # ---- Conversión de baúl legado EncFS al modelo seguro (gocryptfs o encfs-envelope) ----
+    def convert_vault(
+        self,
+        vault_id: str,
+        current_password: str,
+        new_password: str,
+        target_engine: str,
+        actor: str,
+        actor_role: str,
+    ) -> dict[str, Any]:
+        v = self._find_owned(vault_id, actor)
+        if not v:
+            raise LookupError("Baúl cifrado no encontrado.")
+        self._check_rate_limit(vault_id)
+
+        if len(new_password or "") < MIN_VAULT_PASSWORD_LEN:
+            raise ValueError(
+                f"La nueva contraseña debe tener al menos {MIN_VAULT_PASSWORD_LEN} caracteres."
+            )
+
+        cipher_dir = Path(v["cipherDir"]).resolve()
+        mount_dir = Path(v["mountDir"]).resolve()
+        if not cipher_dir.is_dir():
+            raise ValueError("La carpeta cifrada del baúl no existe en disco.")
+
+        desired = (target_engine or "").strip().lower()
+        if desired not in ("gocryptfs", "encfs"):
+            desired = "gocryptfs" if self.gocryptfs_path else "encfs"
+
+        if desired == "gocryptfs" and not self.gocryptfs_path:
+            raise RuntimeError(
+                "gocryptfs no está instalado en este equipo. Instala gocryptfs o elige convertir a EncFS con doble ranura."
+            )
+        if not self.encfs_path:
+            raise RuntimeError("encfs no está instalado en este equipo para leer el baúl origen.")
+        if not self.fusermount_path:
+            raise RuntimeError("fusermount no está disponible en este equipo.")
+
+        # Si ya tiene envolvente y usa gocryptfs, no es necesario reconvertir
+        if self._has_gocryptfs_conf(cipher_dir) and self._envelope_path(vault_id).is_file():
+            raise ValueError("Este baúl ya utiliza el modelo seguro (gocryptfs + key file).")
+
+        # Desmontar primero si estaba abierto para hacer una copia de seguridad consistente
+        if self._is_mounted(str(mount_dir)):
+            ok_u, err_u = self._unmount_dir(str(mount_dir))
+            if not ok_u:
+                raise RuntimeError(
+                    f"Cierra los archivos abiertos en el baúl antes de convertirlo ({err_u})."
+                )
+
+        # Paso 1: copia de seguridad inmutable previa a la conversión
+        self.create_backup(vault_id, reason="pre_convert", actor=actor, actor_role=actor_role)
+
+        # Paso 2: obtener secreto para leer el origen
+        existing_env = self._load_envelope(vault_id)
+        if existing_env:
+            try:
+                src_secret = unwrap_with_password(existing_env, current_password)
+            except ValueError as exc:
+                self._record_failed_attempt(vault_id)
+                raise ValueError("La contraseña actual no es correcta.") from exc
+        else:
+            if not current_password:
+                raise ValueError("Debes indicar la contraseña actual del baúl EncFS.")
+            src_secret = current_password
+
+        src_engine = "gocryptfs" if self._has_gocryptfs_conf(cipher_dir) else "encfs"
+        new_master_key = generate_master_key()
+        new_envelope, raw_kf = create_envelope(new_master_key, new_password)
+        keyfile_fp = str(new_envelope["keyfileFingerprint"])
+        now_ts = now_iso()
+
+        stamp = str(int(time.time()))
+        staging_cipher = cipher_dir.parent / f"{cipher_dir.name}.converting-{stamp}"
+        src_tmp_mount = Path(tempfile.mkdtemp(prefix="anodo-src-"))
+        dst_tmp_mount = Path(tempfile.mkdtemp(prefix="anodo-dst-"))
+        legacy_backup_dir = cipher_dir.parent / f"{cipher_dir.name}.legacy-{stamp}"
+
+        try:
+            staging_cipher.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+            # Montar baúl origen temporalmente
+            if src_engine == "gocryptfs":
+                ok_src, err_src = self._run_gocryptfs_mount(str(cipher_dir), str(src_tmp_mount), src_secret, 10)
+            else:
+                ok_src, err_src = self._run_encfs_mount(str(cipher_dir), str(src_tmp_mount), src_secret, False, 10)
+            if not ok_src:
+                self._record_failed_attempt(vault_id)
+                raise RuntimeError(
+                    f"No se pudo abrir el baúl origen con la contraseña actual: {err_src}"
+                )
+
+            # Inicializar y montar destino con la nueva clave maestra
+            if desired == "gocryptfs":
+                ok_init, err_init = self._run_gocryptfs_init(str(staging_cipher), new_master_key)
+                if not ok_init:
+                    raise RuntimeError(f"Error inicializando gocryptfs: {err_init}")
+                ok_dst, err_dst = self._run_gocryptfs_mount(str(staging_cipher), str(dst_tmp_mount), new_master_key, 10)
+            else:
+                ok_dst, err_dst = self._run_encfs_mount(str(staging_cipher), str(dst_tmp_mount), new_master_key, True, 10)
+            if not ok_dst:
+                raise RuntimeError(f"Error montando el nuevo baúl cifrado: {err_dst}")
+
+            # Copiar todos los archivos descifrados y verificar integridad (cantidad y bytes)
+            src_count, src_bytes = _dir_stats(src_tmp_mount)
+            _copy_tree_preserving(src_tmp_mount, dst_tmp_mount)
+            dst_count, dst_bytes = _dir_stats(dst_tmp_mount)
+            if src_count != dst_count or src_bytes != dst_bytes:
+                raise RuntimeError(
+                    f"La verificación de archivos no coincidió (origen: {src_count} / {src_bytes}B, "
+                    f"destino: {dst_count} / {dst_bytes}B). Se canceló la conversión sin tocar tus datos."
+                )
+
+            # Desmontar ambos antes del intercambio atómico
+            self._unmount_dir(str(dst_tmp_mount))
+            self._unmount_dir(str(src_tmp_mount))
+
+            # Intercambio seguro: conservar la carpeta original en .legacy-<ts> como red adicional
+            os.rename(cipher_dir, legacy_backup_dir)
+            try:
+                os.rename(staging_cipher, cipher_dir)
+            except OSError:
+                os.rename(legacy_backup_dir, cipher_dir)
+                raise
+
+            self._save_envelope(vault_id, new_envelope)
+            self._clear_failed_attempts(vault_id)
+
+            v["engine"] = desired
+            v["keyMode"] = "envelope"
+            v["keyfileFingerprint"] = keyfile_fp
+            v["keyfileCreatedAt"] = now_ts
+            v["autoLockMinutes"] = max(1, int(v.get("autoLockMinutes") or DEFAULT_AUTO_LOCK_MINUTES))
+            v["lastClosedAt"] = now_ts
+            self.store.upsert_vault(v)
+
+            keyfile_download = {
+                "filename": f"{v['slug']}-{keyfile_fp.lower()}.anodokey",
+                "fingerprint": keyfile_fp,
+                "content": encode_keyfile_download(v["name"], v["slug"], keyfile_fp, raw_kf, now_ts),
+            }
+            evt = self.store.add_event(
+                "info",
+                "baul",
+                actor,
+                actor_role,
+                f"Baúl convertido a {desired} + key file: {v['name']}",
+                f"Archivos verificados: {dst_count} ({dst_bytes} bytes). Copia previa inmutable creada.",
+            )
+            self.on_event(evt)
+            return {
+                "vault": self._public_view(v),
+                "keyfileDownload": keyfile_download,
+                "verifiedFiles": dst_count,
+                "verifiedBytes": dst_bytes,
+                "message": (
+                    f'Baúl "{v["name"]}" convertido a {desired} con doble ranura '
+                    f"({dst_count} archivos verificados). Descarga y guarda tu key file."
+                ),
+            }
+        except Exception:
+            self._unmount_dir(str(dst_tmp_mount))
+            self._unmount_dir(str(src_tmp_mount))
+            if staging_cipher.exists():
+                shutil.rmtree(staging_cipher, ignore_errors=True)
+            raise
+        finally:
+            self._unmount_dir(str(dst_tmp_mount))
+            self._unmount_dir(str(src_tmp_mount))
+            shutil.rmtree(src_tmp_mount, ignore_errors=True)
+            shutil.rmtree(dst_tmp_mount, ignore_errors=True)
+
+    # ---- Cierre manual y automático (10 min de inactividad) ----
+    def close_vault(
+        self,
+        vault_id: str,
+        actor: str,
+        actor_role: str,
+        auto_reason: str | None = None,
+    ) -> dict[str, Any]:
         v = self._find_owned(vault_id, actor)
         if not v:
             raise LookupError("Baúl cifrado no encontrado.")
         if not self._is_mounted(v["mountDir"]):
+            with self._lock:
+                self._last_activity.pop(vault_id, None)
             return self._public_view(v)
-        if not self.fusermount_path:
-            raise RuntimeError("fusermount no está disponible en este equipo.")
-        try:
-            proc = subprocess.run(
-                [self.fusermount_path, "-u", v["mountDir"]],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                shell=False,
-                check=False,
+        ok, err = self._unmount_dir(v["mountDir"])
+        if not ok:
+            raise RuntimeError(
+                f"No se pudo desmontar el baúl cifrado ({err or '¿hay archivos en uso?'})."
             )
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            raise RuntimeError(f"Error desmontando el baúl: {str(exc)[:160]}")
-        if proc.returncode != 0:
-            raise RuntimeError("No se pudo desmontar el baúl cifrado (¿hay archivos en uso?).")
+        with self._lock:
+            self._last_activity.pop(vault_id, None)
         v["lastClosedAt"] = now_iso()
         self.store.upsert_vault(v)
+        if auto_reason:
+            evt = self.store.add_event(
+                "info",
+                "baul",
+                actor,
+                actor_role,
+                f"Baúl cerrado automáticamente: {v['name']}",
+                auto_reason,
+            )
+            self.on_event(evt)
         return self._public_view(v)
 
+    def enforce_idle_locks(self) -> list[str]:
+        """Cierra cualquier baúl montado que supere los 10 minutos sin acceso a sus archivos."""
+        closed: list[str] = []
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        for v in self.store.list_vaults():
+            if not self._is_mounted(v["mountDir"]):
+                with self._lock:
+                    self._last_activity.pop(v["id"], None)
+                continue
+            limit_sec = max(1, int(v.get("autoLockMinutes") or DEFAULT_AUTO_LOCK_MINUTES)) * 60
+            with self._lock:
+                last_mono = self._last_activity.get(v["id"])
+            if last_mono is not None:
+                idle_sec = now_mono - last_mono
+            else:
+                last_epoch = _parse_iso_epoch(v.get("lastAccessedAt") or v.get("lastOpenedAt"))
+                if last_epoch is None:
+                    with self._lock:
+                        self._last_activity[v["id"]] = now_mono
+                    continue
+                idle_sec = now_wall - last_epoch
+            if idle_sec >= limit_sec:
+                ok, _ = self._unmount_dir(v["mountDir"])
+                if ok:
+                    with self._lock:
+                        self._last_activity.pop(v["id"], None)
+                    v["lastClosedAt"] = now_iso()
+                    self.store.upsert_vault(v)
+                    mins = max(1, int(limit_sec // 60))
+                    evt = self.store.add_event(
+                        "info",
+                        "baul",
+                        v["ownerUsername"],
+                        "Sistema",
+                        f"Baúl cerrado por inactividad ({mins} min): {v['name']}",
+                        "No se registró acceso a los archivos del baúl durante el periodo límite.",
+                    )
+                    self.on_event(evt)
+                    closed.append(v["id"])
+        return closed
+
+    # ---- Copias de seguridad semanales inmutables (últimas 3, solo restaurar) ----
+    def list_backups(self, vault_id: str, username: str) -> list[dict[str, Any]]:
+        v = self._find_owned(vault_id, username)
+        if not v:
+            raise LookupError("Baúl cifrado no encontrado.")
+        return [self._public_backup(b) for b in self.store.list_vault_backups(vault_id)]
+
+    def _prune_old_backups(self, vault_id: str) -> None:
+        all_rows = self.store.list_vault_backups(vault_id)
+        if len(all_rows) <= MAX_VAULT_BACKUPS:
+            return
+        for old in all_rows[MAX_VAULT_BACKUPS:]:
+            archive_path = Path(old["archivePath"])
+            bdir = archive_path.parent
+            try:
+                if archive_path.exists():
+                    os.chmod(archive_path, 0o600)
+                    archive_path.unlink(missing_ok=True)
+                if bdir.is_dir() and self._is_same_or_inside(bdir, self.backups_root):
+                    for child in bdir.iterdir():
+                        try:
+                            os.chmod(child, 0o600)
+                        except OSError:
+                            pass
+                    shutil.rmtree(bdir, ignore_errors=True)
+            except OSError:
+                pass
+            self.store.delete_vault_backup_row(old["id"])
+
+    def create_backup(
+        self,
+        vault_id: str,
+        reason: str = "manual",
+        actor: str | None = None,
+        actor_role: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if vault_id in self._backup_running:
+                raise RuntimeError("Ya hay una copia de seguridad en curso para este baúl.")
+            self._backup_running.add(vault_id)
+        try:
+            target_vault = None
+            for v in self.store.list_vaults():
+                if v["id"] == vault_id:
+                    target_vault = v
+                    break
+            if not target_vault:
+                raise LookupError("Baúl cifrado no encontrado.")
+            if actor and target_vault["ownerUsername"] != actor:
+                raise VaultOwnershipError("Acceso denegado: este baúl cifrado pertenece a otro usuario.")
+
+            cipher_dir = Path(target_vault["cipherDir"]).resolve()
+            if not cipher_dir.is_dir():
+                raise ValueError("La carpeta cifrada del baúl no existe.")
+
+            backup_id = generate_id("vbk")
+            created_at = now_iso()
+            backup_dir = (self.backups_root / vault_id / backup_id).resolve()
+            backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            archive_path = backup_dir / "backup.tar.gz"
+
+            engine = "gocryptfs" if self._has_gocryptfs_conf(cipher_dir) else (target_vault.get("engine") or "encfs")
+            env_path = self._envelope_path(vault_id)
+            key_mode = "envelope" if env_path.is_file() else (target_vault.get("keyMode") or "legacy")
+
+            meta = {
+                "backupId": backup_id,
+                "vaultId": vault_id,
+                "slug": target_vault["slug"],
+                "engine": engine,
+                "keyMode": key_mode,
+                "keyfileFingerprint": target_vault.get("keyfileFingerprint"),
+                "reason": reason,
+                "createdAt": created_at,
+            }
+            meta_file = backup_dir / "meta.json"
+            meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+            with tarfile.open(archive_path, "w:gz") as tf:
+                # Se respalda únicamente contenido cifrado + envolvente cifrada (nunca texto plano)
+                tf.add(cipher_dir, arcname="cipher")
+                if env_path.is_file():
+                    tf.add(env_path, arcname="envelope.json")
+                tf.add(meta_file, arcname="meta.json")
+
+            size_bytes = archive_path.stat().st_size
+            digest = _sha256_file(archive_path)
+            # Marcar solo lectura para reforzar inmutabilidad
+            try:
+                os.chmod(archive_path, 0o400)
+                os.chmod(meta_file, 0o400)
+            except OSError:
+                pass
+
+            rec = {
+                "id": backup_id,
+                "vaultId": vault_id,
+                "ownerUsername": target_vault["ownerUsername"],
+                "engine": engine,
+                "keyMode": key_mode,
+                "keyfileFingerprint": target_vault.get("keyfileFingerprint"),
+                "archivePath": str(archive_path),
+                "sizeBytes": size_bytes,
+                "sha256": digest,
+                "reason": reason,
+                "createdAt": created_at,
+            }
+            self.store.add_vault_backup(rec)
+            target_vault["lastBackupAt"] = created_at
+            self.store.upsert_vault(target_vault)
+            self._prune_old_backups(vault_id)
+
+            evt = self.store.add_event(
+                "info",
+                "baul",
+                actor or target_vault["ownerUsername"],
+                actor_role or "Sistema",
+                f"Copia de seguridad inmutable creada ({reason}): {target_vault['name']}",
+                f"Tamaño: {size_bytes} bytes · SHA-256: {digest[:16]}… (retención máxima: {MAX_VAULT_BACKUPS}).",
+            )
+            self.on_event(evt)
+            return self._public_backup(rec)
+        finally:
+            with self._lock:
+                self._backup_running.discard(vault_id)
+
+    def run_scheduled_backups(self) -> int:
+        """Ejecuta copias semanales automáticas para cada baúl cuya última copia tenga >= 7 días."""
+        created = 0
+        now_ts = time.time()
+        for v in self.store.list_vaults():
+            cipher_dir = Path(v["cipherDir"])
+            if not cipher_dir.is_dir():
+                continue
+            if not (self._has_encfs_xml(cipher_dir) or self._has_gocryptfs_conf(cipher_dir)):
+                continue
+            backups = self.store.list_vault_backups(v["id"])
+            last_epoch = _parse_iso_epoch(backups[0]["createdAt"]) if backups else None
+            if last_epoch is None or (now_ts - last_epoch) >= WEEKLY_BACKUP_INTERVAL_SEC:
+                try:
+                    self.create_backup(v["id"], reason="weekly")
+                    created += 1
+                except Exception:
+                    continue
+        return created
+
+    def restore_backup(
+        self, vault_id: str, backup_id: str, actor: str, actor_role: str
+    ) -> dict[str, Any]:
+        v = self._find_owned(vault_id, actor)
+        if not v:
+            raise LookupError("Baúl cifrado no encontrado.")
+        b = self.store.get_vault_backup(backup_id)
+        if not b or b["vaultId"] != vault_id or b["ownerUsername"] != actor:
+            raise LookupError("Copia de seguridad no encontrada.")
+
+        archive_path = Path(b["archivePath"]).resolve()
+        if not archive_path.is_file() or not self._is_same_or_inside(archive_path, self.backups_root):
+            raise RuntimeError("El archivo de copia de seguridad no está disponible en disco.")
+
+        # Verificar integridad SHA-256 antes de tocar los datos activos
+        actual_sha = _sha256_file(archive_path)
+        if actual_sha != b["sha256"]:
+            raise RuntimeError("Error de integridad: el checksum SHA-256 de la copia no coincide.")
+
+        cipher_dir = Path(v["cipherDir"]).resolve()
+        if self._is_mounted(v["mountDir"]):
+            ok_u, err_u = self._unmount_dir(v["mountDir"])
+            if not ok_u:
+                raise RuntimeError(f"Cierra el baúl antes de restaurarlo ({err_u}).")
+
+        tmp_extract = Path(tempfile.mkdtemp(prefix="anodo-restore-"))
+        stamp = str(int(time.time()))
+        rollback_dir = cipher_dir.parent / f"{cipher_dir.name}.pre-restore-{stamp}"
+        try:
+            _safe_extract_tar(archive_path, tmp_extract)
+            extracted_cipher = tmp_extract / "cipher"
+            if not extracted_cipher.is_dir():
+                raise RuntimeError("La copia de seguridad está dañada (falta carpeta 'cipher').")
+
+            cipher_dir.parent.mkdir(parents=True, exist_ok=True)
+            had_old = cipher_dir.exists()
+            if had_old:
+                os.rename(cipher_dir, rollback_dir)
+            try:
+                shutil.move(str(extracted_cipher), str(cipher_dir))
+                try:
+                    os.chmod(cipher_dir, 0o700)
+                except OSError:
+                    pass
+            except OSError:
+                if had_old and rollback_dir.exists() and not cipher_dir.exists():
+                    os.rename(rollback_dir, cipher_dir)
+                raise
+
+            extracted_env = tmp_extract / "envelope.json"
+            if extracted_env.is_file():
+                try:
+                    env_data = json.loads(extracted_env.read_text(encoding="utf-8"))
+                    self._save_envelope(vault_id, env_data)
+                    v["keyMode"] = "envelope"
+                    v["keyfileFingerprint"] = env_data.get("keyfileFingerprint")
+                except ValueError:
+                    pass
+            elif b["keyMode"] == "legacy":
+                v["keyMode"] = "legacy"
+                v["keyfileFingerprint"] = None
+
+            if rollback_dir.exists():
+                shutil.rmtree(rollback_dir, ignore_errors=True)
+
+            v["engine"] = b["engine"]
+            v["lastClosedAt"] = now_iso()
+            self.store.upsert_vault(v)
+
+            evt = self.store.add_event(
+                "warning",
+                "baul",
+                actor,
+                actor_role,
+                f"Baúl restaurado desde copia inmutable: {v['name']}",
+                f"Copia restaurada: {b['id']} ({b['createdAt']}). SHA-256 verificado.",
+            )
+            self.on_event(evt)
+            return self._public_view(v)
+        finally:
+            shutil.rmtree(tmp_extract, ignore_errors=True)
+
+    # ---- Eliminar registro (NO borra datos cifrados ni copias inmutables) ----
     def delete_vault(self, vault_id: str, actor: str, actor_role: str) -> bool:
         v = self._find_owned(vault_id, actor)
         if not v:
             return False
-        if self._is_mounted(v["mountDir"]) and self.fusermount_path:
-            subprocess.run(
-                [self.fusermount_path, "-u", v["mountDir"]],
-                capture_output=True,
-                timeout=10,
-                shell=False,
-                check=False,
-            )
+        if self._is_mounted(v["mountDir"]):
+            self._unmount_dir(v["mountDir"])
+        with self._lock:
+            self._last_activity.pop(vault_id, None)
         self.store.delete_vault(vault_id)
         evt = self.store.add_event(
             "warning",
@@ -368,7 +1398,7 @@ class VaultManager:
             actor,
             actor_role,
             f"Registro de baúl eliminado: {v['name']}",
-            "Los datos cifrados en disco no fueron borrados.",
+            "Los datos cifrados y las copias de seguridad inmutables se conservan en disco.",
         )
         self.on_event(evt)
         return True

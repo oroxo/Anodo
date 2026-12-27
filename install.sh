@@ -1727,6 +1727,7 @@ if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -y
   apt-get install -y git curl ca-certificates python3 python3-venv python3-pip pamtester libpam0g encfs fuse3
+  apt-get install -y gocryptfs 2>/dev/null || echo "Nota: gocryptfs no está disponible en los repositorios; podrás seguir usando EncFS."
   if [[ "${NODE_ARCH_SUPPORTED}" == "true" ]]; then
     if [[ "$(node_major_version)" -lt 20 ]]; then
       echo "==> Instalando Node.js 22 LTS (${HOST_ARCH})..."
@@ -1742,6 +1743,7 @@ if command -v apt-get >/dev/null 2>&1; then
 elif command -v dnf >/dev/null 2>&1; then
   dnf install -y git curl ca-certificates python3 python3-pip pamtester pam fuse3
   dnf install -y encfs 2>/dev/null || echo "Nota: instala encfs desde EPEL/RPM Fusion si deseas usar Baúl cifrado."
+  dnf install -y gocryptfs 2>/dev/null || echo "Nota: instala gocryptfs desde EPEL si deseas usar el motor cifrado recomendado."
   if [[ "${NODE_ARCH_SUPPORTED}" == "true" ]]; then
     if [[ "$(node_major_version)" -lt 20 ]]; then
       echo "==> Instalando Node.js 22 LTS (${HOST_ARCH})..."

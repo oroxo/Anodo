@@ -518,6 +518,44 @@ class TelegramNotifier:
             return
         self.send_message(f"Ánodo — {title}\n{detail}", cooldown_key=cooldown_key)
 
+    def send_to_user(self, username: str, text: str) -> dict[str, Any]:
+        """Envía una notificación directa por Telegram al titular de una cuenta si tiene @usuario vinculado."""
+        _, token, _ = self._effective_credentials()
+        if not token:
+            return {"ok": False, "detail": "Token de Telegram no configurado."}
+
+        admin = self.store.find_admin(username)
+        if not admin:
+            return {"ok": False, "detail": "Usuario no encontrado."}
+        tg_user = normalize_telegram_username(str(admin.get("telegramUsername") or ""))
+        if not tg_user:
+            return {"ok": False, "detail": f"{username} no tiene @usuario de Telegram configurado."}
+
+        cfg = self.store.get_telegram()
+        linked_map = cfg.get("linkedChatIds") if isinstance(cfg.get("linkedChatIds"), dict) else {}
+        chat_id = str(linked_map.get(tg_user) or "")
+        if not chat_id:
+            self._sync_pending_links(token)
+            cfg = self.store.get_telegram()
+            linked_map = cfg.get("linkedChatIds") if isinstance(cfg.get("linkedChatIds"), dict) else {}
+            chat_id = str(linked_map.get(tg_user) or "")
+        if not chat_id:
+            return {"ok": False, "detail": f"@{tg_user} aún no ha iniciado el bot con /start."}
+
+        try:
+            res = self._tg_request(
+                token,
+                "sendMessage",
+                {"chat_id": chat_id, "text": text[:3900], "disable_web_page_preview": True},
+                timeout=8,
+            )
+            if res.get("ok"):
+                return {"ok": True, "detail": f"Notificación enviada a @{tg_user}."}
+            return {"ok": False, "detail": self._describe_tg_error(res)}
+        except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError) as exc:
+            reason = getattr(exc, "reason", None)
+            return {"ok": False, "detail": str(reason or exc or type(exc).__name__)}
+
     def evaluate_telemetry(self, snapshot: dict[str, Any]) -> None:
         enabled, token, _ = self._effective_credentials()
         if not enabled or not token or not self._get_authorized_recipients():

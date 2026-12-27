@@ -16,6 +16,7 @@ import {
   FolderPlus,
   Home,
   Image as ImageIcon,
+  KeyRound,
   LayoutGrid,
   List,
   Lock,
@@ -119,6 +120,9 @@ export function FilesView({
   const [vaults, setVaults] = useState<EncryptedVault[]>([]);
   const [unlockVault, setUnlockVault] = useState<EncryptedVault | null>(null);
   const [vaultPassphrase, setVaultPassphrase] = useState('');
+  const [vaultUnlockMethod, setVaultUnlockMethod] = useState<'password' | 'keyfile'>('password');
+  const [vaultKeyfileContent, setVaultKeyfileContent] = useState('');
+  const [vaultKeyfileName, setVaultKeyfileName] = useState('');
   const [vaultBusyId, setVaultBusyId] = useState<string | null>(null);
 
   // Unified viewer (text/code editor, image, video)
@@ -694,9 +698,33 @@ export function FilesView({
     }
   }
 
+  async function handleReadVaultKeyfile(file: File | null) {
+    if (!file) return;
+    if (file.size > 16 * 1024) {
+      onNotify(dict.vaults.keyfileRequired, 'error');
+      return;
+    }
+    const text = await file.text();
+    setVaultKeyfileContent(text);
+    setVaultKeyfileName(file.name);
+  }
+
+  function resetVaultUnlockState() {
+    setUnlockVault(null);
+    setVaultPassphrase('');
+    setVaultUnlockMethod('password');
+    setVaultKeyfileContent('');
+    setVaultKeyfileName('');
+  }
+
   async function handleOpenVault(e: React.FormEvent) {
     e.preventDefault();
     if (!unlockVault) return;
+    const useKeyfile = unlockVault.hasKeyfileRecovery && vaultUnlockMethod === 'keyfile';
+    if (useKeyfile && !vaultKeyfileContent.trim()) {
+      onNotify(dict.vaults.keyfileRequired, 'error');
+      return;
+    }
     setVaultBusyId(`open:${unlockVault.id}`);
     try {
       const res = await apiFetch<{ message: string; vaults: EncryptedVault[] }>(
@@ -704,16 +732,21 @@ export function FilesView({
         {
           method: 'POST',
           token,
-          body: { passphrase: vaultPassphrase },
+          body: useKeyfile
+            ? { keyfileContent: vaultKeyfileContent }
+            : { passphrase: vaultPassphrase },
         }
       );
       setVaults(res.vaults);
-      setVaultPassphrase('');
-      setUnlockVault(null);
+      resetVaultUnlockState();
       onNotify(res.message, 'info');
       await loadDir(currentPath);
     } catch (err) {
       setVaultPassphrase('');
+      if (useKeyfile) {
+        setVaultKeyfileContent('');
+        setVaultKeyfileName('');
+      }
       onNotify(err instanceof Error ? err.message : dict.files.errOpenVault, 'error');
     } finally {
       setVaultBusyId(null);
@@ -973,6 +1006,9 @@ export function FilesView({
                     onClick={() => {
                       setUnlockVault(vault);
                       setVaultPassphrase('');
+                      setVaultUnlockMethod('password');
+                      setVaultKeyfileContent('');
+                      setVaultKeyfileName('');
                     }}
                     className="ml-1 px-2.5 py-1 rounded-md bg-[#14B8A6]/15 text-[#5EEAD4] hover:bg-[#14B8A6]/25 transition-colors whitespace-nowrap"
                   >
@@ -996,39 +1032,90 @@ export function FilesView({
           {unlockVault && (
             <form
               onSubmit={handleOpenVault}
-              className="pt-3 border-t border-slate-800/70 flex flex-wrap items-center gap-2.5"
+              className="pt-3 border-t border-slate-800/70 flex flex-col gap-2.5"
             >
-              <span className="text-xs text-[#CBD5E1] whitespace-nowrap">
-                {dict.files.unlockVaultPrefix} <strong className="text-white">{unlockVault.name}</strong>:
-              </span>
-              <input
-                type="password"
-                required
-                autoFocus
-                value={vaultPassphrase}
-                onChange={(e) => setVaultPassphrase(e.target.value)}
-                placeholder={dict.files.passphrasePlaceholder}
-                className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] px-3 py-1.5 text-xs rounded-lg bg-[#070A0F] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
-              />
-              <button
-                type="submit"
-                disabled={vaultBusyId === `open:${unlockVault.id}`}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60 whitespace-nowrap"
-              >
-                <LockOpen className="w-3.5 h-3.5" />
-                {vaultBusyId === `open:${unlockVault.id}` ? dict.files.unlocking : dict.files.unlockBtn}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setUnlockVault(null);
-                  setVaultPassphrase('');
-                }}
-                className="p-1.5 text-[#8A96A8] hover:text-white"
-                aria-label={dict.files.cancelUnlock}
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-[#CBD5E1] whitespace-nowrap">
+                  {dict.files.unlockVaultPrefix} <strong className="text-white">{unlockVault.name}</strong>:
+                </span>
+                {unlockVault.hasKeyfileRecovery && (
+                  <div className="flex items-center gap-1 bg-[#070A0F] border border-slate-800/80 rounded-lg p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setVaultUnlockMethod('password')}
+                      className={`px-2 py-1 rounded-md transition-colors whitespace-nowrap ${
+                        vaultUnlockMethod === 'password'
+                          ? 'bg-[#14B8A6]/20 text-[#5EEAD4]'
+                          : 'text-[#8A96A8] hover:text-white'
+                      }`}
+                    >
+                      {dict.vaults.unlockMethodPassword}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVaultUnlockMethod('keyfile')}
+                      className={`flex items-center gap-1 px-2 py-1 rounded-md transition-colors whitespace-nowrap ${
+                        vaultUnlockMethod === 'keyfile'
+                          ? 'bg-[#14B8A6]/20 text-[#5EEAD4]'
+                          : 'text-[#8A96A8] hover:text-white'
+                      }`}
+                    >
+                      <KeyRound className="w-3 h-3" />
+                      {dict.vaults.unlockMethodKeyfile}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                {unlockVault.hasKeyfileRecovery && vaultUnlockMethod === 'keyfile' ? (
+                  <label className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px] flex items-center gap-2 px-3 py-1.5 text-xs rounded-lg bg-[#070A0F] border border-dashed border-slate-700/80 text-[#CBD5E1] hover:border-[#14B8A6]/60 cursor-pointer">
+                    <Upload className="w-3.5 h-3.5 text-[#5EEAD4] shrink-0" />
+                    <span className="truncate">
+                      {vaultKeyfileName
+                        ? fmt(dict.vaults.keyfileLoaded, { name: vaultKeyfileName })
+                        : dict.vaults.keyfileUploadLabel}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".anodokey,.json,.key,.txt"
+                      className="sr-only"
+                      onChange={(e) => void handleReadVaultKeyfile(e.target.files?.[0] || null)}
+                    />
+                  </label>
+                ) : (
+                  <input
+                    type="password"
+                    required
+                    autoFocus
+                    value={vaultPassphrase}
+                    onChange={(e) => setVaultPassphrase(e.target.value)}
+                    placeholder={dict.files.passphrasePlaceholder}
+                    className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] px-3 py-1.5 text-xs rounded-lg bg-[#070A0F] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+                  />
+                )}
+                <button
+                  type="submit"
+                  disabled={
+                    vaultBusyId === `open:${unlockVault.id}` ||
+                    (unlockVault.hasKeyfileRecovery &&
+                      vaultUnlockMethod === 'keyfile' &&
+                      !vaultKeyfileContent.trim())
+                  }
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60 whitespace-nowrap"
+                >
+                  <LockOpen className="w-3.5 h-3.5" />
+                  {vaultBusyId === `open:${unlockVault.id}` ? dict.files.unlocking : dict.files.unlockBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={resetVaultUnlockState}
+                  className="p-1.5 text-[#8A96A8] hover:text-white"
+                  aria-label={dict.files.cancelUnlock}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </form>
           )}
         </div>

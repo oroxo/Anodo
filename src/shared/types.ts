@@ -383,6 +383,28 @@ export interface FilePreviewResponse {
   editable: boolean;
 }
 
+export type VaultEngine = 'gocryptfs' | 'encfs';
+export type VaultKeyMode = 'envelope' | 'legacy';
+
+export interface VaultBackup {
+  id: string;
+  vaultId: string;
+  engine: VaultEngine;
+  keyMode: VaultKeyMode;
+  keyfileFingerprint: string | null;
+  sizeBytes: number;
+  sha256: string;
+  reason: 'weekly' | 'manual' | 'pre_convert' | string;
+  createdAt: string;
+  exists: boolean;
+}
+
+export interface KeyfileDownload {
+  filename: string;
+  fingerprint: string;
+  content: string;
+}
+
 export interface EncryptedVault {
   id: string;
   name: string;
@@ -391,6 +413,18 @@ export interface EncryptedVault {
   ownerUsername: string;
   cipherDir: string;
   mountDir: string;
+  engine: VaultEngine;
+  keyMode: VaultKeyMode;
+  keyfileFingerprint: string | null;
+  keyfileCreatedAt: string | null;
+  autoLockMinutes: number;
+  idleSecondsRemaining: number | null;
+  lastAccessedAt: string | null;
+  lastBackupAt: string | null;
+  backupCount: number;
+  hasKeyfileRecovery: boolean;
+  hasGocryptfsConf: boolean;
+  initialized: boolean;
   relativeMountPath: string | null;
   mounted: boolean;
   cipherExists: boolean;
@@ -412,6 +446,7 @@ export interface SystemCapabilities {
   shadowReadable: boolean;
   osAuthReady: boolean;
   encfsAvailable: boolean;
+  gocryptfsAvailable?: boolean;
   fusermountAvailable: boolean;
   upscAvailable: boolean;
   apcaccessAvailable: boolean;

@@ -1,24 +1,39 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ArchiveRestore,
+  Clock,
+  Download,
   FolderOpen,
   FolderPlus,
   FolderSearch,
+  KeyRound,
   Link2,
   Lock,
   LockOpen,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
-import type { EncryptedVault, UserFilePrefs } from '../shared/types.ts';
+import type {
+  EncryptedVault,
+  KeyfileDownload,
+  UserFilePrefs,
+  VaultBackup,
+  VaultEngine,
+} from '../shared/types.ts';
 import { apiFetch } from '../lib/api.ts';
-import { formatDateTime } from '../lib/format.ts';
+import { formatBytes, formatDateTime } from '../lib/format.ts';
 import { useI18n } from '../i18n/I18nContext.tsx';
 import { FolderPickerModal } from './FolderPickerModal.tsx';
 
 type VaultCreateMode = 'create' | 'existing';
+type UnlockMethod = 'password' | 'keyfile' | 'reset';
+
+const MIN_PW_LEN = 10;
 
 function slugifyVaultName(raw: string): string {
   return raw
@@ -54,6 +69,25 @@ function formatShortPath(fullPath: string): string {
   return `…/${parts.slice(-2).join('/')}`;
 }
 
+function formatCountdown(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
+function triggerKeyfileDownload(kf: KeyfileDownload) {
+  const blob = new Blob([kf.content], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = kf.filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 interface VaultsViewProps {
   token: string;
   canManage: boolean;
@@ -77,11 +111,13 @@ export function VaultsView({
   const [vaults, setVaults] = useState<EncryptedVault[]>([]);
   const [baseDir, setBaseDir] = useState('');
   const [encfsAvailable, setEncfsAvailable] = useState(false);
+  const [gocryptfsAvailable, setGocryptfsAvailable] = useState(false);
   const [fusermountAvailable, setFusermountAvailable] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const [showCreate, setShowCreate] = useState(false);
   const [mode, setMode] = useState<VaultCreateMode>('create');
+  const [engine, setEngine] = useState<VaultEngine>('gocryptfs');
   const [name, setName] = useState('');
   const [slug, setSlug] = useState('');
   const [slugTouched, setSlugTouched] = useState(false);
@@ -94,7 +130,25 @@ export function VaultsView({
   const [pickerTarget, setPickerTarget] = useState<null | 'cipher' | 'mount'>(null);
 
   const [unlockTarget, setUnlockTarget] = useState<EncryptedVault | null>(null);
+  const [unlockMethod, setUnlockMethod] = useState<UnlockMethod>('password');
   const [passphrase, setPassphrase] = useState('');
+  const [keyfileContent, setKeyfileContent] = useState('');
+  const [keyfileName, setKeyfileName] = useState('');
+  const [resetNewPw, setResetNewPw] = useState('');
+  const [resetConfirmPw, setResetConfirmPw] = useState('');
+
+  const [convertTarget, setConvertTarget] = useState<EncryptedVault | null>(null);
+  const [convertCurrentPw, setConvertCurrentPw] = useState('');
+  const [convertNewPw, setConvertNewPw] = useState('');
+  const [convertConfirmPw, setConvertConfirmPw] = useState('');
+  const [convertEngine, setConvertEngine] = useState<VaultEngine>('gocryptfs');
+
+  const [backupTarget, setBackupTarget] = useState<EncryptedVault | null>(null);
+  const [backups, setBackups] = useState<VaultBackup[]>([]);
+  const [backupsLoading, setBackupsLoading] = useState(false);
+  const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
+
+  const [generatedKeyfile, setGeneratedKeyfile] = useState<KeyfileDownload | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   async function loadVaults() {
@@ -103,12 +157,16 @@ export function VaultsView({
         vaults: EncryptedVault[];
         baseDir: string;
         encfsAvailable: boolean;
+        gocryptfsAvailable?: boolean;
         fusermountAvailable: boolean;
       }>('/api/vaults', { token });
       setVaults(res.vaults);
       setBaseDir(res.baseDir);
       setEncfsAvailable(res.encfsAvailable);
+      const gcAvail = Boolean(res.gocryptfsAvailable);
+      setGocryptfsAvailable(gcAvail);
       setFusermountAvailable(res.fusermountAvailable);
+      setEngine((prev) => (prev === 'gocryptfs' && !gcAvail && res.encfsAvailable ? 'encfs' : prev));
     } catch (err) {
       onNotify(err instanceof Error ? err.message : dict.vaults.errLoad, 'error');
     } finally {
@@ -118,6 +176,10 @@ export function VaultsView({
 
   useEffect(() => {
     void loadVaults();
+    const timer = window.setInterval(() => {
+      void loadVaults();
+    }, 30000);
+    return () => window.clearInterval(timer);
   }, [token]);
 
   function resetCreateForm() {
@@ -131,6 +193,27 @@ export function VaultsView({
     setConfirmPassphrase('');
     setCipherHasXml(null);
     setPickerTarget(null);
+  }
+
+  function resetUnlockForm() {
+    setUnlockTarget(null);
+    setUnlockMethod('password');
+    setPassphrase('');
+    setKeyfileContent('');
+    setKeyfileName('');
+    setResetNewPw('');
+    setResetConfirmPw('');
+  }
+
+  async function handleReadKeyfile(file: File | null) {
+    if (!file) return;
+    if (file.size > 16 * 1024) {
+      onNotify('Key file too large (max 16 KB).', 'error');
+      return;
+    }
+    const text = await file.text();
+    setKeyfileContent(text);
+    setKeyfileName(file.name);
   }
 
   function handlePickerSelect(selectedPath: string, info: { hasEncfsXml: boolean }) {
@@ -198,8 +281,8 @@ export function VaultsView({
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
-    if (mode === 'create' && (initPassphrase || confirmPassphrase)) {
-      if (initPassphrase.length < 4) {
+    if (mode === 'create') {
+      if (initPassphrase.length < MIN_PW_LEN) {
         onNotify(dict.vaults.passphraseTooShort, 'error');
         return;
       }
@@ -210,7 +293,11 @@ export function VaultsView({
     }
     setBusyId('create');
     try {
-      const res = await apiFetch<{ vaults: EncryptedVault[]; message?: string }>('/api/vaults', {
+      const res = await apiFetch<{
+        vaults: EncryptedVault[];
+        keyfileDownload?: KeyfileDownload | null;
+        message?: string;
+      }>('/api/vaults', {
         method: 'POST',
         token,
         body: {
@@ -218,15 +305,19 @@ export function VaultsView({
           slug,
           description,
           mode,
+          engine: mode === 'create' ? engine : undefined,
           cipherDir: cipherDir.trim() || undefined,
           mountDir: mountDir.trim() || undefined,
-          passphrase: mode === 'create' && initPassphrase ? initPassphrase : undefined,
+          passphrase: mode === 'create' ? initPassphrase : undefined,
           createDirs: true,
         },
       });
       setVaults(res.vaults);
       resetCreateForm();
       setShowCreate(false);
+      if (res.keyfileDownload) {
+        setGeneratedKeyfile(res.keyfileDownload);
+      }
       onNotify(res.message || dict.vaults.createdToast, 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : dict.vaults.errCreate, 'error');
@@ -240,20 +331,158 @@ export function VaultsView({
     if (!unlockTarget) return;
     setBusyId(`open:${unlockTarget.id}`);
     try {
+      if (unlockMethod === 'reset') {
+        if (!keyfileContent.trim()) {
+          onNotify(dict.vaults.keyfileRequired, 'error');
+          setBusyId(null);
+          return;
+        }
+        if (resetNewPw.length < MIN_PW_LEN) {
+          onNotify(dict.vaults.passphraseTooShort, 'error');
+          setBusyId(null);
+          return;
+        }
+        if (resetNewPw !== resetConfirmPw) {
+          onNotify(dict.vaults.passphraseMismatch, 'error');
+          setBusyId(null);
+          return;
+        }
+        const res = await apiFetch<{ message: string; vaults: EncryptedVault[] }>(
+          `/api/vaults/${unlockTarget.id}/reset-password`,
+          {
+            method: 'POST',
+            token,
+            body: { keyfileContent, newPassword: resetNewPw },
+          }
+        );
+        setVaults(res.vaults);
+        resetUnlockForm();
+        onNotify(res.message || dict.vaults.resetPasswordSuccess, 'info');
+        return;
+      }
+
+      if (unlockMethod === 'keyfile' && !keyfileContent.trim()) {
+        onNotify(dict.vaults.keyfileRequired, 'error');
+        setBusyId(null);
+        return;
+      }
+
       const res = await apiFetch<{ message: string; vaults: EncryptedVault[] }>(
         `/api/vaults/${unlockTarget.id}/open`,
         {
           method: 'POST',
           token,
-          body: { passphrase },
+          body:
+            unlockMethod === 'keyfile'
+              ? { keyfileContent }
+              : { passphrase },
         }
       );
       setVaults(res.vaults);
-      setPassphrase('');
-      setUnlockTarget(null);
+      resetUnlockForm();
       onNotify(res.message, 'info');
     } catch (err) {
       setPassphrase('');
+      onNotify(err instanceof Error ? err.message : dict.vaults.errOpen, 'error');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleConvert(e: React.FormEvent) {
+    e.preventDefault();
+    if (!convertTarget) return;
+    if (convertNewPw.length < MIN_PW_LEN) {
+      onNotify(dict.vaults.passphraseTooShort, 'error');
+      return;
+    }
+    if (convertNewPw !== convertConfirmPw) {
+      onNotify(dict.vaults.passphraseMismatch, 'error');
+      return;
+    }
+    setBusyId(`convert:${convertTarget.id}`);
+    try {
+      const res = await apiFetch<{
+        message: string;
+        vaults: EncryptedVault[];
+        keyfileDownload?: KeyfileDownload | null;
+      }>(`/api/vaults/${convertTarget.id}/convert`, {
+        method: 'POST',
+        token,
+        body: {
+          currentPassword: convertCurrentPw,
+          newPassword: convertNewPw,
+          targetEngine: convertEngine,
+        },
+      });
+      setVaults(res.vaults);
+      setConvertTarget(null);
+      setConvertCurrentPw('');
+      setConvertNewPw('');
+      setConvertConfirmPw('');
+      if (res.keyfileDownload) {
+        setGeneratedKeyfile(res.keyfileDownload);
+      }
+      onNotify(res.message, 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : dict.vaults.errOpen, 'error');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function openBackupsPanel(vault: EncryptedVault) {
+    setBackupTarget(vault);
+    setConfirmRestoreId(null);
+    setBackupsLoading(true);
+    try {
+      const res = await apiFetch<{ backups: VaultBackup[] }>(
+        `/api/vaults/${vault.id}/backups`,
+        { token }
+      );
+      setBackups(res.backups);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : dict.vaults.errLoad, 'error');
+    } finally {
+      setBackupsLoading(false);
+    }
+  }
+
+  async function handleCreateBackup() {
+    if (!backupTarget) return;
+    setBusyId(`backup:${backupTarget.id}`);
+    try {
+      const res = await apiFetch<{ backups: VaultBackup[]; vaults: EncryptedVault[] }>(
+        `/api/vaults/${backupTarget.id}/backups`,
+        { method: 'POST', token }
+      );
+      setBackups(res.backups);
+      setVaults(res.vaults);
+      onNotify(dict.vaults.backupCreatedToast, 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : dict.vaults.errCreate, 'error');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleRestoreBackup(backupId: string) {
+    if (!backupTarget) return;
+    setBusyId(`restore:${backupId}`);
+    try {
+      const res = await apiFetch<{
+        message: string;
+        backups: VaultBackup[];
+        vaults: EncryptedVault[];
+      }>(`/api/vaults/${backupTarget.id}/backups/${backupId}/restore`, {
+        method: 'POST',
+        token,
+      });
+      setBackups(res.backups);
+      setVaults(res.vaults);
+      setConfirmRestoreId(null);
+      onNotify(res.message || dict.vaults.restoreSuccessToast, 'info');
+    } catch (err) {
       onNotify(err instanceof Error ? err.message : dict.vaults.errOpen, 'error');
     } finally {
       setBusyId(null);
@@ -284,12 +513,21 @@ export function VaultsView({
         token,
       });
       setVaults(res.vaults);
+      if (backupTarget?.id === vault.id) {
+        setBackupTarget(null);
+      }
       onNotify(fmt(dict.vaults.deletedToast, { name: vault.name }), 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : dict.vaults.errDelete, 'error');
     } finally {
       setBusyId(null);
     }
+  }
+
+  function backupReasonLabel(reason: string): string {
+    if (reason === 'manual') return dict.vaults.backupReasonManual;
+    if (reason === 'pre_convert') return dict.vaults.backupReasonPreConvert;
+    return dict.vaults.backupReasonWeekly;
   }
 
   return (
@@ -323,6 +561,13 @@ export function VaultsView({
       {/* Host capabilities summary */}
       <div className="surface-card rounded-xl px-5 py-3.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#8A96A8]">
         <span>
+          gocryptfs:{' '}
+          <strong className={gocryptfsAvailable ? 'text-[#5EEAD4]' : 'text-[#94A3B8]'}>
+            {gocryptfsAvailable ? dict.common.available : dict.common.notInstalled}
+          </strong>
+        </span>
+        <span aria-hidden="true">·</span>
+        <span>
           encfs:{' '}
           <strong className={encfsAvailable ? 'text-[#5EEAD4]' : 'text-[#FBBF24]'}>
             {encfsAvailable ? dict.common.available : dict.common.notInstalled}
@@ -341,15 +586,59 @@ export function VaultsView({
         </span>
       </div>
 
-      {!encfsAvailable && (
+      {!encfsAvailable && !gocryptfsAvailable && (
         <div className="surface-card rounded-xl px-5 py-3.5 text-xs text-[#94A3B8] leading-relaxed">
           <span className="text-[#FBBF24] font-medium">{dict.vaults.missingDepTitle}</span>{' '}
-          {dict.vaults.missingDepBody1} <span className="font-mono text-white">encfs</span>.{' '}
+          {dict.vaults.missingDepBody1}{' '}
+          <span className="font-mono text-white">gocryptfs / encfs</span>.{' '}
           {dict.vaults.missingDepBody2}{' '}
           <span className="font-mono text-white">sudo bash install.sh</span>{' '}
           {dict.vaults.missingDepBody3}{' '}
+          <span className="font-mono text-white">gocryptfs</span>,{' '}
           <span className="font-mono text-white">encfs</span> {dict.vaults.missingDepBody4}{' '}
           <span className="font-mono text-white">fuse3</span> {dict.vaults.missingDepBody5}
+        </div>
+      )}
+
+      {/* One-time Key File download banner */}
+      {generatedKeyfile && (
+        <div className="surface-card rounded-xl p-6 border border-[#14B8A6]/50 bg-[#071A19]/70 space-y-4">
+          <div className="flex items-start justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <KeyRound className="w-5 h-5 text-[#5EEAD4] shrink-0 mt-0.5" />
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  {dict.vaults.keyfileDownloadTitle}
+                </h3>
+                <p className="text-xs text-[#CBD5E1] mt-1 leading-relaxed">
+                  {dict.vaults.keyfileDownloadWarning}
+                </p>
+                <p className="text-xs text-[#8A96A8] mt-2 font-mono">
+                  {dict.vaults.keyfileFingerprintLabel}:{' '}
+                  <span className="text-[#5EEAD4]">{generatedKeyfile.fingerprint}</span>
+                  {' · '}
+                  {generatedKeyfile.filename}
+                </p>
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => triggerKeyfileDownload(generatedKeyfile)}
+              className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {dict.vaults.downloadKeyfileBtn}
+            </button>
+            <button
+              type="button"
+              onClick={() => setGeneratedKeyfile(null)}
+              className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-700/80 text-[#CBD5E1] hover:text-white transition-colors"
+            >
+              {dict.vaults.keyfileSavedAck}
+            </button>
+          </div>
         </div>
       )}
 
@@ -519,7 +808,38 @@ export function VaultsView({
           )}
 
           {mode === 'create' && (
-            <div className="pt-3 border-t border-slate-800/70 space-y-3">
+            <div className="pt-3 border-t border-slate-800/70 space-y-4">
+              <div>
+                <label className="block text-xs text-[#8A96A8] mb-1.5">
+                  {dict.vaults.engineLabel}
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={!gocryptfsAvailable}
+                    onClick={() => setEngine('gocryptfs')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                      engine === 'gocryptfs'
+                        ? 'border-[#14B8A6] bg-[#14B8A6]/15 text-[#5EEAD4]'
+                        : 'border-slate-700/70 text-[#8A96A8] hover:text-white disabled:opacity-40'
+                    }`}
+                  >
+                    {dict.vaults.engineGocryptfs}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEngine('encfs')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                      engine === 'encfs'
+                        ? 'border-[#14B8A6] bg-[#14B8A6]/15 text-[#5EEAD4]'
+                        : 'border-slate-700/70 text-[#8A96A8] hover:text-white'
+                    }`}
+                  >
+                    {dict.vaults.engineEncfs}
+                  </button>
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs text-[#8A96A8] mb-1.5">
@@ -527,6 +847,8 @@ export function VaultsView({
                   </label>
                   <input
                     type="password"
+                    required
+                    minLength={MIN_PW_LEN}
                     autoComplete="new-password"
                     value={initPassphrase}
                     onChange={(e) => setInitPassphrase(e.target.value)}
@@ -540,6 +862,8 @@ export function VaultsView({
                   </label>
                   <input
                     type="password"
+                    required
+                    minLength={MIN_PW_LEN}
                     autoComplete="new-password"
                     value={confirmPassphrase}
                     onChange={(e) => setConfirmPassphrase(e.target.value)}
@@ -578,51 +902,351 @@ export function VaultsView({
         </form>
       )}
 
+      {/* Unlock / Keyfile / Reset Password panel */}
       {unlockTarget && (
         <form onSubmit={handleUnlock} className="surface-card rounded-xl p-6 space-y-4 border-[#14B8A6]/40">
-          <div className="flex items-center justify-between">
+          <div className="flex items-start justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-white">
-                {fmt(dict.vaults.unlockTitle, { name: unlockTarget.name })}
+                {unlockMethod === 'reset'
+                  ? dict.vaults.resetPasswordTitle
+                  : fmt(dict.vaults.unlockTitle, { name: unlockTarget.name })}
               </h3>
               <p className="text-xs text-[#8A96A8] mt-0.5">
-                {unlockTarget.hasEncfsXml
-                  ? dict.vaults.unlockExisting
-                  : dict.vaults.unlockNew}
+                {unlockMethod === 'reset'
+                  ? dict.vaults.resetPasswordHint
+                  : unlockTarget.initialized
+                    ? dict.vaults.unlockExisting
+                    : dict.vaults.unlockNew}
               </p>
             </div>
             <button
               type="button"
-              onClick={() => {
-                setUnlockTarget(null);
-                setPassphrase('');
-              }}
+              onClick={resetUnlockForm}
               className="p-1 text-[#8A96A8] hover:text-white"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
-          <div className="flex flex-wrap gap-3 items-center">
-            <input
-              type="password"
-              required
-              autoFocus
-              value={passphrase}
-              onChange={(e) => setPassphrase(e.target.value)}
-              placeholder={dict.vaults.passphrasePlaceholder}
-              className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[240px] px-3.5 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
-            />
-            <button
-              type="submit"
-              disabled={busyId === `open:${unlockTarget.id}`}
-              className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60 whitespace-nowrap"
-            >
-              <LockOpen className="w-3.5 h-3.5" />
-              {busyId === `open:${unlockTarget.id}` ? dict.vaults.opening : dict.vaults.openBtn}
-            </button>
-          </div>
+
+          {unlockTarget.hasKeyfileRecovery && (
+            <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-[#0D1117] border border-slate-800 w-fit">
+              {(['password', 'keyfile', 'reset'] as UnlockMethod[]).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setUnlockMethod(m)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    unlockMethod === m
+                      ? 'bg-[#14B8A6]/15 text-[#5EEAD4]'
+                      : 'text-[#8A96A8] hover:text-white'
+                  }`}
+                >
+                  {m === 'password'
+                    ? dict.vaults.unlockMethodPassword
+                    : m === 'keyfile'
+                      ? dict.vaults.unlockMethodKeyfile
+                      : dict.vaults.unlockMethodReset}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {unlockMethod === 'password' && (
+            <div className="flex flex-wrap gap-3 items-center">
+              <input
+                type="password"
+                required
+                autoFocus
+                value={passphrase}
+                onChange={(e) => setPassphrase(e.target.value)}
+                placeholder={dict.vaults.passphrasePlaceholder}
+                className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[240px] px-3.5 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+              />
+              <button
+                type="submit"
+                disabled={busyId === `open:${unlockTarget.id}`}
+                className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60 whitespace-nowrap"
+              >
+                <LockOpen className="w-3.5 h-3.5" />
+                {busyId === `open:${unlockTarget.id}` ? dict.vaults.opening : dict.vaults.openBtn}
+              </button>
+            </div>
+          )}
+
+          {(unlockMethod === 'keyfile' || unlockMethod === 'reset') && (
+            <div className="space-y-3">
+              <label className="flex items-center gap-2.5 px-4 py-3 rounded-lg border border-dashed border-slate-600/80 bg-[#0D1117] text-xs text-[#CBD5E1] hover:border-[#14B8A6]/60 cursor-pointer transition-colors">
+                <Upload className="w-4 h-4 text-[#14B8A6] shrink-0" />
+                <span className="truncate">
+                  {keyfileName
+                    ? fmt(dict.vaults.keyfileLoaded, { name: keyfileName })
+                    : dict.vaults.keyfileUploadLabel}
+                </span>
+                <input
+                  type="file"
+                  accept=".anodokey,.json,.key,.txt"
+                  className="hidden"
+                  onChange={(e) => void handleReadKeyfile(e.target.files?.[0] || null)}
+                />
+              </label>
+
+              {unlockMethod === 'reset' && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <input
+                    type="password"
+                    required
+                    minLength={MIN_PW_LEN}
+                    autoComplete="new-password"
+                    value={resetNewPw}
+                    onChange={(e) => setResetNewPw(e.target.value)}
+                    placeholder={dict.vaults.newPasswordLabel}
+                    className="w-full px-3 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={MIN_PW_LEN}
+                    autoComplete="new-password"
+                    value={resetConfirmPw}
+                    onChange={(e) => setResetConfirmPw(e.target.value)}
+                    placeholder={dict.vaults.confirmPassphrasePlaceholder}
+                    className="w-full px-3 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+                  />
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={busyId === `open:${unlockTarget.id}`}
+                className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60 whitespace-nowrap"
+              >
+                {unlockMethod === 'reset' ? (
+                  <KeyRound className="w-3.5 h-3.5" />
+                ) : (
+                  <LockOpen className="w-3.5 h-3.5" />
+                )}
+                {unlockMethod === 'reset' ? dict.vaults.resetPasswordBtn : dict.vaults.openBtn}
+              </button>
+            </div>
+          )}
+
           <p className="text-[11px] text-[#7C8BA1]">{dict.vaults.passphraseNote}</p>
         </form>
+      )}
+
+      {/* Convert Legacy EncFS Vault panel */}
+      {convertTarget && (
+        <form onSubmit={handleConvert} className="surface-card rounded-xl p-6 space-y-4 border-[#14B8A6]/40">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">
+                {fmt(dict.vaults.convertTitle, { name: convertTarget.name })}
+              </h3>
+              <p className="text-xs text-[#8A96A8] mt-1 leading-relaxed">
+                {dict.vaults.convertSubtitle}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setConvertTarget(null)}
+              className="p-1 text-[#8A96A8] hover:text-white"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs text-[#8A96A8] mb-1.5">
+                {dict.vaults.currentPasswordLabel}
+              </label>
+              <input
+                type="password"
+                required
+                value={convertCurrentPw}
+                onChange={(e) => setConvertCurrentPw(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-[#8A96A8] mb-1.5">
+                {dict.vaults.newPasswordLabel}
+              </label>
+              <input
+                type="password"
+                required
+                minLength={MIN_PW_LEN}
+                autoComplete="new-password"
+                value={convertNewPw}
+                onChange={(e) => setConvertNewPw(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-[#8A96A8] mb-1.5">
+                {dict.vaults.confirmPassphraseLabel}
+              </label>
+              <input
+                type="password"
+                required
+                minLength={MIN_PW_LEN}
+                autoComplete="new-password"
+                value={convertConfirmPw}
+                onChange={(e) => setConvertConfirmPw(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded-lg bg-[#0D1117] border border-slate-700/70 text-white focus:outline-none focus:border-[#14B8A6]"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-[#8A96A8]">{dict.vaults.targetEngineLabel}:</span>
+              <button
+                type="button"
+                disabled={!gocryptfsAvailable}
+                onClick={() => setConvertEngine('gocryptfs')}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md border ${
+                  convertEngine === 'gocryptfs'
+                    ? 'border-[#14B8A6] bg-[#14B8A6]/15 text-[#5EEAD4]'
+                    : 'border-slate-700/70 text-[#8A96A8] disabled:opacity-40'
+                }`}
+              >
+                gocryptfs
+              </button>
+              <button
+                type="button"
+                onClick={() => setConvertEngine('encfs')}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md border ${
+                  convertEngine === 'encfs'
+                    ? 'border-[#14B8A6] bg-[#14B8A6]/15 text-[#5EEAD4]'
+                    : 'border-slate-700/70 text-[#8A96A8]'
+                }`}
+              >
+                EncFS + Key file
+              </button>
+            </div>
+
+            <button
+              type="submit"
+              disabled={busyId === `convert:${convertTarget.id}`}
+              className="flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              {busyId === `convert:${convertTarget.id}`
+                ? dict.vaults.converting
+                : dict.vaults.convertSubmit}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Immutable Weekly Backups panel (restore-only, no delete) */}
+      {backupTarget && (
+        <div className="surface-card rounded-xl p-6 space-y-4 border-slate-700/80">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">
+                {fmt(dict.vaults.backupsTitle, { name: backupTarget.name })}
+              </h3>
+              <p className="text-xs text-[#8A96A8] mt-1 leading-relaxed">
+                {dict.vaults.backupsSubtitle}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {canManage && (
+                <button
+                  type="button"
+                  disabled={busyId === `backup:${backupTarget.id}`}
+                  onClick={() => void handleCreateBackup()}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] disabled:opacity-60 whitespace-nowrap"
+                >
+                  <ArchiveRestore className="w-3.5 h-3.5" />
+                  {busyId === `backup:${backupTarget.id}`
+                    ? dict.vaults.creatingBackup
+                    : dict.vaults.createBackupNow}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setBackupTarget(null);
+                  setConfirmRestoreId(null);
+                }}
+                className="p-1 text-[#8A96A8] hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="text-[11px] text-[#5EEAD4]">{dict.vaults.immutableNotice}</div>
+
+          {backupsLoading ? (
+            <div className="h-20 rounded-lg bg-[#0D1117] animate-pulse" />
+          ) : backups.length === 0 ? (
+            <p className="text-xs text-[#8A96A8] py-4 text-center">{dict.vaults.noBackups}</p>
+          ) : (
+            <div className="divide-y divide-slate-800/70 rounded-lg border border-slate-800/80 overflow-hidden bg-[#0D1117]">
+              {backups.map((b) => (
+                <div
+                  key={b.id}
+                  className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2 text-white font-medium">
+                      <span>{formatDateTime(b.createdAt, locale)}</span>
+                      <span className="text-slate-600">·</span>
+                      <span className="text-[#94A3B8] font-normal">
+                        {backupReasonLabel(b.reason)}
+                      </span>
+                      <span className="text-slate-600">·</span>
+                      <span className="text-[#8A96A8] font-mono font-normal">
+                        {b.engine}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[11px] text-[#64748B]">
+                      {formatBytes(b.sizeBytes)} · SHA-256: {b.sha256.slice(0, 16)}…
+                    </div>
+                  </div>
+
+                  {canManage && b.exists && (
+                    confirmRestoreId === b.id ? (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRestoreId(null)}
+                          className="px-2.5 py-1 text-xs rounded-md border border-slate-700 text-[#94A3B8] hover:text-white"
+                        >
+                          {dict.common.cancel}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === `restore:${b.id}`}
+                          onClick={() => void handleRestoreBackup(b.id)}
+                          className="px-3 py-1 text-xs font-medium rounded-md bg-[#F59E0B] text-[#1A1002] hover:bg-[#FBBF24] disabled:opacity-60"
+                        >
+                          {busyId === `restore:${b.id}`
+                            ? dict.vaults.restoring
+                            : dict.vaults.confirmRestoreBtn}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRestoreId(b.id)}
+                        className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#14B8A6]/40 text-[#5EEAD4] hover:bg-[#14B8A6]/10 transition-colors"
+                      >
+                        <ArchiveRestore className="w-3.5 h-3.5" />
+                        {dict.vaults.restoreBtn}
+                      </button>
+                    )
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       )}
 
       {loading ? (
@@ -634,117 +1258,161 @@ export function VaultsView({
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          {vaults.map((vault) => (
-            <div key={vault.id} className="surface-card rounded-xl p-5 flex flex-col gap-4">
-              <div className="flex items-start justify-between gap-4">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    {vault.mounted ? (
-                      <LockOpen className="w-4 h-4 text-[#5EEAD4] shrink-0" />
-                    ) : (
-                      <Lock className="w-4 h-4 text-[#94A3B8] shrink-0" />
+          {vaults.map((vault) => {
+            const needsUpgrade = vault.keyMode !== 'envelope' || vault.engine === 'encfs';
+            return (
+              <div key={vault.id} className="surface-card rounded-xl p-5 flex flex-col gap-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {vault.mounted ? (
+                        <LockOpen className="w-4 h-4 text-[#5EEAD4] shrink-0" />
+                      ) : (
+                        <Lock className="w-4 h-4 text-[#94A3B8] shrink-0" />
+                      )}
+                      <h3 className="text-base font-semibold text-white truncate">{vault.name}</h3>
+                      <span className="text-slate-600" aria-hidden="true">·</span>
+                      <span
+                        className={`text-xs font-medium whitespace-nowrap ${
+                          vault.mounted ? 'text-[#5EEAD4]' : 'text-[#94A3B8]'
+                        }`}
+                      >
+                        {vault.mounted ? dict.vaults.stateOpen : dict.vaults.stateClosed}
+                      </span>
+                    </div>
+                    {vault.description && (
+                      <p className="text-xs text-[#94A3B8] mt-1">{vault.description}</p>
                     )}
-                    <h3 className="text-base font-semibold text-white truncate">{vault.name}</h3>
-                    <span className="text-slate-600" aria-hidden="true">·</span>
-                    <span
-                      className={`text-xs font-medium whitespace-nowrap ${
-                        vault.mounted ? 'text-[#5EEAD4]' : 'text-[#94A3B8]'
-                      }`}
-                    >
-                      {vault.mounted ? dict.vaults.stateOpen : dict.vaults.stateClosed}
-                    </span>
                   </div>
-                  {vault.description && (
-                    <p className="text-xs text-[#94A3B8] mt-1">{vault.description}</p>
+
+                  {canManage && (
+                    <button
+                      disabled={busyId === `del:${vault.id}`}
+                      onClick={() => void handleDelete(vault)}
+                      title={dict.vaults.removeRecord}
+                      className="p-2 rounded-lg text-[#64748B] hover:text-[#F87171] hover:bg-[#EF4444]/10 transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   )}
                 </div>
 
-                {canManage && (
-                  <button
-                    disabled={busyId === `del:${vault.id}`}
-                    onClick={() => void handleDelete(vault)}
-                    title={dict.vaults.removeRecord}
-                    className="p-2 rounded-lg text-[#64748B] hover:text-[#F87171] hover:bg-[#EF4444]/10 transition-colors"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-slate-800/70 text-xs">
+                  <div className="min-w-0">
+                    <div className="text-[#7C8BA1]">{dict.vaults.cipherData}</div>
+                    <div className="font-mono text-[#CBD5E1] truncate mt-0.5" title={vault.cipherDir}>
+                      {formatShortPath(vault.cipherDir)}
+                    </div>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[#7C8BA1]">{dict.vaults.mountData}</div>
+                    <div className="font-mono text-[#CBD5E1] truncate mt-0.5" title={vault.mountDir}>
+                      {formatShortPath(vault.mountDir)}
+                    </div>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[#7C8BA1]">{dict.vaults.encfsState}</div>
+                    <div className="text-white mt-0.5 flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-[11px] text-[#5EEAD4]">{vault.engine}</span>
+                      <span className="text-slate-600">·</span>
+                      <span>
+                        {vault.hasKeyfileRecovery
+                          ? dict.vaults.keyModeEnvelope
+                          : dict.vaults.keyModeLegacy}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[#7C8BA1]">{dict.vaults.autoLockLabel}</div>
+                    <div className="text-[#CBD5E1] mt-0.5 flex items-center gap-1.5 tabular-nums">
+                      <Clock className="w-3 h-3 text-[#7C8BA1] shrink-0" />
+                      {vault.mounted && vault.idleSecondsRemaining !== null
+                        ? fmt(dict.vaults.autoLockRemaining, {
+                            time: formatCountdown(vault.idleSecondsRemaining),
+                          })
+                        : fmt(dict.vaults.autoLockValue, { min: vault.autoLockMinutes || 10 })}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#7C8BA1]">{dict.vaults.lastOpened}</div>
+                    <div className="font-mono text-[11px] tabular-nums text-[#8A96A8] mt-0.5">
+                      {formatDateTime(vault.lastOpenedAt, locale)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#7C8BA1]">{dict.vaults.backupsLabel}</div>
+                    <div className="font-mono text-[11px] tabular-nums text-[#8A96A8] mt-0.5">
+                      {fmt(dict.vaults.backupsCountValue, { count: vault.backupCount || 0 })}
+                      {vault.lastBackupAt ? ` · ${formatDateTime(vault.lastBackupAt, locale)}` : ''}
+                    </div>
+                  </div>
+                </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-slate-800/70 text-xs">
-                <div className="min-w-0">
-                  <div className="text-[#7C8BA1]">{dict.vaults.cipherData}</div>
-                  <div className="font-mono text-[#CBD5E1] truncate mt-0.5" title={vault.cipherDir}>
-                    {formatShortPath(vault.cipherDir)}
-                  </div>
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[#7C8BA1]">{dict.vaults.mountData}</div>
-                  <div className="font-mono text-[#CBD5E1] truncate mt-0.5" title={vault.mountDir}>
-                    {formatShortPath(vault.mountDir)}
-                  </div>
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[#7C8BA1]">{dict.vaults.encfsState}</div>
-                  <div className="text-white mt-0.5">
-                    {vault.hasEncfsXml ? dict.vaults.initialized : dict.vaults.pendingInit}
-                  </div>
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[#7C8BA1]">{dict.vaults.exclusiveOwner}</div>
-                  <div className="font-mono text-[#5EEAD4] truncate mt-0.5">
-                    {vault.ownerUsername}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#7C8BA1]">{dict.vaults.lastOpened}</div>
-                  <div className="font-mono text-[11px] tabular-nums text-[#8A96A8] mt-0.5">
-                    {formatDateTime(vault.lastOpenedAt, locale)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#7C8BA1]">{dict.vaults.lastClosed}</div>
-                  <div className="font-mono text-[11px] tabular-nums text-[#8A96A8] mt-0.5">
-                    {formatDateTime(vault.lastClosedAt, locale)}
-                  </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {canManage && !vault.mounted && (
+                    <button
+                      onClick={() => {
+                        setUnlockTarget(vault);
+                        setUnlockMethod('password');
+                        setPassphrase('');
+                        setKeyfileContent('');
+                        setKeyfileName('');
+                      }}
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] transition-colors whitespace-nowrap"
+                    >
+                      <LockOpen className="w-3.5 h-3.5" />
+                      {dict.vaults.openBtn}
+                    </button>
+                  )}
+                  {canManage && vault.mounted && (
+                    <button
+                      disabled={busyId === `close:${vault.id}`}
+                      onClick={() => void handleClose(vault)}
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg border border-[#F59E0B]/40 text-[#FBBF24] hover:bg-[#F59E0B]/10 transition-colors whitespace-nowrap"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      {dict.vaults.closeBtn}
+                    </button>
+                  )}
+                  {canManage && (
+                    <button
+                      type="button"
+                      onClick={() => void openBackupsPanel(vault)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700/70 text-[#CBD5E1] hover:text-white hover:border-slate-500 transition-colors whitespace-nowrap"
+                    >
+                      <ArchiveRestore className="w-3.5 h-3.5" />
+                      {fmt(dict.vaults.backupsBtn, { count: vault.backupCount || 0 })}
+                    </button>
+                  )}
+                  {canManage && needsUpgrade && vault.initialized && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConvertTarget(vault);
+                        setConvertCurrentPw('');
+                        setConvertNewPw('');
+                        setConvertConfirmPw('');
+                        setConvertEngine(gocryptfsAvailable ? 'gocryptfs' : 'encfs');
+                      }}
+                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[#14B8A6]/40 text-[#5EEAD4] hover:bg-[#14B8A6]/10 transition-colors whitespace-nowrap"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      {dict.vaults.convertBtn}
+                    </button>
+                  )}
+                  {vault.mounted && (
+                    <button
+                      onClick={() => onOpenInFiles(vault.mountDir || vault.relativeMountPath || '')}
+                      className="ml-auto flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg text-[#94A3B8] hover:text-white hover:bg-slate-800/60 transition-colors whitespace-nowrap"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      {dict.vaults.exploreFiles}
+                    </button>
+                  )}
                 </div>
               </div>
-
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                {canManage && !vault.mounted && (
-                  <button
-                    onClick={() => {
-                      setUnlockTarget(vault);
-                      setPassphrase('');
-                    }}
-                    className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-[#14B8A6] text-[#051B18] hover:bg-[#2DD4BF] transition-colors whitespace-nowrap"
-                  >
-                    <LockOpen className="w-3.5 h-3.5" />
-                    {dict.vaults.openBtn}
-                  </button>
-                )}
-                {canManage && vault.mounted && (
-                  <button
-                    disabled={busyId === `close:${vault.id}`}
-                    onClick={() => void handleClose(vault)}
-                    className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg border border-[#F59E0B]/40 text-[#FBBF24] hover:bg-[#F59E0B]/10 transition-colors whitespace-nowrap"
-                  >
-                    <Lock className="w-3.5 h-3.5" />
-                    {dict.vaults.closeBtn}
-                  </button>
-                )}
-                {vault.mounted && (
-                  <button
-                    onClick={() => onOpenInFiles(vault.mountDir || vault.relativeMountPath || '')}
-                    className="ml-auto flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg text-[#94A3B8] hover:text-white hover:bg-slate-800/60 transition-colors whitespace-nowrap"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" />
-                    {dict.vaults.exploreFiles}
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

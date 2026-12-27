@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -99,7 +100,49 @@ battery_monitor = BatteryMonitor(store, telegram, emit_event)
 power_manager = PowerManager(store, battery_monitor, telegram, emit_event)
 openvpn_manager = OpenVpnManager(store, emit_event)
 file_browser = FileBrowserService(FILE_BROWSER_ROOT)
-vault_manager = VaultManager(store, VAULT_BASE_DIR, FILE_BROWSER_ROOT, emit_event)
+def _notify_vault_opened(vault: dict[str, Any], method: str, actor: str) -> None:
+    def _send() -> None:
+        try:
+            owner = str(vault.get("ownerUsername") or actor)
+            latest = telemetry.get_latest()
+            host = str(((latest or {}).get("host") or {}).get("hostname") or "")
+            if not host:
+                try:
+                    import socket
+                    host = socket.gethostname()
+                except OSError:
+                    host = "servidor"
+            engine = str(vault.get("engine") or "encfs")
+            text = (
+                f"Ánodo — Baúl cifrado abierto\n"
+                f"Baúl: {vault.get('name')}\n"
+                f"Titular: {owner}\n"
+                f"Abierto por: {actor}\n"
+                f"Método: {method} ({engine})\n"
+                f"Servidor: {host}\n"
+                f"Cierre automático: {int(vault.get('autoLockMinutes') or 10)} min sin acceso a archivos."
+            )
+            res = telegram.send_to_user(owner, text)
+            if not res.get("ok"):
+                emit_event(
+                    store.add_event(
+                        "info",
+                        "baul",
+                        owner,
+                        "Sistema",
+                        f"Aviso Telegram de apertura pendiente: {vault.get('name')}",
+                        str(res.get("detail") or ""),
+                    )
+                )
+        except Exception:
+            pass
+
+    threading.Thread(target=_send, daemon=True).start()
+
+
+vault_manager = VaultManager(
+    store, VAULT_BASE_DIR, FILE_BROWSER_ROOT, emit_event, on_vault_opened=_notify_vault_opened
+)
 telemetry.set_battery_provider(battery_monitor.get_latest)
 
 process_manager = ProcessManager(
@@ -190,6 +233,20 @@ def require_permission(perm: str):
 
 def _make_forbidden_checker(username: str):
     return lambda abs_path: vault_manager.is_path_forbidden_for_user(abs_path, username)
+
+
+def _touch_vault_path(raw_path: str, username: str) -> None:
+    if not raw_path:
+        return
+    try:
+        p = Path(raw_path)
+        if not p.is_absolute():
+            p = (FILE_BROWSER_ROOT / raw_path).resolve()
+        else:
+            p = p.resolve()
+        vault_manager.touch_path(p, username)
+    except Exception:
+        pass
 
 
 async def _handle_telegram_command(cmd: str, args: list[str]) -> str:
@@ -338,6 +395,12 @@ async def _background_loops() -> None:
                 if _ws_clients:
                     await _broadcast_ws("services:update", process_manager.list_services())
                     await _broadcast_ws("fastapi:update", process_manager.list_fastapi_apps())
+            if tick % 15 == 0:
+                closed_ids = vault_manager.enforce_idle_locks()
+                if closed_ids and _ws_clients:
+                    await _broadcast_ws("vaults:locked", {"ids": closed_ids})
+            if tick % 300 == 15:
+                asyncio.get_running_loop().run_in_executor(None, vault_manager.run_scheduled_backups)
         except Exception:
             pass
 
@@ -354,7 +417,9 @@ async def lifespan(_app: FastAPI):
     openvpn_manager.set_capabilities(
         caps["openvpnAvailable"], caps["easyrsaAvailable"], caps["systemctlAvailable"]
     )
-    vault_manager.set_capabilities(telemetry.encfs_path, telemetry.fusermount_path)
+    vault_manager.set_capabilities(
+        telemetry.encfs_path, telemetry.fusermount_path, telemetry.gocryptfs_path
+    )
     battery_monitor.poll(force=True)
     openvpn_manager.poll_connections()
     telemetry.sample()
@@ -941,12 +1006,14 @@ def delete_role(role_id: str, user: dict[str, Any] = Depends(require_permission(
 @app.get("/api/files")
 def list_files(path: str = Query(default=""), user: dict[str, Any] = Depends(require_permission("files:read"))):
     try:
-        return file_browser.list_directory(
+        res = file_browser.list_directory(
             path,
             _make_forbidden_checker(user["username"]),
             username=user["username"],
             default_to_home=True,
         )
+        _touch_vault_path(str(res.get("absolutePath") or path), user["username"])
+        return res
     except FileAccessError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
@@ -954,9 +1021,11 @@ def list_files(path: str = Query(default=""), user: dict[str, Any] = Depends(req
 @app.get("/api/files/preview")
 def preview_file(path: str = Query(default=""), user: dict[str, Any] = Depends(require_permission("files:read"))):
     try:
-        return file_browser.preview_file(
+        res = file_browser.preview_file(
             path, _make_forbidden_checker(user["username"]), username=user["username"]
         )
+        _touch_vault_path(path, user["username"])
+        return res
     except FileAccessError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
@@ -965,12 +1034,14 @@ def preview_file(path: str = Query(default=""), user: dict[str, Any] = Depends(r
 async def save_file(request: Request, user: dict[str, Any] = Depends(require_permission("files:manage"))):
     body = await request.json()
     try:
+        target = str(body.get("path") or "")
         res = file_browser.save_file(
-            str(body.get("path") or ""),
+            target,
             str(body.get("content") or ""),
             _make_forbidden_checker(user["username"]),
             username=user["username"],
         )
+        _touch_vault_path(target, user["username"])
         emit_event(store.add_event("info", "archivos", user["username"], user["roleName"], f"Archivo editado: {res['name']}", res["relativePath"]))
         return res
     except FileAccessError as exc:
@@ -985,6 +1056,7 @@ async def media_ticket(request: Request, user: dict[str, Any] = Depends(require_
         info = file_browser.get_media_info(
             rel, _make_forbidden_checker(user["username"]), username=user["username"]
         )
+        _touch_vault_path(rel, user["username"])
         ticket = sign_media_ticket(user["username"], rel, user["authSource"])
         return {
             "ticket": ticket,
@@ -1019,6 +1091,7 @@ def stream_media(ticket: str = Query(default=""), range_hdr: str | None = Header
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
     file_path: Path = info["fullPath"]
+    _touch_vault_path(str(file_path), payload["sub"])
     total = info["sizeBytes"]
     headers = {
         "Accept-Ranges": "bytes",
@@ -1060,6 +1133,7 @@ def download_file(path: str = Query(default=""), user: dict[str, Any] = Depends(
         full, name = file_browser.get_download_path(
             path, _make_forbidden_checker(user["username"]), username=user["username"]
         )
+        _touch_vault_path(str(full), user["username"])
         return FileResponse(full, filename=name, media_type="application/octet-stream")
     except FileAccessError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
@@ -1073,6 +1147,7 @@ async def mkdir(request: Request, user: dict[str, Any] = Depends(require_permiss
     checker = _make_forbidden_checker(user["username"])
     try:
         file_browser.create_directory(parent_path, name, checker, username=user["username"])
+        _touch_vault_path(parent_path, user["username"])
         emit_event(store.add_event("info", "archivos", user["username"], user["roleName"], f"Carpeta creada: {name}", f"{parent_path or '~'}"))
         return file_browser.list_directory(
             parent_path, checker, username=user["username"], default_to_home=True
@@ -1148,6 +1223,7 @@ async def upload_file(
             pass
         raise HTTPException(status_code=500, detail=f"Error guardando archivo: {exc}")
 
+    _touch_vault_path(str(target_full), user["username"])
     emit_event(
         store.add_event(
             "info",
@@ -1190,6 +1266,7 @@ async def compress_files(request: Request, user: dict[str, Any] = Depends(requir
             is_forbidden=checker,
             username=user["username"],
         )
+        _touch_vault_path(str(info.get("relativePath") or dest_dir), user["username"])
         emit_event(
             store.add_event(
                 "info",
@@ -1232,6 +1309,7 @@ async def extract_file(request: Request, user: dict[str, Any] = Depends(require_
             is_forbidden=checker,
             username=user["username"],
         )
+        _touch_vault_path(archive_path, user["username"])
         emit_event(
             store.add_event(
                 "info",
@@ -1261,6 +1339,7 @@ def delete_file(path: str = Query(default=""), user: dict[str, Any] = Depends(re
         file_browser.delete_entry(
             path, _make_forbidden_checker(user["username"]), username=user["username"]
         )
+        _touch_vault_path(path, user["username"])
         emit_event(store.add_event("warning", "archivos", user["username"], user["roleName"], "Elemento eliminado", path))
         return {"ok": True}
     except FileAccessError as exc:
@@ -1277,6 +1356,7 @@ async def rename_file(request: Request, user: dict[str, Any] = Depends(require_p
             _make_forbidden_checker(user["username"]),
             username=user["username"],
         )
+        _touch_vault_path(str(entry.get("relativePath") or body.get("path") or ""), user["username"])
         emit_event(store.add_event("info", "archivos", user["username"], user["roleName"], f"Renombrado: {entry['name']}", entry["relativePath"]))
         return {"ok": True, "entry": entry}
     except FileAccessError as exc:
@@ -1378,7 +1458,11 @@ def _vaults_meta(username: str) -> dict[str, Any]:
         "vaults": vault_manager.list_vaults(username),
         "baseDir": str(vault_manager.vault_base_dir),
         "encfsAvailable": bool(caps.get("encfsAvailable")),
+        "gocryptfsAvailable": bool(caps.get("gocryptfsAvailable")),
         "fusermountAvailable": bool(caps.get("fusermountAvailable")),
+        "minPasswordLength": 10,
+        "autoLockMinutes": 10,
+        "backupRetentionCount": 3,
     }
 
 
@@ -1394,6 +1478,7 @@ async def create_vault(request: Request, user: dict[str, Any] = Depends(require_
         return {
             "vault": result["vault"],
             "initializedNow": result.get("initializedNow", False),
+            "keyfileDownload": result.get("keyfileDownload"),
             "message": result.get("message", ""),
             **_vaults_meta(user["username"]),
         }
@@ -1407,12 +1492,139 @@ async def create_vault(request: Request, user: dict[str, Any] = Depends(require_
 async def open_vault(vault_id: str, request: Request, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
     body = await request.json()
     secret = str(body.get("passphrase") or body.get("password") or "")
+    keyfile_content = body.get("keyfileContent")
     try:
-        vault = vault_manager.open_vault(vault_id, secret, user["username"], user["roleName"])
+        vault = vault_manager.open_vault(
+            vault_id,
+            secret,
+            user["username"],
+            user["roleName"],
+            keyfile_content=str(keyfile_content) if keyfile_content is not None and str(keyfile_content).strip() else None,
+        )
         return {
             "ok": True,
             "message": f"Baúl \"{vault['name']}\" abierto correctamente.",
             "vault": vault,
+            **_vaults_meta(user["username"]),
+        }
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/vaults/{vault_id}/reset-password")
+async def reset_vault_password(vault_id: str, request: Request, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
+    body = await request.json()
+    keyfile_content = str(body.get("keyfileContent") or "")
+    new_password = str(body.get("newPassword") or "")
+    try:
+        vault = vault_manager.reset_password_with_keyfile(
+            vault_id, keyfile_content, new_password, user["username"], user["roleName"]
+        )
+        return {
+            "ok": True,
+            "message": f"Contraseña de \"{vault['name']}\" restablecida correctamente mediante key file.",
+            "vault": vault,
+            **_vaults_meta(user["username"]),
+        }
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/vaults/{vault_id}/convert")
+async def convert_vault(vault_id: str, request: Request, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
+    body = await request.json()
+    current_password = str(body.get("currentPassword") or "")
+    new_password = str(body.get("newPassword") or "")
+    target_engine = str(body.get("targetEngine") or "")
+    try:
+        result = await asyncio.get_running_loop().run_in_executor(
+            None,
+            vault_manager.convert_vault,
+            vault_id,
+            current_password,
+            new_password,
+            target_engine,
+            user["username"],
+            user["roleName"],
+        )
+        return {
+            "ok": True,
+            "vault": result["vault"],
+            "keyfileDownload": result["keyfileDownload"],
+            "verifiedFiles": result["verifiedFiles"],
+            "verifiedBytes": result["verifiedBytes"],
+            "message": result["message"],
+            **_vaults_meta(user["username"]),
+        }
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/vaults/{vault_id}/backups")
+def list_vault_backups(vault_id: str, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
+    try:
+        return {"backups": vault_manager.list_backups(vault_id, user["username"])}
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/vaults/{vault_id}/backups", status_code=201)
+async def create_vault_backup(vault_id: str, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
+    try:
+        backup = await asyncio.get_running_loop().run_in_executor(
+            None,
+            vault_manager.create_backup,
+            vault_id,
+            "manual",
+            user["username"],
+            user["roleName"],
+        )
+        return {
+            "ok": True,
+            "backup": backup,
+            "backups": vault_manager.list_backups(vault_id, user["username"]),
+            **_vaults_meta(user["username"]),
+        }
+    except VaultOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/vaults/{vault_id}/backups/{backup_id}/restore")
+async def restore_vault_backup(
+    vault_id: str, backup_id: str, user: dict[str, Any] = Depends(require_permission("vault:manage"))
+):
+    try:
+        vault = await asyncio.get_running_loop().run_in_executor(
+            None,
+            vault_manager.restore_backup,
+            vault_id,
+            backup_id,
+            user["username"],
+            user["roleName"],
+        )
+        return {
+            "ok": True,
+            "message": f"Baúl \"{vault['name']}\" restaurado desde la copia de seguridad.",
+            "vault": vault,
+            "backups": vault_manager.list_backups(vault_id, user["username"]),
             **_vaults_meta(user["username"]),
         }
     except VaultOwnershipError as exc:

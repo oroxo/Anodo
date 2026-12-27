@@ -81,10 +81,33 @@ CREATE TABLE IF NOT EXISTS vaults (
   owner_username TEXT NOT NULL,
   cipher_dir TEXT NOT NULL,
   mount_dir TEXT NOT NULL,
+  engine TEXT NOT NULL DEFAULT 'encfs',
+  key_mode TEXT NOT NULL DEFAULT 'legacy',
+  keyfile_fingerprint TEXT,
+  keyfile_created_at TEXT,
+  auto_lock_minutes INTEGER NOT NULL DEFAULT 10,
+  last_accessed_at TEXT,
+  last_backup_at TEXT,
   last_opened_at TEXT,
   last_closed_at TEXT,
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS vault_backups (
+  id TEXT PRIMARY KEY,
+  vault_id TEXT NOT NULL,
+  owner_username TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  key_mode TEXT NOT NULL,
+  keyfile_fingerprint TEXT,
+  archive_path TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  sha256 TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT 'weekly',
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_vault_backups_vault_time ON vault_backups(vault_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS battery_sessions (
   id TEXT PRIMARY KEY,
@@ -341,6 +364,19 @@ class SQLiteStore:
         cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(admins)").fetchall()}
         if "language" not in cols:
             self.conn.execute("ALTER TABLE admins ADD COLUMN language TEXT NOT NULL DEFAULT 'es'")
+        vault_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(vaults)").fetchall()}
+        vault_migrations = {
+            "engine": "TEXT NOT NULL DEFAULT 'encfs'",
+            "key_mode": "TEXT NOT NULL DEFAULT 'legacy'",
+            "keyfile_fingerprint": "TEXT",
+            "keyfile_created_at": "TEXT",
+            "auto_lock_minutes": "INTEGER NOT NULL DEFAULT 10",
+            "last_accessed_at": "TEXT",
+            "last_backup_at": "TEXT",
+        }
+        for col, ddl in vault_migrations.items():
+            if col not in vault_cols:
+                self.conn.execute(f"ALTER TABLE vaults ADD COLUMN {col} {ddl}")
 
     def _ensure_dir(self) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -1026,31 +1062,53 @@ class SQLiteStore:
     def list_vaults(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute("SELECT * FROM vaults ORDER BY created_at DESC").fetchall()
-        return [
-            {
-                "id": v["id"],
-                "name": v["name"],
-                "slug": v["slug"],
-                "description": v["description"],
-                "ownerUsername": v["owner_username"],
-                "cipherDir": v["cipher_dir"],
-                "mountDir": v["mount_dir"],
-                "lastOpenedAt": v["last_opened_at"],
-                "lastClosedAt": v["last_closed_at"],
-                "createdAt": v["created_at"],
-            }
-            for v in rows
-        ]
+        out: list[dict[str, Any]] = []
+        for v in rows:
+            keys = set(v.keys())
+            out.append(
+                {
+                    "id": v["id"],
+                    "name": v["name"],
+                    "slug": v["slug"],
+                    "description": v["description"],
+                    "ownerUsername": v["owner_username"],
+                    "cipherDir": v["cipher_dir"],
+                    "mountDir": v["mount_dir"],
+                    "engine": v["engine"] if "engine" in keys and v["engine"] else "encfs",
+                    "keyMode": v["key_mode"] if "key_mode" in keys and v["key_mode"] else "legacy",
+                    "keyfileFingerprint": v["keyfile_fingerprint"] if "keyfile_fingerprint" in keys else None,
+                    "keyfileCreatedAt": v["keyfile_created_at"] if "keyfile_created_at" in keys else None,
+                    "autoLockMinutes": int(v["auto_lock_minutes"] or 10) if "auto_lock_minutes" in keys else 10,
+                    "lastAccessedAt": v["last_accessed_at"] if "last_accessed_at" in keys else None,
+                    "lastBackupAt": v["last_backup_at"] if "last_backup_at" in keys else None,
+                    "lastOpenedAt": v["last_opened_at"],
+                    "lastClosedAt": v["last_closed_at"],
+                    "createdAt": v["created_at"],
+                }
+            )
+        return out
 
     def upsert_vault(self, v: dict[str, Any]) -> None:
         with self._lock, self.conn:
             self.conn.execute(
                 """INSERT INTO vaults
-                   (id, name, slug, description, owner_username, cipher_dir, mount_dir, last_opened_at, last_closed_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   (id, name, slug, description, owner_username, cipher_dir, mount_dir,
+                    engine, key_mode, keyfile_fingerprint, keyfile_created_at,
+                    auto_lock_minutes, last_accessed_at, last_backup_at,
+                    last_opened_at, last_closed_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET
                      name=excluded.name,
                      description=excluded.description,
+                     cipher_dir=excluded.cipher_dir,
+                     mount_dir=excluded.mount_dir,
+                     engine=excluded.engine,
+                     key_mode=excluded.key_mode,
+                     keyfile_fingerprint=excluded.keyfile_fingerprint,
+                     keyfile_created_at=excluded.keyfile_created_at,
+                     auto_lock_minutes=excluded.auto_lock_minutes,
+                     last_accessed_at=excluded.last_accessed_at,
+                     last_backup_at=excluded.last_backup_at,
                      last_opened_at=excluded.last_opened_at,
                      last_closed_at=excluded.last_closed_at""",
                 (
@@ -1061,6 +1119,13 @@ class SQLiteStore:
                     v["ownerUsername"],
                     v["cipherDir"],
                     v["mountDir"],
+                    v.get("engine") or "encfs",
+                    v.get("keyMode") or "legacy",
+                    v.get("keyfileFingerprint"),
+                    v.get("keyfileCreatedAt"),
+                    int(v.get("autoLockMinutes") or 10),
+                    v.get("lastAccessedAt"),
+                    v.get("lastBackupAt"),
                     v.get("lastOpenedAt"),
                     v.get("lastClosedAt"),
                     v.get("createdAt") or now_iso(),
@@ -1071,6 +1136,78 @@ class SQLiteStore:
         with self._lock, self.conn:
             cur = self.conn.execute("DELETE FROM vaults WHERE id = ?", (vault_id,))
             return cur.rowcount > 0
+
+    def list_vault_backups(self, vault_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM vault_backups WHERE vault_id = ? ORDER BY created_at DESC",
+                (vault_id,),
+            ).fetchall()
+        return [
+            {
+                "id": b["id"],
+                "vaultId": b["vault_id"],
+                "ownerUsername": b["owner_username"],
+                "engine": b["engine"],
+                "keyMode": b["key_mode"],
+                "keyfileFingerprint": b["keyfile_fingerprint"],
+                "archivePath": b["archive_path"],
+                "sizeBytes": int(b["size_bytes"] or 0),
+                "sha256": b["sha256"],
+                "reason": b["reason"],
+                "createdAt": b["created_at"],
+            }
+            for b in rows
+        ]
+
+    def get_vault_backup(self, backup_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            b = self.conn.execute(
+                "SELECT * FROM vault_backups WHERE id = ?",
+                (backup_id,),
+            ).fetchone()
+        if not b:
+            return None
+        return {
+            "id": b["id"],
+            "vaultId": b["vault_id"],
+            "ownerUsername": b["owner_username"],
+            "engine": b["engine"],
+            "keyMode": b["key_mode"],
+            "keyfileFingerprint": b["keyfile_fingerprint"],
+            "archivePath": b["archive_path"],
+            "sizeBytes": int(b["size_bytes"] or 0),
+            "sha256": b["sha256"],
+            "reason": b["reason"],
+            "createdAt": b["created_at"],
+        }
+
+    def add_vault_backup(self, b: dict[str, Any]) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                """INSERT INTO vault_backups
+                   (id, vault_id, owner_username, engine, key_mode, keyfile_fingerprint,
+                    archive_path, size_bytes, sha256, reason, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    b["id"],
+                    b["vaultId"],
+                    b["ownerUsername"],
+                    b["engine"],
+                    b["keyMode"],
+                    b.get("keyfileFingerprint"),
+                    b["archivePath"],
+                    int(b.get("sizeBytes") or 0),
+                    b["sha256"],
+                    b.get("reason") or "weekly",
+                    b.get("createdAt") or now_iso(),
+                ),
+            )
+
+    def delete_vault_backup_row(self, backup_id: str) -> None:
+        """Uso exclusivo interno para rotación automática (mantener últimas 3 copias)."""
+        with self._lock, self.conn:
+            self.conn.execute("DELETE FROM vault_backups WHERE id = ?", (backup_id,))
 
     # ---- Battery ----
     def list_battery_sessions(self) -> list[dict[str, Any]]:
