@@ -5,11 +5,18 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .battery import BatteryMonitor
-from .db import SQLiteStore
+from .battery import (
+    BatteryMonitor,
+    format_duration_es,
+    read_system_boot_id,
+    read_system_uptime_seconds,
+)
+from .db import SQLiteStore, now_iso
 from .telegram_bot import TelegramNotifier
 
 VALID_PROFILES = ("power-saver", "balanced", "performance")
@@ -248,7 +255,64 @@ class PowerManager:
         self.on_event(evt)
         return self.get_status()
 
+    def _current_boot_marker(self) -> tuple[str, float, int]:
+        now_ts = time.time()
+        uptime_sec = read_system_uptime_seconds() or 0
+        boot_epoch = now_ts - uptime_sec
+        boot_id = read_system_boot_id() or f"epoch-{int(boot_epoch // 60) * 60}"
+        return boot_id, boot_epoch, uptime_sec
+
+    def record_heartbeat(self, *, shutdown_requested: bool = False) -> None:
+        boot_id, boot_epoch, _uptime_sec = self._current_boot_marker()
+        now_ts = time.time()
+        state: dict[str, Any] = {
+            "bootId": boot_id,
+            "bootAt": datetime.fromtimestamp(boot_epoch, tz=timezone.utc).isoformat(),
+            "lastAliveEpoch": now_ts,
+            "lastAliveAt": now_iso(),
+        }
+        if shutdown_requested:
+            state["lastShutdownAt"] = now_iso()
+        self.store.set_setting("machine_power_state", state)
+
+    def notify_if_machine_booted(self, hostname: str | None = None) -> bool:
+        """Envía alerta por Telegram cuando el host arranca de nuevo, incluyendo el tiempo apagado."""
+        boot_id, boot_epoch, uptime_sec = self._current_boot_marker()
+        prev = self.store.get_setting("machine_power_state", None)
+        self.record_heartbeat()
+
+        if not isinstance(prev, dict) or not prev.get("bootId"):
+            return False
+        if str(prev.get("bootId")) == boot_id:
+            return False
+
+        last_alive_epoch = prev.get("lastAliveEpoch")
+        downtime_sec: int | None = None
+        if isinstance(last_alive_epoch, (int, float)) and last_alive_epoch > 0:
+            downtime_sec = max(0, int(boot_epoch - float(last_alive_epoch)))
+        downtime_text = format_duration_es(downtime_sec)
+        uptime_text = format_duration_es(uptime_sec)
+        host_label = (hostname or "servidor").strip() or "servidor"
+
+        evt = self.store.add_event(
+            "info",
+            "energia",
+            "sistema",
+            "Energía",
+            "Servidor encendido",
+            f"Host: {host_label}. Tiempo apagado: {downtime_text}. Uptime actual: {uptime_text}.",
+        )
+        self.on_event(evt)
+        self.telegram.notify_event(
+            "power",
+            "Servidor encendido",
+            f"Host: {host_label}\nTiempo que estuvo apagado: {downtime_text}\nUptime actual: {uptime_text}.",
+            cooldown_key=f"boot_{boot_id}",
+        )
+        return True
+
     def request_shutdown(self, actor: str, actor_role: str, reason: str) -> dict[str, Any]:
+        self.record_heartbeat(shutdown_requested=True)
         evt = self.store.add_event(
             "critical",
             "energia",

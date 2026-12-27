@@ -431,6 +431,7 @@ async def _background_loops() -> None:
                     await _broadcast_ws("services:update", process_manager.list_services())
                     await _broadcast_ws("fastapi:update", process_manager.list_fastapi_apps())
             if tick % 15 == 0:
+                power_manager.record_heartbeat()
                 closed_ids = vault_manager.enforce_idle_locks()
                 if closed_ids and _ws_clients:
                     await _broadcast_ws("vaults:locked", {"ids": closed_ids})
@@ -464,10 +465,20 @@ async def lifespan(_app: FastAPI):
         lambda coro: asyncio.run_coroutine_threadsafe(coro, _main_loop).result(timeout=20),
     )
     telegram.start_polling()
+    try:
+        latest_snap = telemetry.get_latest()
+        host_name = str(((latest_snap or {}).get("host") or {}).get("hostname") or "")
+        power_manager.notify_if_machine_booted(host_name or None)
+    except Exception:
+        pass
     bg_task = asyncio.create_task(_background_loops())
     try:
         yield
     finally:
+        try:
+            power_manager.record_heartbeat()
+        except Exception:
+            pass
         bg_task.cancel()
         telegram.stop_polling()
         process_manager.shutdown_all()

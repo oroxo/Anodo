@@ -29,6 +29,44 @@ def _parse_num(raw: str | None) -> float | None:
     return float(m.group(0)) if m else None
 
 
+def read_system_uptime_seconds() -> int | None:
+    """Lee el uptime real del sistema desde /proc/uptime."""
+    raw = _read_text(Path("/proc/uptime"))
+    if not raw:
+        return None
+    try:
+        return max(0, int(float(raw.split()[0])))
+    except (ValueError, IndexError):
+        return None
+
+
+def read_system_boot_id() -> str | None:
+    """Lee el identificador único del arranque actual del kernel."""
+    boot_id = _read_text(Path("/proc/sys/kernel/random/boot_id"))
+    if boot_id:
+        return boot_id.strip()
+    return None
+
+
+def format_duration_es(seconds: int | None) -> str:
+    """Formatea segundos a texto legible (ej. 1d 2h 15m 10s)."""
+    if seconds is None:
+        return "desconocido"
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if days > 0:
+        parts.append(f"{days}d")
+    if hours > 0 or days > 0:
+        parts.append(f"{hours}h")
+    if minutes > 0 or hours > 0 or days > 0:
+        parts.append(f"{minutes}m")
+    parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
 class BatteryMonitor:
     def __init__(
         self,
@@ -247,8 +285,11 @@ class BatteryMonitor:
         active = self.store.get_setting("active_battery_session", None)
         rules = self.store.get_telegram()["rules"]
 
+        critical_threshold = float(rules.get("batteryCriticalThresholdPercent", 10))
         if on_battery:
             if not active:
+                uptime_sec = read_system_uptime_seconds()
+                uptime_text = format_duration_es(uptime_sec)
                 active = {
                     "id": generate_id("bat"),
                     "deviceName": status["deviceName"] or "bateria",
@@ -259,6 +300,9 @@ class BatteryMonitor:
                     "endPercent": pct,
                     "minPercent": pct,
                     "durationSeconds": 0,
+                    "criticalReachedAt": None,
+                    "criticalDurationSeconds": None,
+                    "uptimeAtDisconnectSeconds": uptime_sec,
                     "reason": "active",
                     "shutdownTriggered": False,
                 }
@@ -269,22 +313,26 @@ class BatteryMonitor:
                     "sistema",
                     "Energía",
                     "Alimentación desconectada",
-                    f"{active['deviceName']} operando en batería ({pct if pct is not None else '?'}%).",
+                    f"{active['deviceName']} operando en batería ({pct if pct is not None else '?'}%). Uptime: {uptime_text}.",
                 )
                 self.on_event(evt)
                 if rules.get("alertOnPowerDisconnect", True):
                     self.telegram.send_message(
-                        f"Ánodo — Corte de energía detectado\nEquipo operando con batería ({active['deviceName']}, {pct if pct is not None else '?'}%).",
+                        f"Ánodo — Corte de energía detectado\n"
+                        f"Equipo operando con batería ({active['deviceName']}, {pct if pct is not None else '?'}%).\n"
+                        f"Uptime al momento del evento: {uptime_text}.",
                         cooldown_key="power_disconnect",
                     )
             else:
                 started = datetime.fromisoformat(active["disconnectedAt"].replace("Z", "+00:00"))
-                active["durationSeconds"] = max(
-                    0, int((datetime.now(timezone.utc) - started).total_seconds())
-                )
+                elapsed = max(0, int((datetime.now(timezone.utc) - started).total_seconds()))
+                active["durationSeconds"] = elapsed
                 active["endPercent"] = pct
                 if pct is not None and (active.get("minPercent") is None or pct < active["minPercent"]):
                     active["minPercent"] = pct
+                if pct is not None and pct <= critical_threshold and active.get("criticalReachedAt") is None:
+                    active["criticalReachedAt"] = now_iso()
+                    active["criticalDurationSeconds"] = elapsed
                 self.store.set_setting("active_battery_session", active)
 
             if pct is not None and pct <= float(rules.get("batteryLowThresholdPercent", 20)):
@@ -295,11 +343,17 @@ class BatteryMonitor:
 
             if (
                 pct is not None
-                and pct <= float(rules.get("batteryCriticalThresholdPercent", 10))
+                and pct <= critical_threshold
                 and rules.get("autoShutdownOnCriticalBattery", False)
                 and not self._shutdown_issued
             ):
                 self._shutdown_issued = True
+                started = datetime.fromisoformat(active["disconnectedAt"].replace("Z", "+00:00"))
+                elapsed = max(0, int((datetime.now(timezone.utc) - started).total_seconds()))
+                if active.get("criticalReachedAt") is None:
+                    active["criticalReachedAt"] = now_iso()
+                    active["criticalDurationSeconds"] = elapsed
+                active["durationSeconds"] = int(active["criticalDurationSeconds"])
                 active["endedAt"] = now_iso()
                 active["reason"] = "low_battery_shutdown"
                 active["shutdownTriggered"] = True
@@ -311,11 +365,13 @@ class BatteryMonitor:
                     "sistema",
                     "Energía",
                     "Apagado automático por batería crítica",
-                    f"Batería al {pct:.0f}%. Enviando orden de apagado.",
+                    f"Batería al {pct:.0f}% tras {format_duration_es(active['durationSeconds'])}. Enviando orden de apagado.",
                 )
                 self.on_event(evt)
                 self.telegram.send_message(
-                    f"Ánodo — APAGADO DE EMERGENCIA\nBatería crítica ({pct:.0f}%). El servidor se está enviando a apagar ahora.",
+                    f"Ánodo — APAGADO DE EMERGENCIA\n"
+                    f"Batería crítica ({pct:.0f}%) tras {format_duration_es(active['durationSeconds'])}. "
+                    "El servidor se está enviando a apagar ahora.",
                     force=True,
                 )
                 try:
@@ -329,12 +385,15 @@ class BatteryMonitor:
                     pass
         elif active:
             started = datetime.fromisoformat(active["disconnectedAt"].replace("Z", "+00:00"))
-            active["durationSeconds"] = max(
-                0, int((datetime.now(timezone.utc) - started).total_seconds())
-            )
+            total_elapsed = max(0, int((datetime.now(timezone.utc) - started).total_seconds()))
             active["endedAt"] = now_iso()
             active["endPercent"] = pct
-            active["reason"] = "power_restored"
+            if active.get("criticalReachedAt") is not None and active.get("criticalDurationSeconds") is not None:
+                active["durationSeconds"] = int(active["criticalDurationSeconds"])
+                active["reason"] = "low_battery_shutdown"
+            else:
+                active["durationSeconds"] = total_elapsed
+                active["reason"] = "power_restored"
             self.store.set_setting("active_battery_session", None)
             self.store.add_battery_session(active)
             self._shutdown_issued = False
@@ -344,12 +403,12 @@ class BatteryMonitor:
                 "sistema",
                 "Energía",
                 "Alimentación restaurada",
-                f"Duración en batería: {active['durationSeconds']} s.",
+                f"Duración en batería: {format_duration_es(total_elapsed)}.",
             )
             self.on_event(evt)
             if rules.get("alertOnPowerDisconnect", True):
                 self.telegram.send_message(
-                    f"Ánodo — Energía restaurada\nDuración en batería: {active['durationSeconds']} s ({pct if pct is not None else '?'}%).",
+                    f"Ánodo — Energía restaurada\nDuración en batería: {format_duration_es(total_elapsed)} ({pct if pct is not None else '?'}%).",
                     cooldown_key="power_restored",
                 )
 
@@ -361,13 +420,34 @@ class BatteryMonitor:
     def get_summary(self) -> dict[str, Any]:
         sessions = self.store.list_battery_sessions()
         active = self.store.get_setting("active_battery_session", None)
-        durations = [int(s["durationSeconds"]) for s in sessions if s.get("durationSeconds", 0) > 0]
+        critical_pct = float(
+            self.store.get_telegram()["rules"].get("batteryCriticalThresholdPercent", 10)
+        )
+        # Las estadísticas de duración consideran únicamente descargas que llegaron a estado crítico
+        critical_sessions: list[int] = []
+        for s in sessions:
+            reached_critical = (
+                s.get("reason") == "low_battery_shutdown"
+                or bool(s.get("shutdownTriggered"))
+                or (s.get("criticalReachedAt") is not None)
+                or (s.get("minPercent") is not None and float(s["minPercent"]) <= critical_pct)
+            )
+            if not reached_critical:
+                continue
+            raw_dur = s.get("criticalDurationSeconds")
+            dur = int(raw_dur) if raw_dur is not None else int(s.get("durationSeconds") or 0)
+            if dur > 0:
+                critical_sessions.append(dur)
         return {
             "current": self._latest,
             "activeSession": active,
             "sessions": sessions,
-            "totalCycles": len(sessions),
-            "avgDurationSeconds": int(round(sum(durations) / len(durations))) if durations else 0,
-            "maxDurationSeconds": max(durations) if durations else 0,
+            "totalCycles": len(critical_sessions),
+            "avgDurationSeconds": (
+                int(round(sum(critical_sessions) / len(critical_sessions)))
+                if critical_sessions
+                else 0
+            ),
+            "maxDurationSeconds": max(critical_sessions) if critical_sessions else 0,
             "lowBatteryShutdownCount": sum(1 for s in sessions if s.get("shutdownTriggered")),
         }

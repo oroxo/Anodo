@@ -220,7 +220,7 @@ const es = {
     onBatterySince: 'En batería desde {time} · {duration}',
     dischargeStatsTitle: 'Estadísticas de duración en batería',
     dischargeStatsDesc:
-      'Registro persistente desde la desconexión de corriente hasta restauración o apagado.',
+      'Calculado solo desde la desconexión de corriente hasta alcanzar estado crítico.',
     cycles: 'Ciclos: {count}',
     average: 'Promedio: {duration}',
     max: 'Máx.: {duration}',
@@ -1123,7 +1123,7 @@ const en: TranslationDict = {
     onBatterySince: 'On battery since {time} · {duration}',
     dischargeStatsTitle: 'Battery runtime statistics',
     dischargeStatsDesc:
-      'Persistent log from AC power disconnect until restoration or shutdown.',
+      'Calculated only from AC power disconnect until critical battery state is reached.',
     cycles: 'Cycles: {count}',
     average: 'Average: {duration}',
     max: 'Max: {duration}',
