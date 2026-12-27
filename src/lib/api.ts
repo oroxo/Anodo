@@ -1,9 +1,11 @@
 export class ApiError extends Error {
   status: number;
+  data?: Record<string, unknown>;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, data?: Record<string, unknown>) {
     super(message);
     this.status = status;
+    this.data = data;
   }
 }
 
@@ -29,11 +31,15 @@ export async function apiFetch<T>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
-  const data = (await response.json().catch(() => ({}))) as { error?: string; message?: string };
+  const data = (await response.json().catch(() => ({}))) as Record<string, unknown> & {
+    error?: string;
+    message?: string;
+  };
   if (!response.ok) {
     throw new ApiError(
       data.error || data.message || `Error HTTP ${response.status}`,
-      response.status
+      response.status,
+      data
     );
   }
   return data as T;

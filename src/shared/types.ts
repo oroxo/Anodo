@@ -422,6 +422,26 @@ export interface KeyfileDownload {
   content: string;
 }
 
+export interface VaultMountBlocker {
+  pid: number;
+  name: string;
+  command: string;
+  paths: string[];
+  isAnodo: boolean;
+  canKill: boolean;
+}
+
+export interface VaultBusyPayload {
+  error: string;
+  code: 'vault_busy';
+  vaultId: string;
+  vaultName: string;
+  blockers: VaultMountBlocker[];
+  canKillExternal: boolean;
+  releasedAnodoCount: number;
+  permissionDenied?: boolean;
+}
+
 export interface EncryptedVault {
   id: string;
   name: string;

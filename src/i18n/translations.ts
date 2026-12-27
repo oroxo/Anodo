@@ -648,6 +648,18 @@ const es = {
     pickerSelectBtn: 'Seleccionar esta carpeta',
     mountData: 'Montaje',
     switchToExisting: 'Cambiar a vincular existente',
+    busyUnmountTitle: 'No se pudo desmontar "{name}"',
+    busyUnmountReleasedAnodo: 'Ánodo liberó {count} archivo(s) interno(s), pero el baúl sigue en uso.',
+    busyUnmountAskKill:
+      '¿Deseas finalizar (kill) la(s) aplicación(es) que están ocupando el baúl y reintentar el desmontado?',
+    busyUnmountNoKillable:
+      'No hay procesos externos que puedan cerrarse automáticamente desde este panel. Cierra el programa que usa el baúl e inténtalo de nuevo.',
+    busyUnmountPermError:
+      'No hubo permisos suficientes en el sistema para finalizar uno o más procesos.',
+    busyUnmountAnodoTag: 'Proceso interno de Ánodo',
+    busyUnmountKillBtn: 'Finalizar proceso(s) y desmontar',
+    busyUnmountKilling: 'Finalizando y desmontando...',
+    busyUnmountRetryBtn: 'Reintentar desmontado',
   },
   power: {
     title: 'Energía',
@@ -1550,6 +1562,18 @@ const en: TranslationDict = {
     pickerSelectBtn: 'Select this folder',
     mountData: 'Mount point',
     switchToExisting: 'Switch to link existing',
+    busyUnmountTitle: 'Could not unmount "{name}"',
+    busyUnmountReleasedAnodo: 'Ánodo released {count} internal file handle(s), but the vault is still busy.',
+    busyUnmountAskKill:
+      'Do you want to terminate (kill) the application(s) holding this vault open and retry unmounting?',
+    busyUnmountNoKillable:
+      'No external processes can be terminated automatically from this panel. Close the program using the vault and try again.',
+    busyUnmountPermError:
+      'Insufficient system permissions to terminate one or more processes.',
+    busyUnmountAnodoTag: 'Ánodo internal process',
+    busyUnmountKillBtn: 'Terminate process(es) & unmount',
+    busyUnmountKilling: 'Terminating & unmounting...',
+    busyUnmountRetryBtn: 'Retry unmount',
   },
   power: {
     title: 'Power',

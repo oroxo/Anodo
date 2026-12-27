@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import tarfile
@@ -116,6 +117,29 @@ class _ProgressReader:
 
 class VaultOwnershipError(Exception):
     pass
+
+
+class VaultBusyError(RuntimeError):
+    """El punto de montaje del baúl sigue ocupado por uno o más procesos."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        vault_id: str,
+        vault_name: str,
+        blockers: list[dict[str, Any]],
+        can_kill_external: bool,
+        released_anodo_count: int = 0,
+        permission_denied: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.vault_id = vault_id
+        self.vault_name = vault_name
+        self.blockers = blockers
+        self.can_kill_external = can_kill_external
+        self.released_anodo_count = released_anodo_count
+        self.permission_denied = permission_denied
 
 
 _PROTECTED_SYSTEM_DIRS = {
@@ -273,6 +297,7 @@ class VaultManager:
         self._failed_attempts: dict[str, list[float]] = {}
         self._backup_running: set[str] = set()
         self._backup_progress: dict[str, dict[str, Any]] = {}
+        self._open_handles: dict[str, dict[str, Any]] = {}
 
     def set_capabilities(
         self,
@@ -633,11 +658,382 @@ class VaultManager:
                 shell=False,
                 check=False,
             )
-            if proc.returncode == 0:
+            if proc.returncode == 0 and not self._is_mounted(mount_dir):
                 return True, ""
             return False, (proc.stderr or proc.stdout or "").strip()[:180]
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             return False, str(exc)[:180]
+
+    # ---- Seguimiento y liberación de archivos abiertos por Ánodo ----
+    def register_open_handle(
+        self,
+        abs_path: str | Path,
+        *,
+        kind: str,
+        cancel_event: threading.Event,
+        io_lock: threading.Lock,
+        file_obj: Any,
+    ) -> str:
+        resolved = str(Path(abs_path).resolve())
+        handle_id = generate_id("hdl")
+        with self._lock:
+            self._open_handles[handle_id] = {
+                "id": handle_id,
+                "path": resolved,
+                "kind": kind,
+                "cancelEvent": cancel_event,
+                "ioLock": io_lock,
+                "fileObj": file_obj,
+                "openedAt": now_iso(),
+            }
+        return handle_id
+
+    def unregister_open_handle(self, handle_id: str | None) -> None:
+        if not handle_id:
+            return
+        with self._lock:
+            self._open_handles.pop(handle_id, None)
+
+    def _handles_under(self, mount_dir: str) -> list[dict[str, Any]]:
+        base = Path(mount_dir).resolve()
+        matched: list[dict[str, Any]] = []
+        with self._lock:
+            for item in self._open_handles.values():
+                if self._is_same_or_inside(Path(item["path"]), base):
+                    matched.append(item)
+        return matched
+
+    def release_handles_under(self, mount_dir: str) -> int:
+        targets = self._handles_under(mount_dir)
+        released = 0
+        for item in targets:
+            cancel_event: threading.Event = item["cancelEvent"]
+            io_lock: threading.Lock = item["ioLock"]
+            file_obj = item["fileObj"]
+            cancel_event.set()
+            with io_lock:
+                try:
+                    if hasattr(file_obj, "closed") and not file_obj.closed:
+                        file_obj.close()
+                    elif not hasattr(file_obj, "closed"):
+                        file_obj.close()
+                except (OSError, ValueError):
+                    pass
+            with self._lock:
+                self._open_handles.pop(item["id"], None)
+            released += 1
+        return released
+
+    @staticmethod
+    def _strip_deleted_suffix(raw_path: str) -> str:
+        return raw_path[:-10] if raw_path.endswith(" (deleted)") else raw_path
+
+    @staticmethod
+    def _path_matches_mount(candidate: str, target: str, prefix: str) -> bool:
+        if not candidate or not candidate.startswith("/"):
+            return False
+        clean = VaultManager._strip_deleted_suffix(candidate)
+        return clean == target or clean.startswith(prefix)
+
+    @staticmethod
+    def _is_fuse_daemon_for_mount(comm: str, cmdline_parts: list[str], exe_path: str, target: str) -> bool:
+        exe_name = os.path.basename(exe_path).lower() if exe_path else ""
+        proc_name = (comm or "").lower()
+        fuse_names = {"gocryptfs", "encfs", "fusermount", "fusermount3", "encfsctl"}
+        if exe_name not in fuse_names and proc_name not in fuse_names:
+            return False
+        for part in cmdline_parts:
+            if not part or part.startswith("-"):
+                continue
+            try:
+                if str(Path(part).resolve()) == target:
+                    return True
+            except OSError:
+                if part.rstrip("/") == target.rstrip("/"):
+                    return True
+        return False
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def find_mount_blockers(self, mount_dir: str) -> list[dict[str, Any]]:
+        """Detecta procesos que mantienen archivos, cwd o mmap abiertos dentro de mount_dir."""
+        target = str(Path(mount_dir).resolve())
+        prefix = target.rstrip("/") + os.sep
+        self_pid = os.getpid()
+        parent_pid = os.getppid()
+        blockers_by_pid: dict[int, dict[str, Any]] = {}
+
+        # 1. Incluir handles rastreados en memoria por Ánodo (streams, descargas, subidas)
+        tracked = self._handles_under(mount_dir)
+        if tracked:
+            tracked_paths: list[str] = []
+            seen_tp: set[str] = set()
+            for item in tracked:
+                p = item["path"]
+                if p not in seen_tp:
+                    seen_tp.add(p)
+                    tracked_paths.append(p)
+            blockers_by_pid[self_pid] = {
+                "pid": self_pid,
+                "name": "Ánodo",
+                "command": "Ánodo (stream/descarga/subida interna)",
+                "paths": tracked_paths[:8],
+                "isAnodo": True,
+                "canKill": False,
+            }
+
+        # 2. Inspeccionar /proc en Linux (sin shell y sin dependencias externas)
+        proc_root = Path("/proc")
+        if proc_root.is_dir():
+            try:
+                pid_entries = [p for p in proc_root.iterdir() if p.name.isdigit()]
+            except OSError:
+                pid_entries = []
+            for pdir in pid_entries:
+                try:
+                    pid = int(pdir.name)
+                except ValueError:
+                    continue
+                if pid <= 1:
+                    continue
+
+                comm = ""
+                cmdline_parts: list[str] = []
+                exe_path = ""
+                try:
+                    comm = (pdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+                try:
+                    raw_cmd = (pdir / "cmdline").read_bytes()
+                    cmdline_parts = [
+                        seg.decode("utf-8", errors="replace")
+                        for seg in raw_cmd.split(b"\x00")
+                        if seg
+                    ]
+                except OSError:
+                    pass
+                try:
+                    exe_path = os.readlink(pdir / "exe")
+                except OSError:
+                    pass
+
+                if self._is_fuse_daemon_for_mount(comm, cmdline_parts, exe_path, target):
+                    continue
+
+                matched_paths: list[str] = []
+                seen_paths: set[str] = set()
+
+                def _add_path(raw: str) -> None:
+                    if self._path_matches_mount(raw, target, prefix):
+                        clean = self._strip_deleted_suffix(raw)
+                        if clean not in seen_paths and len(matched_paths) < 8:
+                            seen_paths.add(clean)
+                            matched_paths.append(clean)
+
+                for special in ("cwd", "root"):
+                    try:
+                        _add_path(os.readlink(pdir / special))
+                    except OSError:
+                        pass
+
+                fd_dir = pdir / "fd"
+                try:
+                    with os.scandir(fd_dir) as it:
+                        for fd_entry in it:
+                            try:
+                                _add_path(os.readlink(fd_entry.path))
+                            except OSError:
+                                continue
+                except OSError:
+                    pass
+
+                try:
+                    with open(pdir / "maps", "r", encoding="utf-8", errors="replace") as mf:
+                        for line in mf:
+                            parts = line.strip().split(None, 5)
+                            if len(parts) == 6:
+                                _add_path(parts[5])
+                except OSError:
+                    pass
+
+                if not matched_paths:
+                    continue
+
+                is_anodo = pid == self_pid
+                if is_anodo:
+                    existing = blockers_by_pid.get(self_pid)
+                    if existing:
+                        combined = list(dict.fromkeys([*existing["paths"], *matched_paths]))
+                        existing["paths"] = combined[:8]
+                    else:
+                        blockers_by_pid[self_pid] = {
+                            "pid": self_pid,
+                            "name": "Ánodo",
+                            "command": "Ánodo (archivo abierto por el panel)",
+                            "paths": matched_paths,
+                            "isAnodo": True,
+                            "canKill": False,
+                        }
+                else:
+                    cmd_str = " ".join(cmdline_parts).strip()[:220]
+                    name = (
+                        comm
+                        or (os.path.basename(exe_path) if exe_path else "")
+                        or (os.path.basename(cmdline_parts[0]) if cmdline_parts else "")
+                        or f"PID {pid}"
+                    )[:64]
+                    blockers_by_pid[pid] = {
+                        "pid": pid,
+                        "name": name,
+                        "command": cmd_str or name,
+                        "paths": matched_paths,
+                        "isAnodo": False,
+                        "canKill": pid != parent_pid,
+                    }
+
+        # 3. Respaldo opcional con fuser si /proc no pudo listar procesos de otro UID
+        if not blockers_by_pid:
+            fuser_bin = shutil.which("fuser")
+            if fuser_bin:
+                try:
+                    proc = subprocess.run(
+                        [fuser_bin, "-m", target],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=4,
+                        shell=False,
+                        check=False,
+                    )
+                    tokens = (proc.stdout + " " + proc.stderr).replace(":", " ").split()
+                    for tok in tokens:
+                        digits = tok.rstrip("cemrf")
+                        if not digits.isdigit():
+                            continue
+                        pid = int(digits)
+                        if pid <= 1 or pid in blockers_by_pid:
+                            continue
+                        is_anodo = pid == self_pid
+                        blockers_by_pid[pid] = {
+                            "pid": pid,
+                            "name": "Ánodo" if is_anodo else f"Proceso externo ({pid})",
+                            "command": "Ánodo" if is_anodo else f"PID {pid} (detalle restringido)",
+                            "paths": [target],
+                            "isAnodo": is_anodo,
+                            "canKill": (not is_anodo) and (pid != parent_pid),
+                        }
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+        return sorted(
+            blockers_by_pid.values(),
+            key=lambda b: (0 if b["isAnodo"] else 1, b["name"].lower(), b["pid"]),
+        )
+
+    @staticmethod
+    def _format_blockers_message(
+        vault_name: str, blockers: list[dict[str, Any]], err: str
+    ) -> str:
+        if not blockers:
+            return f'No se pudo desmontar el baúl "{vault_name}" ({err or "recurso ocupado"}).'
+        labels: list[str] = []
+        for b in blockers[:5]:
+            if b["isAnodo"]:
+                if b.get("paths"):
+                    first_name = os.path.basename(b["paths"][0]) or b["paths"][0]
+                    extra = f" +{len(b['paths']) - 1}" if len(b["paths"]) > 1 else ""
+                    labels.append(f"Ánodo ({first_name}{extra})")
+                else:
+                    labels.append("Ánodo")
+            else:
+                labels.append(f"{b['name']} (PID {b['pid']})")
+        if len(blockers) > 5:
+            labels.append(f"y {len(blockers) - 5} más")
+        return f'El baúl "{vault_name}" está ocupado por: {", ".join(labels)}.'
+
+    def _retry_unmount_briefly(
+        self, mount_dir: str, delays: tuple[float, ...] = (0.12, 0.16, 0.22, 0.3)
+    ) -> tuple[bool, str]:
+        ok, err = self._unmount_dir(mount_dir)
+        if ok:
+            return True, ""
+        for delay in delays:
+            time.sleep(delay)
+            ok, err = self._unmount_dir(mount_dir)
+            if ok:
+                return True, ""
+        return False, err
+
+    def _terminate_verified_blockers(
+        self, mount_dir: str, requested_pids: set[int]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Envía SIGTERM (y SIGKILL si persiste) únicamente a PIDs verificados que ocupan mount_dir."""
+        current = self.find_mount_blockers(mount_dir)
+        targets = [
+            b
+            for b in current
+            if (not b["isAnodo"]) and b["canKill"] and int(b["pid"]) in requested_pids
+        ]
+        killed: list[dict[str, Any]] = []
+        permission_denied = False
+        active_pids: list[int] = []
+
+        for b in targets:
+            pid = int(b["pid"])
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed.append({"pid": pid, "name": b["name"], "signal": "SIGTERM"})
+                active_pids.append(pid)
+            except ProcessLookupError:
+                killed.append({"pid": pid, "name": b["name"], "signal": "EXITED"})
+            except PermissionError:
+                permission_denied = True
+
+        if not active_pids:
+            return killed, permission_denied
+
+        # Esperar hasta ~1.0s para que cierren de forma ordenada antes de escalar a SIGKILL
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            still_alive = [p for p in active_pids if self._pid_alive(p)]
+            if not still_alive:
+                break
+            time.sleep(0.1)
+
+        remaining = [p for p in active_pids if self._pid_alive(p)]
+        if remaining:
+            recheck_pids = {
+                int(b["pid"])
+                for b in self.find_mount_blockers(mount_dir)
+                if (not b["isAnodo"]) and b["canKill"]
+            }
+            for pid in remaining:
+                if pid not in recheck_pids:
+                    continue
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    for item in killed:
+                        if item["pid"] == pid:
+                            item["signal"] = "SIGKILL"
+                            break
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    permission_denied = True
+
+        return killed, permission_denied
 
     def _notify_opened(self, vault: dict[str, Any], method: str, actor: str) -> None:
         if self.on_vault_opened:
@@ -1384,31 +1780,111 @@ class VaultManager:
             shutil.rmtree(dst_tmp_mount, ignore_errors=True)
 
     # ---- Cierre manual y automático (10 min de inactividad) ----
-    def close_vault(
+    def close_vault_detailed(
         self,
         vault_id: str,
         actor: str,
         actor_role: str,
         auto_reason: str | None = None,
+        force_kill_pids: list[int] | None = None,
     ) -> dict[str, Any]:
         v = self._find_owned(vault_id, actor)
         if not v:
             raise LookupError("Baúl cifrado no encontrado.")
-        if not self._is_mounted(v["mountDir"]):
+        mount_dir = v["mountDir"]
+        if not self._is_mounted(mount_dir):
+            self.release_handles_under(mount_dir)
             with self._lock:
                 self._last_activity.pop(vault_id, None)
                 self._session_keyfiles.pop(vault_id, None)
-            return self._public_view(v)
-        ok, err = self._unmount_dir(v["mountDir"])
+            return {
+                "vault": self._public_view(v),
+                "releasedAnodoCount": 0,
+                "killedProcesses": [],
+            }
+
+        released_count = 0
+        killed_procs: list[dict[str, Any]] = []
+        permission_denied = False
+
+        ok, err = self._unmount_dir(mount_dir)
+
         if not ok:
+            # 1) Si Ánodo tiene archivos abiertos (stream de video, descarga, subida), liberarlos automáticamente
+            blockers = self.find_mount_blockers(mount_dir)
+            has_anodo = any(b["isAnodo"] for b in blockers) or bool(self._handles_under(mount_dir))
+            if has_anodo:
+                released_count = self.release_handles_under(mount_dir)
+                if released_count > 0:
+                    ok, err = self._retry_unmount_briefly(mount_dir)
+
+        if not ok and force_kill_pids:
+            # 2) Solo si el usuario confirmó matar procesos externos verificados
+            safe_pids = {
+                int(p)
+                for p in force_kill_pids
+                if isinstance(p, int) and not isinstance(p, bool) and p > 1
+            }
+            if safe_pids:
+                killed_procs, permission_denied = self._terminate_verified_blockers(
+                    mount_dir, safe_pids
+                )
+                if killed_procs:
+                    ok, err = self._retry_unmount_briefly(mount_dir)
+
+        if not ok:
+            remaining = self.find_mount_blockers(mount_dir)
+            external_killable = [b for b in remaining if (not b["isAnodo"]) and b["canKill"]]
+            lower_err = (err or "").lower()
+            is_busy = bool(remaining) or ("busy" in lower_err) or ("ocupado" in lower_err)
+            if is_busy:
+                msg = self._format_blockers_message(v["name"], remaining, err)
+                if permission_denied:
+                    msg += " Permisos insuficientes para finalizar uno o más procesos."
+                raise VaultBusyError(
+                    msg,
+                    vault_id=vault_id,
+                    vault_name=v["name"],
+                    blockers=remaining,
+                    can_kill_external=bool(external_killable),
+                    released_anodo_count=released_count,
+                    permission_denied=permission_denied,
+                )
             raise RuntimeError(
-                f"No se pudo desmontar el baúl cifrado ({err or '¿hay archivos en uso?'})."
+                f"No se pudo desmontar el baúl cifrado ({err or 'error al ejecutar fusermount'})."
             )
+
         with self._lock:
             self._last_activity.pop(vault_id, None)
             self._session_keyfiles.pop(vault_id, None)
         v["lastClosedAt"] = now_iso()
         self.store.upsert_vault(v)
+
+        if released_count > 0:
+            evt = self.store.add_event(
+                "info",
+                "baul",
+                actor,
+                actor_role,
+                f"Ánodo liberó archivos en uso: {v['name']}",
+                f"Se liberaron {released_count} archivo(s) interno(s) (stream/descarga/subida) para desmontar el baúl.",
+            )
+            self.on_event(evt)
+
+        if killed_procs:
+            killed_summary = ", ".join(
+                f"{p['name']} (PID {p['pid']}, {p['signal']})" for p in killed_procs
+            )
+            evt = self.store.add_event(
+                "warning",
+                "baul",
+                actor,
+                actor_role,
+                f"Procesos cerrados para desmontar baúl: {v['name']}",
+                f"Procesos finalizados por solicitud de {actor}: {killed_summary}.",
+            )
+            self.on_event(evt)
+
         if auto_reason:
             evt = self.store.add_event(
                 "info",
@@ -1419,7 +1895,28 @@ class VaultManager:
                 auto_reason,
             )
             self.on_event(evt)
-        return self._public_view(v)
+
+        return {
+            "vault": self._public_view(v),
+            "releasedAnodoCount": released_count,
+            "killedProcesses": killed_procs,
+        }
+
+    def close_vault(
+        self,
+        vault_id: str,
+        actor: str,
+        actor_role: str,
+        auto_reason: str | None = None,
+        force_kill_pids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        return self.close_vault_detailed(
+            vault_id,
+            actor,
+            actor_role,
+            auto_reason=auto_reason,
+            force_kill_pids=force_kill_pids,
+        )["vault"]
 
     def enforce_idle_locks(self) -> list[str]:
         """Cierra cualquier baúl montado con cierre automático activo que supere su tiempo límite."""
@@ -1451,6 +1948,9 @@ class VaultManager:
                 idle_sec = now_wall - last_epoch
             if idle_sec >= limit_sec:
                 ok, _ = self._unmount_dir(v["mountDir"])
+                if not ok and self._handles_under(v["mountDir"]):
+                    self.release_handles_under(v["mountDir"])
+                    ok, _ = self._retry_unmount_briefly(v["mountDir"])
                 if ok:
                     with self._lock:
                         self._last_activity.pop(v["id"], None)

@@ -11,9 +11,10 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 
 from .battery import BatteryMonitor
 from .db import SQLiteStore, now_iso
@@ -44,7 +45,7 @@ from .security import (
 from .security_monitor import SecurityMonitor, extract_client_ip
 from .telegram_bot import TelegramNotifier
 from .telemetry import TelemetryCollector, get_suggested_os_user, list_os_users
-from .vault_manager import VaultManager, VaultOwnershipError
+from .vault_manager import VaultBusyError, VaultManager, VaultOwnershipError
 
 RAW_AUTH_MODE = os.environ.get("AUTH_MODE", "auto").lower()
 _raw_pam = os.environ.get("PAM_SERVICE", "login")
@@ -1185,6 +1186,48 @@ async def media_ticket(request: Request, user: dict[str, Any] = Depends(require_
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
 
+def _iter_tracked_file(file_path: Path, start: int, length: int, kind: str = "stream"):
+    cancel_event = threading.Event()
+    io_lock = threading.Lock()
+    f = open(file_path, "rb")
+    handle_id = vault_manager.register_open_handle(
+        file_path,
+        kind=kind,
+        cancel_event=cancel_event,
+        io_lock=io_lock,
+        file_obj=f,
+    )
+    try:
+        if start > 0:
+            with io_lock:
+                if cancel_event.is_set():
+                    return
+                f.seek(start)
+        remaining = length
+        while remaining > 0:
+            if cancel_event.is_set():
+                break
+            with io_lock:
+                if cancel_event.is_set():
+                    break
+                try:
+                    chunk = f.read(min(65536, remaining))
+                except (ValueError, OSError):
+                    break
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+    finally:
+        vault_manager.unregister_open_handle(handle_id)
+        with io_lock:
+            try:
+                if not f.closed:
+                    f.close()
+            except (OSError, ValueError):
+                pass
+
+
 @app.get("/api/files/stream")
 def stream_media(ticket: str = Query(default=""), range_hdr: str | None = Header(default=None, alias="range")):
     payload = verify_media_ticket(ticket)
@@ -1208,7 +1251,7 @@ def stream_media(ticket: str = Query(default=""), range_hdr: str | None = Header
 
     file_path: Path = info["fullPath"]
     _touch_vault_path(str(file_path), payload["sub"])
-    total = info["sizeBytes"]
+    total = int(info["sizeBytes"])
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Disposition": "inline",
@@ -1216,6 +1259,9 @@ def stream_media(ticket: str = Query(default=""), range_hdr: str | None = Header
         "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff",
     }
+
+    if total <= 0:
+        return Response(status_code=200, media_type=info["mimeType"], headers=headers)
 
     if range_hdr and range_hdr.startswith("bytes="):
         parts = range_hdr[6:].split("-", 1)
@@ -1226,21 +1272,20 @@ def stream_media(ticket: str = Query(default=""), range_hdr: str | None = Header
         length = end - start + 1
         headers["Content-Range"] = f"bytes {start}-{end}/{total}"
         headers["Content-Length"] = str(length)
+        return StreamingResponse(
+            _iter_tracked_file(file_path, start, length, kind="stream"),
+            status_code=206,
+            media_type=info["mimeType"],
+            headers=headers,
+        )
 
-        def _iter_range():
-            with open(file_path, "rb") as f:
-                f.seek(start)
-                remaining = length
-                while remaining > 0:
-                    chunk = f.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    yield chunk
-
-        return StreamingResponse(_iter_range(), status_code=206, media_type=info["mimeType"], headers=headers)
-
-    return FileResponse(file_path, media_type=info["mimeType"], headers=headers)
+    headers["Content-Length"] = str(total)
+    return StreamingResponse(
+        _iter_tracked_file(file_path, 0, total, kind="stream"),
+        status_code=200,
+        media_type=info["mimeType"],
+        headers=headers,
+    )
 
 
 @app.get("/api/files/download")
@@ -1250,7 +1295,21 @@ def download_file(path: str = Query(default=""), user: dict[str, Any] = Depends(
             path, _make_forbidden_checker(user["username"]), username=user["username"]
         )
         _touch_vault_path(str(full), user["username"])
-        return FileResponse(full, filename=name, media_type="application/octet-stream")
+        safe_ascii = re.sub(r'[^A-Za-z0-9._ -]', "_", name) or "archivo"
+        headers = {
+            "Content-Disposition": f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{quote(name, safe='')}",
+            "Content-Length": str(full.stat().st_size),
+            "X-Content-Type-Options": "nosniff",
+        }
+        total = int(full.stat().st_size)
+        if total <= 0:
+            return Response(status_code=200, media_type="application/octet-stream", headers=headers)
+        return StreamingResponse(
+            _iter_tracked_file(full, 0, total, kind="download"),
+            status_code=200,
+            media_type="application/octet-stream",
+            headers=headers,
+        )
     except FileAccessError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
@@ -1306,19 +1365,44 @@ async def upload_file(
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"No se pudo crear archivo temporal: {exc}")
 
+    cancel_event = threading.Event()
+    io_lock = threading.Lock()
+    handle_id: str | None = None
+    out_handle = None
     try:
-        with os.fdopen(fd, "wb") as out:
-            async for chunk in request.stream():
-                if not chunk:
-                    continue
-                bytes_written += len(chunk)
-                if bytes_written > MAX_UPLOAD_BYTES:
-                    limit_mb = MAX_UPLOAD_BYTES // (1024 * 1024)
+        out_handle = os.fdopen(fd, "wb")
+        handle_id = vault_manager.register_open_handle(
+            tmp_path,
+            kind="upload",
+            cancel_event=cancel_event,
+            io_lock=io_lock,
+            file_obj=out_handle,
+        )
+        async for chunk in request.stream():
+            if cancel_event.is_set():
+                raise HTTPException(
+                    status_code=409,
+                    detail="Subida cancelada porque el baúl fue desmontado.",
+                )
+            if not chunk:
+                continue
+            bytes_written += len(chunk)
+            if bytes_written > MAX_UPLOAD_BYTES:
+                limit_mb = MAX_UPLOAD_BYTES // (1024 * 1024)
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"El archivo supera el límite máximo de {limit_mb} MB.",
+                )
+            with io_lock:
+                if cancel_event.is_set() or out_handle.closed:
                     raise HTTPException(
-                        status_code=413,
-                        detail=f"El archivo supera el límite máximo de {limit_mb} MB.",
+                        status_code=409,
+                        detail="Subida cancelada porque el baúl fue desmontado.",
                     )
-                out.write(chunk)
+                out_handle.write(chunk)
+        with io_lock:
+            if not out_handle.closed:
+                out_handle.close()
         os.replace(str(tmp_path), str(target_full))
     except HTTPException:
         try:
@@ -1338,6 +1422,15 @@ async def upload_file(
         except OSError:
             pass
         raise HTTPException(status_code=500, detail=f"Error guardando archivo: {exc}")
+    finally:
+        vault_manager.unregister_open_handle(handle_id)
+        if out_handle is not None:
+            with io_lock:
+                try:
+                    if not out_handle.closed:
+                        out_handle.close()
+                except (OSError, ValueError):
+                    pass
 
     _touch_vault_path(str(target_full), user["username"])
     emit_event(
@@ -1836,19 +1929,72 @@ async def restore_vault_backup(
 
 
 @app.post("/api/vaults/{vault_id}/close")
-def close_vault(vault_id: str, user: dict[str, Any] = Depends(require_permission("vault:manage"))):
+async def close_vault(
+    vault_id: str,
+    request: Request,
+    user: dict[str, Any] = Depends(require_permission("vault:manage")),
+):
+    force_kill_pids: list[int] | None = None
     try:
-        vault = vault_manager.close_vault(vault_id, user["username"], user["roleName"])
+        raw_body = await request.body()
+        if raw_body and raw_body.strip():
+            body = json.loads(raw_body.decode("utf-8"))
+            if isinstance(body, dict) and isinstance(body.get("forceKillPids"), list):
+                force_kill_pids = [
+                    int(p)
+                    for p in body["forceKillPids"]
+                    if isinstance(p, int) and not isinstance(p, bool) and p > 1
+                ]
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Cuerpo JSON inválido.")
+
+    try:
+        result = await asyncio.get_running_loop().run_in_executor(
+            None,
+            lambda: vault_manager.close_vault_detailed(
+                vault_id,
+                user["username"],
+                user["roleName"],
+                force_kill_pids=force_kill_pids,
+            ),
+        )
+        vault = result["vault"]
+        released = int(result.get("releasedAnodoCount") or 0)
+        killed = result.get("killedProcesses") or []
+        notes: list[str] = []
+        if released > 0:
+            notes.append(f"se liberaron {released} archivo(s) en uso por Ánodo")
+        if killed:
+            notes.append(
+                "se cerraron: " + ", ".join(f"{p['name']} (PID {p['pid']})" for p in killed)
+            )
+        suffix = f" ({'; '.join(notes)})" if notes else ""
         return {
             "ok": True,
-            "message": f"Baúl \"{vault['name']}\" cerrado correctamente.",
+            "message": f"Baúl \"{vault['name']}\" cerrado correctamente{suffix}.",
             "vault": vault,
+            "releasedAnodoCount": released,
+            "killedProcesses": killed,
             **_vaults_meta(user["username"]),
         }
     except VaultOwnershipError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except VaultBusyError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": str(exc),
+                "code": "vault_busy",
+                "vaultId": exc.vault_id,
+                "vaultName": exc.vault_name,
+                "blockers": exc.blockers,
+                "canKillExternal": exc.can_kill_external,
+                "releasedAnodoCount": exc.released_anodo_count,
+                "permissionDenied": exc.permission_denied,
+            },
+        )
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
