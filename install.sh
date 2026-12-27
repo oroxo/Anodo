@@ -30,6 +30,7 @@ SSL_DOMAIN=""
 SSL_EMAIL=""
 SSL_WEBROOT=""
 SSL_MODE=""
+DUCKDNS_TOKEN="${DUCKDNS_TOKEN:-}"
 SSL_AUTO_RENEW="false"
 SSL_STAGING="false"
 SSL_CERT_PATH=""
@@ -139,6 +140,10 @@ while [[ $# -gt 0 ]]; do
       SSL_MODE="$2"
       shift 2
       ;;
+    --duckdns-token)
+      DUCKDNS_TOKEN="$2"
+      shift 2
+      ;;
     --ssl-auto-renew)
       SSL_AUTO_RENEW="true"
       shift
@@ -172,7 +177,8 @@ Opciones:
   --auto-update           Instala un systemd timer/cron que ejecuta --update cada 15 min
   --ssl-domain <dominio>  Solicita certificado Let's Encrypt para el dominio y activa HTTPS en la interfaz
   --ssl-email <correo>    Correo requerido por Let's Encrypt junto con --ssl-domain
-  --ssl-mode <modo>       Método HTTP-01: uvicorn (por defecto en FastAPI), standalone o webroot
+  --ssl-mode <modo>       Método ACME: uvicorn (HTTP-01 por defecto), apache, standalone, webroot o duckdns (DNS-01 sin puerto 80)
+  --duckdns-token <token> Token de DuckDNS para validación DNS-01 (permite HTTPS sin abrir el puerto 80)
   --ssl-webroot <ruta>    Usa modo webroot de certbot en lugar de uvicorn/standalone (puerto 80 en uso)
   --ssl-auto-renew        Configura renovación automática (systemd timer o cron) con recarga del servicio
   --ssl-staging           Usa el entorno de pruebas (staging) de Let's Encrypt
@@ -284,9 +290,25 @@ if [[ -n "${SSL_WEBROOT}" && -z "${SSL_DOMAIN}" ]]; then
   echo "Error: --ssl-webroot requiere especificar --ssl-domain." >&2
   exit 1
 fi
-if [[ -n "${SSL_MODE}" && "${SSL_MODE}" != "uvicorn" && "${SSL_MODE}" != "standalone" && "${SSL_MODE}" != "webroot" ]]; then
-  echo "Error: --ssl-mode debe ser 'uvicorn', 'standalone' o 'webroot'." >&2
+if [[ -n "${SSL_MODE}" && "${SSL_MODE}" != "uvicorn" && "${SSL_MODE}" != "standalone" && "${SSL_MODE}" != "webroot" && "${SSL_MODE}" != "apache" && "${SSL_MODE}" != "duckdns" ]]; then
+  echo "Error: --ssl-mode debe ser 'uvicorn', 'apache', 'standalone', 'webroot' o 'duckdns'." >&2
   exit 1
+fi
+if [[ -n "${DUCKDNS_TOKEN}" ]]; then
+  if ! [[ "${DUCKDNS_TOKEN}" =~ ^[a-zA-Z0-9-]{8,128}$ ]]; then
+    echo "Error: formato inválido para --duckdns-token." >&2
+    exit 1
+  fi
+  if [[ -z "${SSL_DOMAIN}" ]]; then
+    echo "Error: --duckdns-token requiere especificar --ssl-domain." >&2
+    exit 1
+  fi
+fi
+if [[ "${SSL_MODE}" == "duckdns" && -n "${SSL_DOMAIN}" ]]; then
+  if ! [[ "${SSL_DOMAIN,,}" =~ \.duckdns\.org$ ]]; then
+    echo "Error: --ssl-mode duckdns requiere un dominio *.duckdns.org (recibido: ${SSL_DOMAIN})." >&2
+    exit 1
+  fi
 fi
 
 detect_arch() {
@@ -671,6 +693,9 @@ run_remote_ssh() {
   if [[ -n "${SSL_MODE}" ]]; then
     forward_args+=(--ssl-mode "${SSL_MODE}")
   fi
+  if [[ -n "${DUCKDNS_TOKEN}" ]]; then
+    forward_args+=(--duckdns-token "${DUCKDNS_TOKEN}")
+  fi
   if [[ "${SSL_AUTO_RENEW}" == "true" ]]; then
     forward_args+=(--ssl-auto-renew)
   fi
@@ -954,6 +979,80 @@ install_certbot() {
   echo "==> Certbot listo: ${CERTBOT_BIN} ($("${CERTBOT_BIN}" --version 2>&1 | head -n 1))"
 }
 
+has_apache_server() {
+  command -v apache2 >/dev/null 2>&1 \
+    || command -v httpd >/dev/null 2>&1 \
+    || command -v apache2ctl >/dev/null 2>&1 \
+    || command -v apachectl >/dev/null 2>&1
+}
+
+detect_apache_webroot() {
+  local docroot=""
+  local ctl=""
+  if command -v apache2ctl >/dev/null 2>&1; then
+    ctl="apache2ctl"
+  elif command -v apachectl >/dev/null 2>&1; then
+    ctl="apachectl"
+  fi
+  if [[ -n "${ctl}" ]]; then
+    docroot="$("${ctl}" -S 2>/dev/null | sed -nE 's/.*Main DocumentRoot: "([^"]+)".*/\1/p' | head -n 1 || true)"
+  fi
+  if [[ -n "${docroot}" && -d "${docroot}" ]]; then
+    echo "${docroot}"
+    return 0
+  fi
+  local candidate=""
+  for candidate in "/var/www/html" "/srv/http" "/var/www/localhost/htdocs"; do
+    if [[ -d "${candidate}" ]]; then
+      echo "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+has_certbot_apache_plugin() {
+  local certbot_bin="$1"
+  "${certbot_bin}" plugins --text 2>/dev/null | grep -qiE '^\*[[:space:]]*apache[[:space:]]*$'
+}
+
+install_certbot_apache_plugin() {
+  local certbot_bin="$1"
+  if has_certbot_apache_plugin "${certbot_bin}"; then
+    return 0
+  fi
+
+  echo "==> Instalando plugin de Apache para Certbot..."
+  if [[ "${certbot_bin}" == "/opt/certbot/bin/certbot" || "$(readlink -f "${certbot_bin}" 2>/dev/null || true)" == "/opt/certbot/bin/certbot" ]]; then
+    /opt/certbot/bin/pip install --quiet certbot-apache || true
+  elif command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y || true
+    apt-get install -y python3-certbot-apache || apt-get install -y --no-install-recommends python3-certbot-apache || true
+  elif command -v dnf >/dev/null 2>&1; then
+    if ! dnf install -y python3-certbot-apache; then
+      dnf install -y epel-release || true
+      dnf makecache -y || true
+      dnf install -y python3-certbot-apache || true
+    fi
+  elif command -v yum >/dev/null 2>&1; then
+    if ! yum install -y python3-certbot-apache; then
+      yum install -y epel-release || true
+      yum makecache -y || true
+      yum install -y python3-certbot-apache || true
+    fi
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache certbot-apache || true
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm certbot-apache || true
+  fi
+
+  if has_certbot_apache_plugin "${certbot_bin}"; then
+    return 0
+  fi
+  return 1
+}
+
 setup_ssl_deploy_hook() {
   local target_dir="$1"
   local hook_dir="/etc/letsencrypt/renewal-hooks/deploy"
@@ -1040,9 +1139,70 @@ EOF
   printf '%s|%s\n' "${pre_hook}" "${post_hook}"
 }
 
+setup_ssl_duckdns_hooks() {
+  local token="$1"
+  local cred_file="/etc/letsencrypt/duckdns.env"
+  local hook_dir="/etc/letsencrypt/renewal-hooks"
+  local auth_hook="${hook_dir}/${SERVICE_NAME}-duckdns-auth.sh"
+  local cleanup_hook="${hook_dir}/${SERVICE_NAME}-duckdns-cleanup.sh"
+
+  mkdir -p "${hook_dir}"
+  umask 077
+  printf 'DUCKDNS_TOKEN=%q\n' "${token}" > "${cred_file}"
+  chmod 600 "${cred_file}"
+
+  cat > "${auth_hook}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${cred_file}"
+domain="\${CERTBOT_DOMAIN:-}"
+domain="\${domain,,}"
+sub="\${domain%.duckdns.org}"
+sub="\${sub#\*.}"
+if [[ -z "\${sub}" || -z "\${DUCKDNS_TOKEN:-}" ]]; then
+  echo "Error: falta subdominio o DUCKDNS_TOKEN en ${cred_file}." >&2
+  exit 1
+fi
+url="https://www.duckdns.org/update?domains=\${sub}&token=\${DUCKDNS_TOKEN}&txt=\${CERTBOT_VALIDATION}"
+if command -v curl >/dev/null 2>&1; then
+  resp="\$(curl -fsS --max-time 20 "\${url}")"
+else
+  resp="\$(python3 -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1], timeout=20).read().decode().strip())' "\${url}")"
+fi
+if [[ "\${resp}" != "OK" ]]; then
+  echo "Error: DuckDNS rechazó la actualización TXT (respuesta: \${resp}). Verifica tu token y subdominio '\${sub}'." >&2
+  exit 1
+fi
+sleep 30
+EOF
+  chmod 700 "${auth_hook}"
+
+  cat > "${cleanup_hook}" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${cred_file}"
+domain="\${CERTBOT_DOMAIN:-}"
+domain="\${domain,,}"
+sub="\${domain%.duckdns.org}"
+sub="\${sub#\*.}"
+if [[ -n "\${sub}" && -n "\${DUCKDNS_TOKEN:-}" ]]; then
+  url="https://www.duckdns.org/update?domains=\${sub}&token=\${DUCKDNS_TOKEN}&txt=&clear=true"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 20 "\${url}" >/dev/null 2>&1 || true
+  else
+    python3 -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=20).read()' "\${url}" >/dev/null 2>&1 || true
+  fi
+fi
+EOF
+  chmod 700 "${cleanup_hook}"
+  printf '%s|%s\n' "${auth_hook}" "${cleanup_hook}"
+}
+
 resolve_ssl_mode() {
   if [[ -n "${SSL_MODE}" ]]; then
     echo "${SSL_MODE}"
+  elif [[ -n "${DUCKDNS_TOKEN}" ]]; then
+    echo "duckdns"
   elif [[ -n "${SSL_WEBROOT}" ]]; then
     echo "webroot"
   else
@@ -1129,13 +1289,54 @@ setup_letsencrypt() {
   fi
 
   install_certbot
+  local certbot_bin="${CERTBOT_BIN}"
+  if [[ -z "${certbot_bin}" ]]; then
+    certbot_bin="$(find_certbot_bin)"
+  fi
   local mode
   mode="$(resolve_ssl_mode)"
   local certbot_args=(certonly --non-interactive --agree-tos --keep-until-expiring --email "${SSL_EMAIL}" -d "${SSL_DOMAIN}")
   local tmp_uvicorn_pid=""
   local acme_webroot="${target_dir}/acme-webroot"
 
-  if [[ "${mode}" == "webroot" ]]; then
+  if [[ "${mode}" == "duckdns" ]]; then
+    if ! [[ "${SSL_DOMAIN,,}" =~ \.duckdns\.org$ ]]; then
+      echo "Error: --ssl-mode duckdns requiere un dominio *.duckdns.org (recibido: ${SSL_DOMAIN})." >&2
+      exit 1
+    fi
+    local duck_token="${DUCKDNS_TOKEN}"
+    if [[ -z "${duck_token}" && -f "/etc/letsencrypt/duckdns.env" ]]; then
+      duck_token="$(read_env_var "/etc/letsencrypt/duckdns.env" "DUCKDNS_TOKEN")"
+    fi
+    if [[ -z "${duck_token}" ]]; then
+      echo "Error: --ssl-mode duckdns requiere --duckdns-token <TOKEN> (tu token de https://www.duckdns.org)." >&2
+      exit 1
+    fi
+    local duck_hooks auth_hook cleanup_hook
+    duck_hooks="$(setup_ssl_duckdns_hooks "${duck_token}")"
+    auth_hook="${duck_hooks%%|*}"
+    cleanup_hook="${duck_hooks##*|}"
+    certbot_args+=(--manual --preferred-challenges dns --manual-auth-hook "${auth_hook}" --manual-cleanup-hook "${cleanup_hook}")
+  elif [[ "${mode}" == "apache" ]]; then
+    if ! has_apache_server; then
+      echo "Error: Apache (apache2/httpd) no está instalado en el servidor. Instálalo o usa otro --ssl-mode." >&2
+      exit 1
+    fi
+    if install_certbot_apache_plugin "${certbot_bin}"; then
+      echo "==> Usando plugin Apache de Certbot (certonly --apache) sin modificar tus VirtualHosts..."
+      certbot_args+=(--apache)
+    else
+      local apache_docroot=""
+      apache_docroot="$(detect_apache_webroot || true)"
+      if [[ -n "${apache_docroot}" ]]; then
+        echo "Advertencia: no se pudo activar el plugin Apache de Certbot; usando DocumentRoot detectado (${apache_docroot}) en modo webroot..." >&2
+        certbot_args+=(--webroot -w "${apache_docroot}")
+      else
+        echo "Error: no se encontró el plugin python3-certbot-apache ni el DocumentRoot de Apache. Instala python3-certbot-apache o usa --ssl-webroot <ruta>." >&2
+        exit 1
+      fi
+    fi
+  elif [[ "${mode}" == "webroot" ]]; then
     if [[ -z "${SSL_WEBROOT}" || ! -d "${SSL_WEBROOT}" ]]; then
       echo "Error: el directorio indicado en --ssl-webroot no existe: ${SSL_WEBROOT}" >&2
       exit 1
@@ -1163,7 +1364,11 @@ setup_letsencrypt() {
       echo "==> Usando uvicorn activo de Ánodo en el puerto 80 para validar Let's Encrypt..."
     else
       if ! python3 -c "import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('0.0.0.0', 80)); s.close()" 2>/dev/null; then
-        echo "Error: el puerto 80 ya está ocupado por otro proceso. Usa --ssl-webroot <ruta> o libera el puerto 80." >&2
+        if has_apache_server; then
+          echo "Error: el puerto 80 ya está ocupado (Apache detectado). Usa --ssl-mode apache o --ssl-webroot <ruta>." >&2
+        else
+          echo "Error: el puerto 80 ya está ocupado por otro proceso. Usa --ssl-webroot <ruta> o libera el puerto 80." >&2
+        fi
         exit 1
       fi
       echo "==> Iniciando uvicorn (backend.acme_app:app) temporalmente en el puerto 80 para validar ${SSL_DOMAIN}..."
@@ -1201,11 +1406,6 @@ setup_letsencrypt() {
     certbot_args+=(--staging)
   fi
 
-  local certbot_bin="${CERTBOT_BIN}"
-  if [[ -z "${certbot_bin}" ]]; then
-    certbot_bin="$(find_certbot_bin)"
-  fi
-
   echo "==> Solicitando/verificando certificado Let's Encrypt para ${SSL_DOMAIN} (modo ${mode})..."
   local cb_rc=0
   "${certbot_bin}" "${certbot_args[@]}" || cb_rc=$?
@@ -1218,6 +1418,17 @@ setup_letsencrypt() {
     if [[ "${mode}" == "uvicorn" && -f "/var/log/${SERVICE_NAME}-acme.log" ]]; then
       echo "Últimas líneas de /var/log/${SERVICE_NAME}-acme.log:" >&2
       tail -n 20 "/var/log/${SERVICE_NAME}-acme.log" >&2 || true
+    fi
+    if [[ "${mode}" == "uvicorn" || "${mode}" == "apache" || "${mode}" == "standalone" || "${mode}" == "webroot" ]]; then
+      echo "" >&2
+      echo "Diagnóstico: si Certbot reportó 'Timeout during connect', el puerto TCP 80 no es accesible desde Internet." >&2
+      echo "  1. Verifica el firewall del servidor (ej.: sudo ufw allow 80/tcp)." >&2
+      echo "  2. Configura el reenvío de puertos (port forwarding) del puerto 80 TCP en tu router hacia este servidor." >&2
+      echo "  3. Confirma que tu ISP no bloquee el puerto 80 entrante." >&2
+      if [[ "${SSL_DOMAIN,,}" =~ \.duckdns\.org$ ]]; then
+        echo "  Alternativa sin abrir el puerto 80 (DNS-01 con DuckDNS):" >&2
+        echo "    vuelve a ejecutar con: --ssl-mode duckdns --duckdns-token <TU_TOKEN_DUCKDNS>" >&2
+      fi
     fi
     exit "${cb_rc}"
   fi

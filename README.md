@@ -7,18 +7,22 @@ Panel web de administración y monitoreo para servidores Linux, diseñado como a
 ## Características principales
 
 - **Telemetría en tiempo real (`/ws`)**: supervisión continua de CPU, memoria RAM, uso de disco, carga del sistema, red y procesos mediante WebSocket.
+- **Detección condicional de temperatura**: si el servidor expone sensores térmicos (`hwmon` o `thermal_zone`), el resumen muestra una tarjeta adicional con la temperatura actual y permite configurar alertas por umbral vía Telegram.
 - **Detección condicional de batería y UPS**: las tarjetas de energía y las estadísticas de descarga solo se muestran en el resumen cuando el equipo dispone de una batería (`/sys/class/power_supply`) o un UPS (NUT) detectado.
 - **Gestión de energía y apagado controlado**: cambio de perfiles de energía (`ahorro`, `equilibrado`, `rendimiento`), configuración del umbral crítico de batería para apagado automático y envío de notificación previa por Telegram.
 - **Control de servicios y FastAPI**: monitoreo y control de unidades `systemd`, comprobación TCP y gestión completa de aplicaciones FastAPI con creación/mantenimiento de entornos virtuales (`venv`).
 - **Visor de archivos integrado**:
   - Navegación en lista o cuadrícula, búsqueda, breadcrumbs, creación de carpetas, renombrado y eliminación.
+  - Ordenamiento desplegable y opción para mostrar/ocultar archivos ocultos (ocultos por defecto y guardados en el perfil del usuario activo).
+  - Carga de archivos desde el dispositivo (botón en barra y opción en menú contextual), selección haciendo clic en toda la fila, resaltado al pasar el cursor y fila activa en vista lista.
+  - En vista móvil, el visor se desplaza automáticamente hasta el archivo abierto.
   - Editor de texto y código con detección automática de lenguaje de programación, resaltado de sintaxis, numeración de líneas y atajo `Ctrl+S` / `Cmd+S`.
   - Visualizador de imágenes con ajuste a pantalla / tamaño real y reproductor de video con streaming autenticado mediante tickets temporales.
-  - Menú contextual con botón derecho del ratón (abrir, editar código, descargar, copiar ruta, renombrar y eliminar).
+  - Menú contextual con botón derecho del ratón (abrir, editar código, cargar archivos, descargar, copiar ruta, renombrar y eliminar).
   - Barra de acceso rápido para abrir y cerrar los baúles cifrados del usuario activo.
-- **Baúles cifrados privados (EncFS)**: cada usuario registra y gestiona sus propios baúles cifrados; ningún otro usuario puede verlos, abrirlos ni explorarlos desde Ánodo. La contraseña se envía únicamente por `stdin` y no se almacena.
+- **Baúles cifrados privados (EncFS)**: asistente interactivo para explorar carpetas del servidor y registrar baúles existentes o crear nuevos baúles desde cero. Cada usuario gestiona únicamente sus propios baúles; la contraseña se envía solo por `stdin` y no se almacena.
 - **OpenVPN**: administración de usuarios VPN, generación/descarga de perfiles `.ovpn`, revocación de certificados y monitoreo de sesiones activas en tiempo real.
-- **Alertas y bot interactivo de Telegram**: avisos ante eventos críticos (incluyendo apagado del equipo) y control remoto del servidor mediante comandos autorizados.
+- **Alertas y bot interactivo de Telegram**: avisos ante eventos críticos (incluyendo temperatura y apagado del equipo) y control remoto mediante comandos autorizados por **nombre de usuario de Telegram** configurado por cuenta. Los usuarios no autorizados reciben una respuesta indicando que no tienen privilegios.
 - **Autenticación y control de acceso (RBAC)**: integración nativa con Linux PAM (`/etc/pam.d/anodo`), contraseñas locales cifradas con `scrypt`, permisos granulares por usuario y auditoría de eventos.
 - **Internacionalización (ES / EN)**: interfaz completa en español e inglés configurable desde **Parámetros de usuario** o por un administrador en el módulo **Accesos**, guardada en SQLite3 por cuenta.
 - **PWA lista para móvil**: manifest web, service worker con caché del shell de la interfaz y botón de instalación directa desde navegadores compatibles (requiere HTTPS en producción).
@@ -73,25 +77,42 @@ sudo ./install.sh
 | `--ssh-key <ruta>` | Clave privada SSH opcional para `--ssh` | — |
 | `--repo <url>` | URL del repositorio Git para actualizaciones | — |
 | `--branch <rama>` | Rama Git a seguir | rama actual |
+| `--no-git` | Omite operaciones Git al actualizar (útil con paquete local o remoto) | `false` |
 | `--check-update` | Verifica si hay commits nuevos en Git (`exit 10` si hay cambios, `exit 0` si está al día) | — |
-| `--update` | Descarga cambios (`git pull --ff-only`), reinstala dependencias si cambiaron, recompila, reinicia y verifica `/api/auth/status` | — |
+| `--update` | Actualiza (con `--ssh` usa Git en el cliente y sube el paquete), recompila, reinicia y verifica `/api/auth/status` | — |
 | `--auto-update` | Instala y activa `anodo-update.timer` (revisión automática cada 15 min) | — |
-| `--uninstall` | Detiene y elimina los servicios `systemd` creados por Ánodo | — |
+| `--ssl-domain <dominio>` | Solicita certificado Let's Encrypt para el dominio y activa HTTPS directo en Uvicorn/FastAPI | — |
+| `--ssl-email <correo>` | Correo requerido por Let's Encrypt junto con `--ssl-domain` | — |
+| `--ssl-mode <modo>` | Método ACME: `uvicorn` (HTTP-01 por defecto), `apache`, `standalone`, `webroot` o `duckdns` (DNS-01) | `uvicorn` |
+| `--ssl-webroot <ruta>` | Directorio webroot personalizado para validación HTTP-01 cuando el puerto 80 ya está en uso | — |
+| `--duckdns-token <token>` | Token de DuckDNS para validación DNS-01 (no requiere abrir el puerto 80) | — |
+| `--ssl-auto-renew` | Configura renovación automática SSL (`systemd` timer o `cron`) con recarga del servicio | `false` |
+| `--ssl-staging` | Usa el entorno de pruebas (`staging`) de Let's Encrypt | `false` |
+| `--uninstall` | Detiene y elimina los servicios, tareas y regla PAM creados por Ánodo (no requiere Git) | — |
 
 ### Ejemplos de uso
 
 ```bash
 # Instalación con FastAPI en ruta y puerto personalizados
-sudo ./install.sh --dir /opt/anodo --port 3000 --runtime fastapi --admin admin
+sudo ./install.sh --dir /opt/anodo --port 3000 --admin admin
 
 # Compilar en tu PC cliente (x64) e instalar directamente en el servidor remoto vía SSH
 ./install.sh --ssh usuario@servidor --dir /opt/anodo --port 3000 --admin usuario
 
-# Actualizar un servidor remoto vía SSH usando la compilación del equipo cliente
+# Actualizar un servidor remoto vía SSH usando Git en el equipo cliente
 ./install.sh --ssh usuario@servidor --update --dir /opt/anodo
 
+# Activar HTTPS con Let's Encrypt usando Apache (plugin python3-certbot-apache o DocumentRoot)
+sudo ./install.sh --ssl-domain panel.tu-dominio.com --ssl-email admin@tu-dominio.com --ssl-mode apache --ssl-auto-renew
+
+# Activar HTTPS con Let's Encrypt mediante DuckDNS (DNS-01, sin necesidad de abrir el puerto 80)
+./install.sh --ssh usuario@servidor --update --dir /opt/anodo --ssl-domain mi-panel.duckdns.org --ssl-email admin@tu-dominio.com --ssl-mode duckdns --duckdns-token TU_TOKEN --ssl-auto-renew
+
+# Activar HTTPS usando el modo uvicorn/webroot integrado (puerto 80 libre)
+sudo ./install.sh --ssl-domain panel.tu-dominio.com --ssl-email admin@tu-dominio.com --ssl-auto-renew
+
 # Instalación en servidor de 32 bits (i386/i686) usando una compilación previa del frontend
-sudo ./install.sh --dist ./dist.tar.gz --runtime fastapi
+sudo ./install.sh --dist ./dist.tar.gz
 
 # Instalación con repositorio Git y actualización automática cada 15 minutos
 sudo ./install.sh --repo https://github.com/tu-usuario/anodo.git --branch main --auto-update
@@ -102,9 +123,20 @@ sudo ./install.sh --check-update
 # Aplicar actualizaciones, recompilar y reiniciar el servicio
 sudo ./install.sh --update
 
-# Desinstalar los servicios systemd
+# Desinstalar los servicios de Ánodo
 sudo ./install.sh --uninstall
 ```
+
+### Certificados HTTPS automáticos con Let's Encrypt (`Certbot`)
+
+- **Instalación resiliente de Certbot**: `install.sh` detecta binarios en `PATH`, `/usr/bin/certbot`, `/usr/local/bin/certbot`, `/snap/bin/certbot` y `/opt/certbot/bin/certbot` verificando `--version`. Si falta o no funciona, intenta instalarlo mediante `apt-get` (tolerando avisos de repositorios de terceros), `dnf`/`yum` (habilitando EPEL automáticamente), `apk`, `pacman`, `snap` y, como último respaldo, un entorno virtual aislado en `/opt/certbot`.
+- **Modos de validación soportados (`--ssl-mode`)**:
+  - `uvicorn` *(por defecto)*: usa `backend.acme_app:app` temporalmente en el puerto 80 (o el Uvicorn activo de Ánodo si ya escucha en `80`).
+  - `apache`: detecta `apache2`/`httpd`, instala `python3-certbot-apache` (o `certbot-apache`) si falta y ejecuta `certonly --apache` sin alterar tus `VirtualHosts`. Si el plugin no puede activarse, usa automáticamente el `DocumentRoot` detectado de Apache en modo `webroot`.
+  - `webroot`: usa el directorio que indiques con `--ssl-webroot <ruta>`.
+  - `standalone`: usa el servidor temporal propio de Certbot.
+  - `duckdns`: validación **DNS-01** mediante la API HTTPS de DuckDNS (`--duckdns-token`), ideal si tu router o proveedor de internet bloquea el puerto 80. Guarda el token en `/etc/letsencrypt/duckdns.env` (`chmod 600`) con scripts de autenticación/limpieza privados (`chmod 700`).
+- **Renovación y sincronización automática**: `--ssl-auto-renew` crea el temporizador `anodo-ssl-renew.timer` (o tarea en `/etc/cron.d/anodo-ssl-renew`) y `install.sh` actualiza `--ssl-certfile` / `--ssl-keyfile` en `systemd`, `SysVinit`, `OpenRC` y `run_anodo.sh`.
 
 ### Compatibilidad con 32 bits (`i386` / `i686`)
 
@@ -176,7 +208,6 @@ También puede ejecutarse directamente con Uvicorn:
 `install.sh` crea `${INSTALL_DIR}/.env` con permisos `600`. Variables principales:
 
 ```env
-NODE_ENV=production
 PORT=3000
 SESSION_SECRET=cadena_aleatoria_segura
 ANODO_DB_PATH=/opt/anodo/.anodo/anodo.db
@@ -187,11 +218,14 @@ FASTAPI_BASE_DIR=/opt/anodo/fastapi_apps
 FILE_BROWSER_ROOT=/opt/anodo
 VAULT_BASE_DIR=/opt/anodo/baules_cifrados
 NUT_UPS_NAME=
+SSL_DOMAIN=
+SSL_CERT_PATH=
+SSL_KEY_PATH=
+ACME_WEBROOT=
 TELEGRAM_BOT_TOKEN=
-TELEGRAM_CHAT_ID=
 ```
 
-> Puedes configurar o actualizar el token y el chat autorizado de Telegram directamente desde la interfaz web una vez iniciada la sesión.
+> Puedes configurar el token del bot, las alertas (incluyendo temperatura) y los usuarios de Telegram autorizados directamente desde la interfaz web una vez iniciada la sesión.
 
 ---
 
@@ -233,13 +267,39 @@ server {
 
 ---
 
+## Proxy inverso con Apache (HTTPS + WebSocket)
+
+Si prefieres publicar Ánodo detrás de Apache (habilita `proxy`, `proxy_http`, `proxy_wstunnel`, `rewrite` y `ssl` con `a2enmod`):
+
+```apache
+<VirtualHost *:443>
+    ServerName panel.tu-dominio.com
+
+    SSLEngine on
+    SSLCertificateFile    /etc/letsencrypt/live/panel.tu-dominio.com/fullchain.pem
+    SSLCertificateKeyFile /etc/letsencrypt/live/panel.tu-dominio.com/privkey.pem
+
+    ProxyPreserveHost On
+    RequestHeader set X-Forwarded-Proto "https"
+
+    RewriteEngine On
+    RewriteCond %{HTTP:Upgrade} =websocket [NC]
+    RewriteRule ^/ws(.*) ws://127.0.0.1:3000/ws$1 [P,L]
+
+    ProxyPass        / http://127.0.0.1:3000/
+    ProxyPassReverse / http://127.0.0.1:3000/
+</VirtualHost>
+```
+
+---
+
 ## Comandos del bot de Telegram
 
-Solo responde a mensajes enviados desde el `TELEGRAM_CHAT_ID` autorizado.
+Solo ejecuta órdenes de usuarios cuyo **nombre de usuario de Telegram** esté configurado en su perfil y habilitado en el módulo de **Alertas**; cualquier usuario no autorizado recibe un mensaje indicando que no tiene privilegios.
 
 | Comando | Descripción |
 | --- | --- |
-| `/estado` | Muestra uso de CPU, RAM, disco y estado de batería/AC |
+| `/estado` | Muestra uso de CPU, RAM, disco, temperatura (si hay sensor) y estado de batería/AC |
 | `/energia` | Indica el perfil de energía actual y el umbral de apagado |
 | `/perfil <ahorro\|equilibrado\|rendimiento>` | Cambia el perfil de energía del servidor |
 | `/servicios` | Lista el estado de los servicios supervisados |
@@ -288,11 +348,14 @@ Solo responde a mensajes enviados desde el `TELEGRAM_CHAT_ID` autorizado.
 
 ## Cambios recientes
 
-- **Despliegue remoto por SSH en `install.sh`**: añadidos `--ssh`, `--ssh-port` y `--ssh-key` para compilar la PWA en un equipo cliente (x64/arm64) e instalar o actualizar directamente en servidores remotos reutilizando la sesión SSH (`ControlMaster`), excluyendo secretos locales, preservando `.env` y SQLite3, limpiando archivos temporales y reiniciando el servicio `anodo` automáticamente.
-- **Compatibilidad con Linux de 32 bits (`i386` / `i686`)**: detección de arquitectura en `install.sh` y `start_fastapi.sh` para omitir NodeSource, generar `SESSION_SECRET` con Python 3, respaldar dependencias Python base cuando `uvicorn[standard]` no puede compilar, añadir soporte para `--dist` y servir `dist/` dinámicamente desde FastAPI (con aviso `HTTP 503` si falta).
-- **Internacionalización completa (ES / EN)**: traducción integral de todos los módulos y vistas con selector en acceso, guardado por usuario en SQLite3 (`PUT /api/auth/preferences`) desde **Parámetros de usuario** y administración por cuenta en **Accesos**.
-- **Actualización automatizada vía Git**: comandos `--check-update`, `--update` y `--auto-update` (`anodo-update.timer` cada 15 minutos) con verificación HTTP en `/api/auth/status`.
-- **Migración a FastAPI + SQLite3 y PWA**: backend principal en `backend/` con persistencia WAL en `.anodo/anodo.db`, interfaz adaptable a móvil y lista para instalarse como PWA.
+- **Soporte Apache y DuckDNS en Certbot (`install.sh`)**: añadidos `--ssl-mode apache` (con instalación automática de `python3-certbot-apache` y respaldo al `DocumentRoot` detectado) y `--ssl-mode duckdns --duckdns-token` (validación DNS-01 sin puerto 80). Además se fortaleció la instalación de Certbot (`apt`, `dnf`/`yum` + EPEL, `snap` y `venv` `/opt/certbot`), la gestión del servidor ACME temporal y la sincronización de parámetros SSL en `systemd`, `SysVinit`, `OpenRC` y `standalone`.
+- **Eliminación del backend de Node.js**: Ánodo funciona exclusivamente con backend **FastAPI + SQLite3**; Vite se mantiene solo para desarrollo y compilación de la interfaz PWA.
+- **Detección de temperatura y alertas por Telegram**: lectura automática de sensores Linux (`hwmon` y `thermal_zone`), tarjeta condicional en el resumen, reporte en `/estado` y notificaciones por umbral configurable.
+- **Telegram por nombre de usuario**: autorización basada en el usuario configurado y habilitado en cada perfil, con aviso explícito a usuarios sin privilegios.
+- **Mejoras en archivos y baúles cifrados**: asistente interactivo para explorar/crear baúles, carga de archivos desde el dispositivo, menú de ordenamiento, toggle de archivos ocultos persistido por usuario, clic/hover en toda la fila y desplazamiento automático del visor en móvil.
+- **Despliegue remoto por SSH en `install.sh`**: añadidos `--ssh`, `--ssh-port` y `--ssh-key` para ejecutar Git y compilar la PWA en el equipo cliente (x64/arm64) e instalar, actualizar o desinstalar en servidores remotos reutilizando la sesión SSH (`ControlMaster`).
+- **Compatibilidad con Linux de 32 bits (`i386` / `i686`)**: detección de arquitectura en `install.sh` y `start_fastapi.sh` para omitir NodeSource, generar `SESSION_SECRET` con Python 3, respaldar dependencias Python base cuando `uvicorn[standard]` no puede compilar y añadir soporte para `--dist`.
+- **Internacionalización completa (ES / EN)**: traducción integral de todos los módulos y vistas guardada por usuario en SQLite3.
 
 ---
 
