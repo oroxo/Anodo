@@ -323,6 +323,8 @@ export interface RemoteHostsPayload {
   publicKeyFingerprint: string | null;
   paramikoAvailable: boolean;
   sshCliAvailable: boolean;
+  pollIntervalSeconds?: number;
+  cpuCount?: number;
 }
 
 export type ServiceKind = 'systemd' | 'internal' | 'tcp';

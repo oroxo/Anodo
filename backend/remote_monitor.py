@@ -37,6 +37,8 @@ except Exception:
 HOST_HISTORY_LIMIT = 45
 SSH_CONNECT_TIMEOUT = 8
 SSH_EXEC_TIMEOUT = 10
+ALLOWED_POLL_INTERVALS = (10, 15, 30, 60, 120, 300)
+DB_LAST_SEEN_PERSIST_INTERVAL = 300.0
 logger = logging.getLogger("anodo.remote_monitor")
 
 _HOSTNAME_RE = re.compile(
@@ -623,8 +625,12 @@ class RemoteHostMonitor:
         self.ssh_dir = (self.store.state_dir / "ssh").resolve()
         self.priv_key_path = self.ssh_dir / "anodo_ed25519"
         self.pub_key_path = self.ssh_dir / "anodo_ed25519.pub"
+        # Ruta corta para sockets ControlMaster (límite Unix sun_path ~108 bytes)
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        self.ctl_dir = Path(tempfile.gettempdir()) / f"anodo-ssh-ctl-{uid}"
         self.ssh_bin = shutil.which("ssh")
         self.ssh_keygen_bin = shutil.which("ssh-keygen")
+        self.cpu_count = max(1, os.cpu_count() or 1)
 
         self._lock = threading.RLock()
         self._poll_lock = threading.Lock()
@@ -633,6 +639,7 @@ class RemoteHostMonitor:
         self._history: dict[str, deque[dict[str, Any]]] = {}
         self._online: dict[str, bool] = {}
         self._last_alert_sent: dict[str, float] = {}
+        self._last_db_persist: dict[str, float] = {}
 
         self._ensure_ssh_dir()
 
@@ -642,6 +649,85 @@ class RemoteHostMonitor:
             os.chmod(self.ssh_dir, 0o700)
         except OSError:
             pass
+        try:
+            self.ctl_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(self.ctl_dir, 0o700)
+        except OSError:
+            pass
+
+    def _ctl_socket_path(self, host_id: str) -> Path:
+        digest = hashlib.sha256(host_id.encode("utf-8")).hexdigest()[:16]
+        return self.ctl_dir / f"h-{digest}.s"
+
+    def close_host_socket(self, host_id: str, host: str | None = None, port: int = 22, username: str | None = None) -> None:
+        sock = self._ctl_socket_path(host_id)
+        if not sock.exists():
+            return
+        if self.ssh_bin and host and username:
+            try:
+                subprocess.run(
+                    [
+                        self.ssh_bin,
+                        "-p",
+                        str(port),
+                        "-S",
+                        str(sock),
+                        "-O",
+                        "exit",
+                        "--",
+                        f"{username}@{host}",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                    shell=False,
+                    check=False,
+                )
+            except Exception:
+                pass
+        try:
+            sock.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def close_all_sockets(self) -> None:
+        try:
+            hosts = self.store.list_remote_hosts()
+        except Exception:
+            hosts = []
+        for h in hosts:
+            self.close_host_socket(
+                h["id"], h.get("host"), int(h.get("port") or 22), h.get("username")
+            )
+        if self.ctl_dir.is_dir():
+            for entry in self.ctl_dir.glob("h-*.s"):
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def get_poll_interval(self) -> int:
+        default_interval = 10
+        raw = self.store.get_setting("remote_hosts_poll_interval", default_interval)
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return default_interval
+        if val in ALLOWED_POLL_INTERVALS:
+            return val
+        return min(ALLOWED_POLL_INTERVALS, key=lambda x: abs(x - val))
+
+    def set_poll_interval(self, raw_seconds: Any) -> int:
+        try:
+            val = int(raw_seconds)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Intervalo de sondeo inválido.") from exc
+        if val not in ALLOWED_POLL_INTERVALS:
+            raise ValueError(
+                f"El intervalo debe ser uno de: {', '.join(str(v) for v in ALLOWED_POLL_INTERVALS)} segundos."
+            )
+        self.store.set_setting("remote_hosts_poll_interval", val)
+        return val
 
     def ensure_keypair(self) -> tuple[str | None, str | None]:
         """Crea (o carga) el par Ed25519 dedicado de Ánodo para monitoreo SSH."""
@@ -746,6 +832,8 @@ class RemoteHostMonitor:
             "publicKeyFingerprint": fp,
             "paramikoAvailable": PARAMIKO_AVAILABLE,
             "sshCliAvailable": self.ssh_bin is not None,
+            "pollIntervalSeconds": self.get_poll_interval(),
+            "cpuCount": self.cpu_count,
         }
 
     def _ssh_exec_paramiko(
@@ -826,6 +914,7 @@ class RemoteHostMonitor:
         expected_key_b64: str | None = None,
         trust_new_key: bool = False,
         timeout: int = SSH_EXEC_TIMEOUT,
+        host_id: str | None = None,
     ) -> tuple[str, dict[str, str]]:
         if not self.ssh_bin:
             raise RuntimeError(
@@ -837,7 +926,8 @@ class RemoteHostMonitor:
             os.chmod(tmp_dir, 0o700)
             known_hosts = tmp_dir / "known_hosts"
             host_entry = f"[{host}]:{port}" if port != 22 else host
-            if expected_key_type and expected_key_b64 and not trust_new_key:
+            is_pinned = bool(expected_key_type and expected_key_b64 and not trust_new_key)
+            if is_pinned:
                 known_hosts.write_text(
                     f"{host_entry} {expected_key_type} {expected_key_b64}\n",
                     encoding="utf-8",
@@ -864,10 +954,26 @@ class RemoteHostMonitor:
                 "-o",
                 "LogLevel=ERROR",
                 "-o",
-                "ServerAliveInterval=5",
+                "Compression=no",
                 "-o",
-                "ServerAliveCountMax=1",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=2",
             ]
+            # Multiplexado SSH solo para sondeos con clave fija (evita renegociar Ed25519 en cada poll)
+            if use_key and is_pinned and host_id:
+                self._ensure_ssh_dir()
+                sock_path = self._ctl_socket_path(host_id)
+                args.extend(
+                    [
+                        "-o",
+                        "ControlMaster=auto",
+                        "-o",
+                        f"ControlPath={sock_path}",
+                        "-o",
+                        "ControlPersist=10m",
+                    ]
+                )
             env = dict(os.environ)
             if use_key:
                 args.extend(
@@ -940,6 +1046,7 @@ class RemoteHostMonitor:
 
     def _ssh_exec(self, **kwargs: Any) -> tuple[str, dict[str, str]]:
         if PARAMIKO_AVAILABLE:
+            kwargs.pop("host_id", None)
             return self._ssh_exec_paramiko(**kwargs)
         return self._ssh_exec_cli(**kwargs)
 
@@ -1121,6 +1228,7 @@ class RemoteHostMonitor:
             raise ValueError("Debes proporcionar la contraseña SSH para reconfigurar el equipo.")
         install_sensors = bool(payload.get("installSensors", False))
         trust_new_key = bool(payload.get("trustNewHostKey", False))
+        self.close_host_socket(host_id, rec["host"], int(rec.get("port") or 22), rec["username"])
 
         setup = self._run_setup_and_verify(
             host=rec["host"],
@@ -1208,11 +1316,13 @@ class RemoteHostMonitor:
             return False
         deleted = self.store.delete_remote_host(host_id)
         if deleted:
+            self.close_host_socket(host_id, rec["host"], int(rec.get("port") or 22), rec["username"])
             with self._lock:
                 self._prev_states.pop(host_id, None)
                 self._metrics.pop(host_id, None)
                 self._history.pop(host_id, None)
                 self._online.pop(host_id, None)
+                self._last_db_persist.pop(host_id, None)
             evt = self.store.add_event(
                 "info",
                 "red",
@@ -1446,27 +1556,52 @@ class RemoteHostMonitor:
                 expected_key_b64=rec.get("hostKeyB64"),
                 trust_new_key=False,
                 timeout=SSH_EXEC_TIMEOUT,
+                host_id=host_id,
             )
             metrics, next_state = _parse_probe_output(probe_out, prev_state=prev_state)
             self._store_sample(host_id, metrics, next_state)
             now_ts = now_iso()
+            now_mono = time.monotonic()
+            new_hostname = metrics.get("hostname") or rec.get("hostname")
+            new_os = metrics.get("osInfo") or rec.get("osInfo")
+            changed = (
+                rec.get("lastError") is not None
+                or rec.get("sshStatus") != "configured"
+                or new_hostname != rec.get("hostname")
+                or new_os != rec.get("osInfo")
+            )
             rec["lastSeenAt"] = now_ts
             rec["lastError"] = None
             rec["sshStatus"] = "configured"
-            rec["hostname"] = metrics.get("hostname") or rec.get("hostname")
-            rec["osInfo"] = metrics.get("osInfo") or rec.get("osInfo")
+            rec["hostname"] = new_hostname
+            rec["osInfo"] = new_os
             rec["updatedAt"] = now_ts
-            saved = self.store.upsert_remote_host(rec)
+            with self._lock:
+                last_persist = self._last_db_persist.get(host_id, 0.0)
+                should_persist = changed or (now_mono - last_persist >= DB_LAST_SEEN_PERSIST_INTERVAL)
+                if should_persist:
+                    self._last_db_persist[host_id] = now_mono
+            saved = self.store.upsert_remote_host(rec) if should_persist else rec
             self._evaluate_host_notifications(saved, metrics, was_online)
             return self._public_view(saved)
         except Exception as exc:
             err_msg = str(exc)[:240]
+            if isinstance(exc, HostKeyMismatchError):
+                self.close_host_socket(host_id, rec["host"], int(rec.get("port") or 22), rec["username"])
             with self._lock:
                 self._online[host_id] = False
+            new_status = "error" if isinstance(exc, HostKeyMismatchError) else rec.get("sshStatus", "configured")
+            changed = rec.get("lastError") != err_msg or rec.get("sshStatus") != new_status
             rec["lastError"] = err_msg
-            rec["sshStatus"] = "error" if isinstance(exc, HostKeyMismatchError) else rec.get("sshStatus", "configured")
+            rec["sshStatus"] = new_status
             rec["updatedAt"] = now_iso()
-            saved = self.store.upsert_remote_host(rec)
+            now_mono = time.monotonic()
+            with self._lock:
+                last_persist = self._last_db_persist.get(host_id, 0.0)
+                should_persist = changed or (now_mono - last_persist >= DB_LAST_SEEN_PERSIST_INTERVAL)
+                if should_persist:
+                    self._last_db_persist[host_id] = now_mono
+            saved = self.store.upsert_remote_host(rec) if should_persist else rec
             notif = sanitize_notifications(saved.get("notifications"))
             if was_online is not False and notif.get("enabled") and notif.get("notifyOffline", True):
                 self._send_host_alert(
@@ -1488,14 +1623,24 @@ class RemoteHostMonitor:
             if not (PARAMIKO_AVAILABLE or self.ssh_bin):
                 return [self._public_view(h) for h in hosts]
             results: list[dict[str, Any]] = []
-            max_workers = min(6, max(1, len(hosts)))
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futs = {pool.submit(self.poll_host, h["id"]): h["id"] for h in hosts}
-                for fut in as_completed(futs):
+            # En servidores de 1-2 núcleos sondear en serie para evitar picos de CPU
+            if self.cpu_count <= 2 or len(hosts) == 1:
+                for idx, h in enumerate(hosts):
+                    if idx > 0:
+                        time.sleep(0.35)
                     try:
-                        results.append(fut.result())
+                        results.append(self.poll_host(h["id"]))
                     except Exception:
                         continue
+            else:
+                max_workers = min(4, max(1, len(hosts)))
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futs = {pool.submit(self.poll_host, h["id"]): h["id"] for h in hosts}
+                    for fut in as_completed(futs):
+                        try:
+                            results.append(fut.result())
+                        except Exception:
+                            continue
             results.sort(key=lambda r: r["name"].lower())
             return results
         finally:

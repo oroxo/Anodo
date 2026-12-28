@@ -682,6 +682,8 @@ const es = {
     refreshAll: 'Actualizar todo',
     refreshing: 'Actualizando...',
     onlineSummary: '{online}/{total} en línea',
+    pollIntervalLabel: 'Sondeo SSH',
+    pollSaved: 'Frecuencia de sondeo ajustada a cada {seconds} s.',
     missingBackendTitle: 'Cliente SSH no disponible:',
     missingBackendBody:
       'instala openssh-client en este servidor para conectar equipos remotos por SSH.',
@@ -1704,6 +1706,8 @@ const en: TranslationDict = {
     refreshAll: 'Refresh all',
     refreshing: 'Refreshing...',
     onlineSummary: '{online}/{total} online',
+    pollIntervalLabel: 'SSH poll',
+    pollSaved: 'Polling interval updated to every {seconds} s.',
     missingBackendTitle: 'SSH client unavailable:',
     missingBackendBody:
       'install openssh-client on this server to connect remote hosts over SSH.',

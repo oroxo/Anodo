@@ -83,6 +83,7 @@ export function HostsView({
   const [publicKeyFp, setPublicKeyFp] = useState<string | null>(null);
   const [paramikoAvailable, setParamikoAvailable] = useState(true);
   const [sshCliAvailable, setSshCliAvailable] = useState(true);
+  const [pollInterval, setPollInterval] = useState<number>(10);
   const [loading, setLoading] = useState(true);
 
   const [showAdd, setShowAdd] = useState(false);
@@ -118,6 +119,9 @@ export function HostsView({
         setPublicKeyFp(res.publicKeyFingerprint);
         setParamikoAvailable(res.paramikoAvailable);
         setSshCliAvailable(res.sshCliAvailable);
+        if (typeof res.pollIntervalSeconds === 'number') {
+          setPollInterval(res.pollIntervalSeconds);
+        }
       } catch (err) {
         if (active) {
           onNotify(err instanceof Error ? err.message : dict.hosts.errLoad, 'error');
@@ -145,6 +149,26 @@ export function HostsView({
     setPublicKeyFp(res.publicKeyFingerprint);
     setParamikoAvailable(res.paramikoAvailable);
     setSshCliAvailable(res.sshCliAvailable);
+    if (typeof res.pollIntervalSeconds === 'number') {
+      setPollInterval(res.pollIntervalSeconds);
+    }
+  }
+
+  async function handlePollIntervalChange(nextSeconds: number) {
+    setBusyKey('poll-interval');
+    try {
+      const res = await apiFetch<RemoteHostsPayload>('/api/hosts/settings', {
+        method: 'PUT',
+        token,
+        body: { pollIntervalSeconds: nextSeconds },
+      });
+      applyPayload(res);
+      onNotify(fmt(dict.hosts.pollSaved, { seconds: res.pollIntervalSeconds ?? nextSeconds }), 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : dict.hosts.errUpdate, 'error');
+    } finally {
+      setBusyKey(null);
+    }
   }
 
   async function handleCopyKey() {
@@ -345,6 +369,23 @@ export function HostsView({
           <span className="text-xs font-mono tabular-nums text-[#94A3B8] mr-1">
             {fmt(dict.hosts.onlineSummary, { online: onlineCount, total: hosts.length })}
           </span>
+          {canManage && (
+            <select
+              aria-label={dict.hosts.pollIntervalLabel}
+              title={dict.hosts.pollIntervalLabel}
+              value={pollInterval}
+              disabled={busyKey === 'poll-interval'}
+              onChange={(e) => void handlePollIntervalChange(Number(e.target.value))}
+              className="px-2.5 py-2 text-xs font-mono rounded-lg bg-[#0D1117] border border-slate-700/80 text-[#CBD5E1] focus:outline-none focus:border-[#14B8A6] disabled:opacity-50"
+            >
+              <option value={10}>10 s</option>
+              <option value={15}>15 s</option>
+              <option value={30}>30 s</option>
+              <option value={60}>60 s</option>
+              <option value={120}>2 min</option>
+              <option value={300}>5 min</option>
+            </select>
+          )}
           <button
             type="button"
             disabled={busyKey === 'refresh-all' || hosts.length === 0}

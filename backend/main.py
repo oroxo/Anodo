@@ -418,6 +418,8 @@ async def _handle_telegram_command(cmd: str, args: list[str]) -> str:
 
 async def _background_loops() -> None:
     tick = 0
+    # Desfasar primer sondeo SSH unos segundos para no coincidir con servicios/FastAPI/OpenVPN
+    last_host_poll = time.monotonic() - max(0, remote_monitor.get_poll_interval() - 6)
     while True:
         await asyncio.sleep(2.0)
         tick += 1
@@ -430,14 +432,17 @@ async def _background_loops() -> None:
             if tick % 5 == 0:
                 openvpn_manager.poll_connections()
                 asyncio.get_running_loop().run_in_executor(None, security_monitor.poll_ssh_failures)
+                if _ws_clients:
+                    await _broadcast_ws("services:update", process_manager.list_services())
+                    await _broadcast_ws("fastapi:update", process_manager.list_fastapi_apps())
+            now_mono = time.monotonic()
+            if (tick % 5 != 0) and (now_mono - last_host_poll >= remote_monitor.get_poll_interval()):
+                last_host_poll = now_mono
                 def _poll_hosts_bg() -> None:
                     hosts = remote_monitor.poll_all()
                     if hosts and _ws_clients:
                         _schedule_broadcast("hosts:update", hosts)
                 asyncio.get_running_loop().run_in_executor(None, _poll_hosts_bg)
-                if _ws_clients:
-                    await _broadcast_ws("services:update", process_manager.list_services())
-                    await _broadcast_ws("fastapi:update", process_manager.list_fastapi_apps())
             if tick % 15 == 0:
                 power_manager.record_heartbeat()
                 closed_ids = vault_manager.enforce_idle_locks()
@@ -489,6 +494,10 @@ async def lifespan(_app: FastAPI):
             pass
         bg_task.cancel()
         telegram.stop_polling()
+        try:
+            remote_monitor.close_all_sockets()
+        except Exception:
+            pass
         process_manager.shutdown_all()
         store.close()
 
@@ -2020,6 +2029,29 @@ def delete_vault(vault_id: str, user: dict[str, Any] = Depends(require_permissio
 @app.get("/api/hosts")
 def list_remote_hosts(user: dict[str, Any] = Depends(require_permission("metrics:read"))):
     _ = user
+    return remote_monitor.list_hosts_payload()
+
+
+@app.put("/api/hosts/settings")
+async def update_remote_hosts_settings(
+    request: Request,
+    user: dict[str, Any] = Depends(require_permission("hosts:manage")),
+):
+    body = await request.json()
+    try:
+        interval = remote_monitor.set_poll_interval(body.get("pollIntervalSeconds"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    emit_event(
+        store.add_event(
+            "info",
+            "red",
+            user["username"],
+            user["roleName"],
+            "Intervalo de sondeo LAN actualizado",
+            f"Frecuencia de lectura SSH ajustada a cada {interval} segundos.",
+        )
+    )
     return remote_monitor.list_hosts_payload()
 
 
