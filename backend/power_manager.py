@@ -67,12 +67,63 @@ class PowerManager:
         self.cpupower_available = cpupower
         self.tuned_available = tuned
 
-    def _detect_governor(self) -> str | None:
-        p = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    def _read_cpufreq_text(self, name: str) -> str | None:
+        p = Path("/sys/devices/system/cpu/cpu0/cpufreq") / name
         try:
-            return p.read_text(encoding="utf-8").strip() if p.exists() else None
+            if not p.exists():
+                return None
+            val = p.read_text(encoding="utf-8").strip()
+            return val or None
         except OSError:
             return None
+
+    def _read_cpufreq_mhz(self, name: str) -> int | None:
+        raw = self._read_cpufreq_text(name)
+        if not raw:
+            return None
+        try:
+            return max(0, int(round(int(raw) / 1000.0)))
+        except ValueError:
+            return None
+
+    def _detect_cpu_freq_info(self) -> dict[str, Any]:
+        cpufreq_dir = Path("/sys/devices/system/cpu/cpu0/cpufreq")
+        gov = self._read_cpufreq_text("scaling_governor")
+        driver = self._read_cpufreq_text("scaling_driver")
+        avail_raw = self._read_cpufreq_text("scaling_available_governors") or ""
+        avail_govs = [g for g in avail_raw.split() if g]
+        cur_mhz = self._read_cpufreq_mhz("scaling_cur_freq")
+        min_mhz = self._read_cpufreq_mhz("scaling_min_freq")
+        if min_mhz is None:
+            min_mhz = self._read_cpufreq_mhz("cpuinfo_min_freq")
+        max_mhz = self._read_cpufreq_mhz("scaling_max_freq")
+        if max_mhz is None:
+            max_mhz = self._read_cpufreq_mhz("cpuinfo_max_freq")
+
+        supported = cpufreq_dir.is_dir() and bool(gov or driver)
+        has_range = (
+            min_mhz is not None and max_mhz is not None and max_mhz > min_mhz
+        )
+        can_switch_gov = len(avail_govs) > 1
+        gov_path = cpufreq_dir / "scaling_governor"
+        has_write_access = (
+            os.access(gov_path, os.W_OK)
+            or self.cpupower_available
+            or (hasattr(os, "getuid") and os.getuid() == 0)
+        )
+        adjustable = bool(supported and (has_range or can_switch_gov) and has_write_access)
+        return {
+            "supported": supported,
+            "adjustable": adjustable,
+            "driver": driver,
+            "currentMhz": cur_mhz,
+            "minMhz": min_mhz,
+            "maxMhz": max_mhz,
+            "availableGovernors": avail_govs,
+        }
+
+    def _detect_governor(self) -> str | None:
+        return self._read_cpufreq_text("scaling_governor")
 
     def _detect_backend(self) -> str:
         if self.powerprofilesctl_available:
@@ -105,7 +156,10 @@ class PowerManager:
                     shell=False,
                     check=False,
                 )
-                raw = proc.stdout.strip().split(":")[-1].strip()
+                line = proc.stdout.strip()
+                if not line or "no current active profile" in line.lower():
+                    return (None, None)
+                raw = line.split(":")[-1].strip()
                 mapped = (
                     "power-saver"
                     if "save" in raw
@@ -135,6 +189,7 @@ class PowerManager:
         current, raw = self._get_current_profile(backend)
         rules = self.store.get_telegram()["rules"]
         is_root = hasattr(os, "getuid") and os.getuid() == 0
+        cpu_freq = self._detect_cpu_freq_info()
         return {
             "backend": backend,
             "canChangeProfile": backend != "none",
@@ -143,6 +198,7 @@ class PowerManager:
             "currentRaw": raw,
             "availableProfiles": list(VALID_PROFILES) if backend != "none" else [],
             "cpuGovernor": self._detect_governor(),
+            "cpuFreq": cpu_freq,
             "battery": self.battery.get_summary(),
             "rules": {
                 "batteryLowThresholdPercent": rules.get("batteryLowThresholdPercent", 20),
@@ -186,7 +242,14 @@ class PowerManager:
             if proc.returncode != 0:
                 raise RuntimeError("No se pudo cambiar el perfil con tuned-adm.")
         elif backend == "cpufreq":
+            freq_info = self._detect_cpu_freq_info()
             gov = _GOVERNOR_MAP[profile]
+            avail = freq_info.get("availableGovernors") or []
+            if profile == "balanced" and avail and gov not in avail:
+                for alt in ("ondemand", "conservative", "powersave"):
+                    if alt in avail:
+                        gov = alt
+                        break
             if self.cpupower_available:
                 proc = subprocess.run(
                     ["cpupower", "frequency-set", "-g", gov],

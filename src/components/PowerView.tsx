@@ -78,10 +78,12 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
 
   const applyStatus = useCallback((next: PowerStatusResponse) => {
     setStatus(next);
-    setLowPct(next.rules.batteryLowThresholdPercent);
-    setCriticalPct(next.rules.batteryCriticalThresholdPercent);
-    setAutoShutdown(next.rules.autoShutdownOnCriticalBattery);
-    setAlertDisconnect(next.rules.alertOnPowerDisconnect);
+    if (next.rules) {
+      setLowPct(next.rules.batteryLowThresholdPercent);
+      setCriticalPct(next.rules.batteryCriticalThresholdPercent);
+      setAutoShutdown(next.rules.autoShutdownOnCriticalBattery);
+      setAlertDisconnect(next.rules.alertOnPowerDisconnect);
+    }
   }, []);
 
   const loadPower = useCallback(async () => {
@@ -103,16 +105,22 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
     if (!canManage) return;
     setSwitching(profile);
     try {
-      const res = await apiFetch<{ message: string; status: PowerStatusResponse }>(
-        '/api/power/profile',
-        {
-          method: 'PUT',
-          token,
-          body: { profile },
-        }
-      );
-      applyStatus(res.status);
-      onNotify(res.message, 'info');
+      const res = await apiFetch<
+        PowerStatusResponse | { message?: string; status: PowerStatusResponse }
+      >('/api/power/profile', {
+        method: 'PUT',
+        token,
+        body: { profile },
+      });
+      const nextStatus = 'status' in res && res.status ? res.status : (res as PowerStatusResponse);
+      applyStatus(nextStatus);
+      const profileMeta = PROFILE_META.find((m) => m.id === profile);
+      const profileLabel = profileMeta ? dict.power[profileMeta.labelKey] : profile;
+      const msg =
+        'message' in res && res.message
+          ? res.message
+          : fmt(dict.power.profileChanged, { profile: profileLabel });
+      onNotify(msg, 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : dict.power.errProfile, 'error');
     } finally {
@@ -203,6 +211,33 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
             </span>
           </>
         )}
+        {status.cpuFreq && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span>
+              {dict.power.cpuFreqLabel}{' '}
+              <strong
+                className={status.cpuFreq.adjustable ? 'text-[#5EEAD4]' : 'text-[#FBBF24]'}
+              >
+                {status.cpuFreq.adjustable
+                  ? dict.power.cpuFreqAdjustable
+                  : dict.power.cpuFreqFixed}
+              </strong>
+              {status.cpuFreq.driver && (
+                <span className="font-mono text-[#CBD5E1]"> ({status.cpuFreq.driver})</span>
+              )}
+              {status.cpuFreq.minMhz != null && status.cpuFreq.maxMhz != null && (
+                <span className="font-mono text-[#94A3B8]">
+                  {' '}
+                  {status.cpuFreq.minMhz}–{status.cpuFreq.maxMhz} MHz
+                  {status.cpuFreq.currentMhz != null
+                    ? ` (${status.cpuFreq.currentMhz} MHz)`
+                    : ''}
+                </span>
+              )}
+            </span>
+          </>
+        )}
         <span aria-hidden="true">·</span>
         <span>
           {dict.power.shutdownStatus}{' '}
@@ -222,6 +257,12 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
             <span className="font-mono text-white">powerprofilesctl</span>,{' '}
             <span className="font-mono text-white">tuned-adm</span> {dict.power.or}{' '}
             <span className="font-mono text-white">cpufreq</span>.
+          </div>
+        )}
+        {status.cpuFreq && !status.cpuFreq.adjustable && (
+          <div className="surface-card rounded-xl px-5 py-3.5 border border-[#F59E0B]/30 text-xs text-[#94A3B8] leading-relaxed">
+            <span className="text-[#FBBF24] font-medium">{dict.power.cpuFreqNoticeTitle}</span>{' '}
+            {dict.power.cpuFreqNoticeBody}
           </div>
         )}
 

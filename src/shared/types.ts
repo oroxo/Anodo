@@ -620,6 +620,15 @@ export interface PowerStatusResponse {
   currentRaw: string | null;
   availableProfiles: PowerProfileId[];
   cpuGovernor: string | null;
+  cpuFreq?: {
+    supported: boolean;
+    adjustable: boolean;
+    driver: string | null;
+    currentMhz: number | null;
+    minMhz: number | null;
+    maxMhz: number | null;
+    availableGovernors: string[];
+  };
   battery: BatterySummary;
   rules: {
     batteryLowThresholdPercent: number;
