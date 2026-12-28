@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS remote_hosts (
   host TEXT NOT NULL,
   port INTEGER NOT NULL DEFAULT 22,
   username TEXT NOT NULL,
+  owner_username TEXT,
   host_key_fingerprint TEXT,
   host_key_type TEXT,
   host_key_b64 TEXT,
@@ -399,6 +400,9 @@ class SQLiteStore:
         for col, ddl in vault_migrations.items():
             if col not in vault_cols:
                 self.conn.execute(f"ALTER TABLE vaults ADD COLUMN {col} {ddl}")
+        host_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(remote_hosts)").fetchall()}
+        if "owner_username" not in host_cols:
+            self.conn.execute("ALTER TABLE remote_hosts ADD COLUMN owner_username TEXT")
 
     def _ensure_dir(self) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -1552,6 +1556,7 @@ class SQLiteStore:
             "host": row["host"],
             "port": int(row["port"] or 22),
             "username": row["username"],
+            "ownerUsername": row["owner_username"] if "owner_username" in row.keys() else None,
             "hostKeyFingerprint": row["host_key_fingerprint"],
             "hostKeyType": row["host_key_type"],
             "hostKeyB64": row["host_key_b64"],
@@ -1586,17 +1591,18 @@ class SQLiteStore:
         with self._lock, self.conn:
             self.conn.execute(
                 """INSERT INTO remote_hosts (
-                       id, name, host, port, username,
+                       id, name, host, port, username, owner_username,
                        host_key_fingerprint, host_key_type, host_key_b64,
                        os_info, hostname, ssh_status,
                        last_setup_at, last_setup_summary, last_seen_at, last_error,
                        notifications_json, created_at, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET
                        name = excluded.name,
                        host = excluded.host,
                        port = excluded.port,
                        username = excluded.username,
+                       owner_username = COALESCE(excluded.owner_username, remote_hosts.owner_username),
                        host_key_fingerprint = excluded.host_key_fingerprint,
                        host_key_type = excluded.host_key_type,
                        host_key_b64 = excluded.host_key_b64,
@@ -1615,6 +1621,7 @@ class SQLiteStore:
                     rec["host"],
                     int(rec.get("port") or 22),
                     rec["username"],
+                    rec.get("ownerUsername"),
                     rec.get("hostKeyFingerprint"),
                     rec.get("hostKeyType"),
                     rec.get("hostKeyB64"),

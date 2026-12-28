@@ -791,6 +791,133 @@ export function HostsView({
                         {dict.hosts.uptime}: {formatUptime(m.uptimeSeconds)}
                       </span>
                     </div>
+
+                    {h.history.length > 1 && (() => {
+                      const hasTempHistory = h.history.some(
+                        (pt) => typeof pt.temperatureCelsius === 'number'
+                      );
+                      return (
+                        <div className="rounded-lg bg-[#0D1117]/70 border border-slate-800/60 p-3 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <span className="font-medium text-[#CBD5E1]">
+                              {dict.hosts.resourceChartTitle}
+                            </span>
+                            <div className="flex items-center gap-3 text-[#8A96A8]">
+                              <span className="inline-flex items-center gap-1">
+                                <span className="inline-block w-2 h-0.5 bg-[#14B8A6]" />
+                                {dict.hosts.cpu}
+                              </span>
+                              <span className="inline-flex items-center gap-1">
+                                <span className="inline-block w-2 h-0.5 bg-[#38BDF8]" />
+                                {dict.hosts.ram}
+                              </span>
+                              {hasTempHistory && (
+                                <span className="inline-flex items-center gap-1">
+                                  <span className="inline-block w-2 h-0.5 bg-[#F87171]" />
+                                  {dict.hosts.tempLegend}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="h-[130px] w-full">
+                            <ResponsiveContainer width="100%" height="100%">
+                              <AreaChart
+                                data={h.history}
+                                margin={{
+                                  top: 4,
+                                  right: hasTempHistory ? 2 : 6,
+                                  left: -24,
+                                  bottom: 0,
+                                }}
+                              >
+                                <CartesianGrid stroke="rgba(148,163,184,0.08)" vertical={false} />
+                                <XAxis
+                                  dataKey="label"
+                                  stroke="#64748B"
+                                  tick={{ fill: '#7C8BA1', fontSize: 10, fontFamily: 'JetBrains Mono' }}
+                                  tickLine={false}
+                                  axisLine={false}
+                                  minTickGap={24}
+                                />
+                                <YAxis
+                                  yAxisId="pct"
+                                  domain={[0, 100]}
+                                  stroke="#64748B"
+                                  tick={{ fill: '#7C8BA1', fontSize: 10, fontFamily: 'JetBrains Mono' }}
+                                  tickLine={false}
+                                  axisLine={false}
+                                  tickFormatter={(v) => `${v}%`}
+                                />
+                                {hasTempHistory && (
+                                  <YAxis
+                                    yAxisId="temp"
+                                    orientation="right"
+                                    domain={[0, 110]}
+                                    width={36}
+                                    stroke="#64748B"
+                                    tick={{ fill: '#F87171', fontSize: 10, fontFamily: 'JetBrains Mono' }}
+                                    tickLine={false}
+                                    axisLine={false}
+                                    tickFormatter={(v) => `${v}°`}
+                                  />
+                                )}
+                                <Tooltip
+                                  contentStyle={{
+                                    backgroundColor: '#141A23',
+                                    border: '1px solid rgba(148,163,184,0.18)',
+                                    borderRadius: 8,
+                                    fontSize: 11,
+                                    fontFamily: 'JetBrains Mono',
+                                    color: '#E6ECF5',
+                                  }}
+                                  formatter={(value: unknown, key: unknown) => {
+                                    if (key === 'temperatureCelsius') {
+                                      return [`${Number(value).toFixed(1)}°C`, dict.hosts.temp];
+                                    }
+                                    return [
+                                      `${Number(value).toFixed(1)}%`,
+                                      key === 'cpuPercent' ? dict.hosts.cpu : dict.hosts.ram,
+                                    ];
+                                  }}
+                                />
+                                <Area
+                                  yAxisId="pct"
+                                  type="monotone"
+                                  dataKey="cpuPercent"
+                                  stroke="#14B8A6"
+                                  strokeWidth={1.75}
+                                  fill="#14B8A6"
+                                  fillOpacity={0.14}
+                                  isAnimationActive={false}
+                                />
+                                <Area
+                                  yAxisId="pct"
+                                  type="monotone"
+                                  dataKey="memoryPercent"
+                                  stroke="#38BDF8"
+                                  strokeWidth={1.5}
+                                  fill="#38BDF8"
+                                  fillOpacity={0.1}
+                                  isAnimationActive={false}
+                                />
+                                {hasTempHistory && (
+                                  <Area
+                                    yAxisId="temp"
+                                    type="monotone"
+                                    dataKey="temperatureCelsius"
+                                    stroke="#F87171"
+                                    strokeWidth={1.6}
+                                    fill="none"
+                                    connectNulls
+                                    isAnimationActive={false}
+                                  />
+                                )}
+                              </AreaChart>
+                            </ResponsiveContainer>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </>
                 ) : (
                   <p className="text-xs text-[#8A96A8] py-3">{dict.hosts.noMetricsYet}</p>

@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import ipaddress
+import logging
 import os
 import re
 import shlex
@@ -36,6 +37,7 @@ except Exception:
 HOST_HISTORY_LIMIT = 45
 SSH_CONNECT_TIMEOUT = 8
 SSH_EXEC_TIMEOUT = 10
+logger = logging.getLogger("anodo.remote_monitor")
 
 _HOSTNAME_RE = re.compile(
     r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"
@@ -630,6 +632,7 @@ class RemoteHostMonitor:
         self._metrics: dict[str, dict[str, Any]] = {}
         self._history: dict[str, deque[dict[str, Any]]] = {}
         self._online: dict[str, bool] = {}
+        self._last_alert_sent: dict[str, float] = {}
 
         self._ensure_ssh_dir()
 
@@ -716,6 +719,7 @@ class RemoteHostMonitor:
             "host": rec["host"],
             "port": int(rec.get("port") or 22),
             "username": rec["username"],
+            "ownerUsername": rec.get("ownerUsername"),
             "hostKeyFingerprint": rec.get("hostKeyFingerprint"),
             "hostKeyType": rec.get("hostKeyType"),
             "osInfo": rec.get("osInfo"),
@@ -1073,6 +1077,7 @@ class RemoteHostMonitor:
             "host": host,
             "port": port,
             "username": username,
+            "ownerUsername": actor,
             "hostKeyFingerprint": setup["hostKeyFingerprint"],
             "hostKeyType": setup["hostKeyType"],
             "hostKeyB64": setup["hostKeyB64"],
@@ -1180,6 +1185,8 @@ class RemoteHostMonitor:
             rec["notifications"] = sanitize_notifications(
                 payload.get("notifications"), rec.get("notifications")
             )
+        if not rec.get("ownerUsername") and actor:
+            rec["ownerUsername"] = actor
         rec["updatedAt"] = now_iso()
         saved = self.store.upsert_remote_host(rec)
 
@@ -1246,6 +1253,27 @@ class RemoteHostMonitor:
             hist.append(point)
             self._online[host_id] = True
 
+    def _resolve_owner_username(self, rec: dict[str, Any]) -> str:
+        owner = str(rec.get("ownerUsername") or "").strip()
+        if owner:
+            return owner
+        try:
+            admins = self.store.list_admins()
+            for adm in admins:
+                uname = str(adm.get("username") or "")
+                if adm.get("enabled", True) and uname:
+                    tg_u = self.store.get_user_telegram_username(uname)
+                    if tg_u:
+                        return uname
+            for adm in admins:
+                if adm.get("enabled", True) and adm.get("roleId") == "superadmin":
+                    return str(adm["username"])
+            if admins:
+                return str(admins[0]["username"])
+        except Exception:
+            pass
+        return ""
+
     def _send_host_alert(
         self,
         rec: dict[str, Any],
@@ -1257,6 +1285,23 @@ class RemoteHostMonitor:
         notif = sanitize_notifications(rec.get("notifications"))
         if not notif.get("enabled"):
             return
+
+        # Aplicar enfriamiento por (equipo, tipo) para métricas sostenidas; offline/recovery siempre pasan.
+        cooldown_key = f"host_{rec['id']}_{kind}"
+        cooldown_sec = 300
+        try:
+            tg_cfg = self.store.get_telegram()
+            cooldown_sec = max(60, int((tg_cfg.get("rules") or {}).get("cooldownMinutes", 5)) * 60)
+        except Exception:
+            pass
+        now_ts = time.time()
+        if kind not in ("offline", "recovery"):
+            with self._lock:
+                last_ts = self._last_alert_sent.get(cooldown_key, 0.0)
+                if now_ts - last_ts < cooldown_sec:
+                    return
+                self._last_alert_sent[cooldown_key] = now_ts
+
         evt = self.store.add_event(
             level,
             "red",
@@ -1266,13 +1311,62 @@ class RemoteHostMonitor:
             detail,
         )
         self.on_event(evt)
-        try:
-            self.telegram.send_message(
-                f"Ánodo — {rec['name']} ({rec['host']})\n{title}\n{detail}",
-                cooldown_key=f"host_{rec['id']}_{kind}",
-            )
-        except Exception:
-            pass
+
+        owner = self._resolve_owner_username(rec)
+        text = (
+            f"Ánodo — {rec['name']} ({rec['host']})\n"
+            f"{title}\n"
+            f"{detail}"
+            + (f"\nTitular: {owner}" if owner else "")
+        )
+
+        def _dispatch() -> None:
+            if not self.telegram:
+                return
+            try:
+                res: dict[str, Any] | None = None
+                if owner and hasattr(self.telegram, "send_to_user"):
+                    res = self.telegram.send_to_user(owner, text)
+                if not res or not res.get("ok"):
+                    fallback_res = self.telegram.send_message(text, force=True)
+                    if fallback_res.get("ok"):
+                        return
+                    err_detail = str(
+                        (res or {}).get("detail")
+                        or fallback_res.get("detail")
+                        or "No se pudo entregar por Telegram."
+                    )
+                    logger.warning(
+                        "Fallo alerta Telegram de equipo LAN %s (%s): %s",
+                        rec.get("name"),
+                        kind,
+                        err_detail,
+                    )
+                    warn_key = f"tg_warn_{rec['id']}"
+                    emit_warn = False
+                    with self._lock:
+                        if time.time() - self._last_alert_sent.get(warn_key, 0.0) >= max(600, cooldown_sec):
+                            self._last_alert_sent[warn_key] = time.time()
+                            emit_warn = True
+                    if emit_warn:
+                        warn_evt = self.store.add_event(
+                            "info",
+                            "red",
+                            owner or "sistema",
+                            "Sistema",
+                            f"Aviso Telegram pendiente: {rec['name']}",
+                            err_detail,
+                        )
+                        self.on_event(warn_evt)
+            except Exception as exc:
+                logger.warning(
+                    "Excepción enviando alerta Telegram de equipo LAN %s (%s): %s",
+                    rec.get("name"),
+                    kind,
+                    exc,
+                )
+
+        threading.Thread(target=_dispatch, daemon=True).start()
 
     def _evaluate_host_notifications(
         self,

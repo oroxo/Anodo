@@ -299,6 +299,7 @@ export interface RemoteHost {
   host: string;
   port: number;
   username: string;
+  ownerUsername?: string | null;
   hostKeyFingerprint: string | null;
   hostKeyType: string | null;
   osInfo: string | null;

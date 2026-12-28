@@ -335,7 +335,7 @@ export function OverviewView({
                 {fmt(dict.overview.samplingHint, { count: history.length })}
               </p>
             </div>
-            <div className="flex items-center gap-4 text-xs text-[#A5B4C7]">
+            <div className="flex flex-wrap items-center gap-4 text-xs text-[#A5B4C7]">
               <span className="flex items-center gap-1.5">
                 <span className="inline-block w-2.5 h-0.5 bg-[#14B8A6]" />
                 {dict.overview.cpu}
@@ -348,12 +348,31 @@ export function OverviewView({
                 <span className="inline-block w-2.5 h-0.5 bg-[#F59E0B]" />
                 {dict.overview.disk}
               </span>
+              {(hasTemperature ||
+                history.some((pt) => typeof pt.temperatureCelsius === 'number')) && (
+                <span className="flex items-center gap-1.5">
+                  <span className="inline-block w-2.5 h-0.5 bg-[#F87171]" />
+                  {dict.overview.temp}
+                </span>
+              )}
             </div>
           </div>
 
           <div className="h-[290px] w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={history} margin={{ top: 8, right: 12, left: -18, bottom: 0 }}>
+              <AreaChart
+                data={history}
+                margin={{
+                  top: 8,
+                  right:
+                    hasTemperature ||
+                    history.some((pt) => typeof pt.temperatureCelsius === 'number')
+                      ? 4
+                      : 12,
+                  left: -18,
+                  bottom: 0,
+                }}
+              >
                 <defs>
                   <linearGradient id="cpuFill" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="5%" stopColor="#14B8A6" stopOpacity={0.28} />
@@ -374,6 +393,7 @@ export function OverviewView({
                   minTickGap={28}
                 />
                 <YAxis
+                  yAxisId="pct"
                   domain={[0, 100]}
                   stroke="#64748B"
                   tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
@@ -381,6 +401,20 @@ export function OverviewView({
                   axisLine={false}
                   tickFormatter={(v) => `${v}%`}
                 />
+                {(hasTemperature ||
+                  history.some((pt) => typeof pt.temperatureCelsius === 'number')) && (
+                  <YAxis
+                    yAxisId="temp"
+                    orientation="right"
+                    domain={[0, 110]}
+                    width={42}
+                    stroke="#64748B"
+                    tick={{ fill: '#F87171', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                    tickLine={false}
+                    axisLine={false}
+                    tickFormatter={(v) => `${v}°`}
+                  />
+                )}
                 <Tooltip
                   contentStyle={{
                     backgroundColor: '#141A23',
@@ -390,16 +424,22 @@ export function OverviewView({
                     fontFamily: 'JetBrains Mono',
                     color: '#E6ECF5',
                   }}
-                  formatter={(value: unknown, name: unknown) => [
-                    `${Number(value).toFixed(1)}%`,
-                    name === 'cpuPercent'
-                      ? dict.overview.cpu
-                      : name === 'memoryPercent'
-                        ? dict.overview.ram
-                        : dict.overview.disk,
-                  ]}
+                  formatter={(value: unknown, name: unknown) => {
+                    if (name === 'temperatureCelsius') {
+                      return [`${Number(value).toFixed(1)}°C`, dict.overview.temp];
+                    }
+                    return [
+                      `${Number(value).toFixed(1)}%`,
+                      name === 'cpuPercent'
+                        ? dict.overview.cpu
+                        : name === 'memoryPercent'
+                          ? dict.overview.ram
+                          : dict.overview.disk,
+                    ];
+                  }}
                 />
                 <Area
+                  yAxisId="pct"
                   type="monotone"
                   dataKey="cpuPercent"
                   stroke="#14B8A6"
@@ -408,6 +448,7 @@ export function OverviewView({
                   isAnimationActive={false}
                 />
                 <Area
+                  yAxisId="pct"
                   type="monotone"
                   dataKey="memoryPercent"
                   stroke="#38BDF8"
@@ -416,6 +457,7 @@ export function OverviewView({
                   isAnimationActive={false}
                 />
                 <Area
+                  yAxisId="pct"
                   type="monotone"
                   dataKey="diskPercent"
                   stroke="#F59E0B"
@@ -424,6 +466,19 @@ export function OverviewView({
                   strokeDasharray="4 4"
                   isAnimationActive={false}
                 />
+                {(hasTemperature ||
+                  history.some((pt) => typeof pt.temperatureCelsius === 'number')) && (
+                  <Area
+                    yAxisId="temp"
+                    type="monotone"
+                    dataKey="temperatureCelsius"
+                    stroke="#F87171"
+                    strokeWidth={1.75}
+                    fill="none"
+                    connectNulls
+                    isAnimationActive={false}
+                  />
+                )}
               </AreaChart>
             </ResponsiveContainer>
           </div>
