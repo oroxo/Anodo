@@ -683,7 +683,7 @@ const es = {
     onlineSummary: '{online}/{total} en línea',
     missingBackendTitle: 'Cliente SSH no disponible:',
     missingBackendBody:
-      'instala paramiko (pip) o openssh-client en este servidor para conectar equipos remotos por SSH.',
+      'instala openssh-client en este servidor para conectar equipos remotos por SSH.',
     serverNetTitle: 'Tráfico de red del servidor Ánodo',
     serverNetSubtitle: 'Muestreo local en vivo desde /proc/net/dev (excluye loopback).',
     addTitle: 'Agregar y configurar equipo por SSH',
@@ -1702,7 +1702,7 @@ const en: TranslationDict = {
     onlineSummary: '{online}/{total} online',
     missingBackendTitle: 'SSH client unavailable:',
     missingBackendBody:
-      'install paramiko (pip) or openssh-client on this server to connect remote hosts over SSH.',
+      'install openssh-client on this server to connect remote hosts over SSH.',
     serverNetTitle: 'Ánodo server network traffic',
     serverNetSubtitle: 'Live local sampling from /proc/net/dev (excluding loopback).',
     addTitle: 'Add & configure host via SSH',

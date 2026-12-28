@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -855,6 +856,8 @@ class RemoteHostMonitor:
                 "-o",
                 "GlobalKnownHostsFile=/dev/null",
                 "-o",
+                "HashKnownHosts=no",
+                "-o",
                 "LogLevel=ERROR",
                 "-o",
                 "ServerAliveInterval=5",
@@ -906,6 +909,7 @@ class RemoteHostMonitor:
                 shell=False,
                 check=False,
                 env=env,
+                start_new_session=True,
             )
             if proc.returncode != 0:
                 err_txt = (proc.stderr or proc.stdout or "").strip()[:240]
@@ -959,7 +963,7 @@ class RemoteHostMonitor:
             host=host,
             port=port,
             username=username,
-            command=f"{prefix_env}sh -s",
+            command=f"env {prefix_env}sh -c {shlex.quote(REMOTE_SETUP_SCRIPT)}",
             password=password,
             use_key=False,
             stdin_data=pub_key + "\n",

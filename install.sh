@@ -363,7 +363,6 @@ install_python_deps() {
       "pydantic>=2.7.0,<3.0.0" \
       "uvicorn>=0.30.0,<1.0.0" \
       "websockets>=12.0,<15.0"
-    "${pip_bin}" install --quiet "paramiko>=3.4.0,<5.0.0" || true
   fi
 }
 
@@ -1639,6 +1638,29 @@ ensure_gocryptfs() {
   return 0
 }
 
+ensure_openssh_client() {
+  if command -v ssh >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "==> Instalando openssh-client (necesario para monitoreo de equipos LAN por SSH)..."
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get install -y openssh-client || {
+      apt-get update -y || true
+      apt-get install -y openssh-client || echo "Nota: apt-get no pudo instalar openssh-client." >&2
+    }
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y openssh-clients || echo "Nota: dnf no pudo instalar openssh-clients." >&2
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y openssh-clients || echo "Nota: yum no pudo instalar openssh-clients." >&2
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache openssh-client || true
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm openssh || true
+  fi
+  return 0
+}
+
 # ------------------------------------------------------------------------------
 # Helper: Verificar / aplicar actualizaciones vía Git, recompilar y republicar
 # ------------------------------------------------------------------------------
@@ -1695,8 +1717,9 @@ finalize_update_service() {
     fi
   fi
 
-  # Asegurar disponibilidad de gocryptfs incluso en actualizaciones (--update)
+  # Asegurar disponibilidad de gocryptfs y openssh-client incluso en actualizaciones (--update)
   ensure_gocryptfs
+  ensure_openssh_client
 
   echo "==> Republicando servicio ${SERVICE_NAME} (${INIT_SYSTEM})..."
   restart_anodo_service "${INIT_SYSTEM}" "${target_dir}"
@@ -1919,8 +1942,9 @@ echo "==> Detectando sistema operativo y arquitectura (${HOST_ARCH})..."
 if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -y
-  apt-get install -y git curl ca-certificates python3 python3-venv python3-pip pamtester libpam0g encfs fuse3
+  apt-get install -y git curl ca-certificates python3 python3-venv python3-pip pamtester libpam0g encfs fuse3 openssh-client
   ensure_gocryptfs
+  ensure_openssh_client
   if [[ "${NODE_ARCH_SUPPORTED}" == "true" ]]; then
     if [[ "$(node_major_version)" -lt 20 ]]; then
       echo "==> Instalando Node.js 22 LTS (${HOST_ARCH})..."
@@ -1934,9 +1958,10 @@ if command -v apt-get >/dev/null 2>&1; then
   PAM_COMMON_FILE="common-auth"
   PAM_ACCT_FILE="common-account"
 elif command -v dnf >/dev/null 2>&1; then
-  dnf install -y git curl ca-certificates python3 python3-pip pamtester pam fuse3
+  dnf install -y git curl ca-certificates python3 python3-pip pamtester pam fuse3 openssh-clients
   dnf install -y encfs || echo "Nota: instala encfs desde EPEL/RPM Fusion si deseas usar Baúl cifrado."
   ensure_gocryptfs
+  ensure_openssh_client
   if [[ "${NODE_ARCH_SUPPORTED}" == "true" ]]; then
     if [[ "$(node_major_version)" -lt 20 ]]; then
       echo "==> Instalando Node.js 22 LTS (${HOST_ARCH})..."
@@ -1950,13 +1975,14 @@ elif command -v dnf >/dev/null 2>&1; then
   PAM_COMMON_FILE="system-auth"
   PAM_ACCT_FILE="system-auth"
 elif command -v yum >/dev/null 2>&1; then
-  yum install -y git curl ca-certificates python3 python3-pip pam
+  yum install -y git curl ca-certificates python3 python3-pip pam openssh-clients
   yum install -y fuse3 encfs || echo "Nota: instala fuse3/encfs desde EPEL si deseas usar Baúl cifrado."
   ensure_gocryptfs
+  ensure_openssh_client
   PAM_COMMON_FILE="system-auth"
   PAM_ACCT_FILE="system-auth"
 else
-  echo "Advertencia: gestor de paquetes no reconocido. Asegúrate de tener git, python3, python3-venv, pamtester, encfs y gocryptfs." >&2
+  echo "Advertencia: gestor de paquetes no reconocido. Asegúrate de tener git, python3, python3-venv, pamtester, openssh-client, encfs y gocryptfs." >&2
   PAM_COMMON_FILE="common-auth"
   PAM_ACCT_FILE="common-account"
 fi
