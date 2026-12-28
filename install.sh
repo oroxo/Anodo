@@ -1661,6 +1661,88 @@ ensure_openssh_client() {
   return 0
 }
 
+enable_power_service() {
+  local svc="$1"
+  if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl enable --now "${svc}" >/dev/null 2>&1 || true
+  elif command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1; then
+    rc-update add "${svc}" default >/dev/null 2>&1 || true
+    rc-service "${svc}" start >/dev/null 2>&1 || true
+  elif command -v service >/dev/null 2>&1; then
+    service "${svc}" start >/dev/null 2>&1 || true
+  fi
+}
+
+ensure_power_profiles() {
+  if command -v powerprofilesctl >/dev/null 2>&1; then
+    enable_power_service "power-profiles-daemon"
+    echo "==> Perfiles de energía disponibles: powerprofilesctl"
+    return 0
+  fi
+  if command -v tuned-adm >/dev/null 2>&1; then
+    enable_power_service "tuned"
+    echo "==> Perfiles de energía disponibles: tuned-adm"
+    return 0
+  fi
+  if command -v cpupower >/dev/null 2>&1; then
+    echo "==> Perfiles de energía disponibles: cpupower"
+    return 0
+  fi
+
+  echo "==> Instalando controlador de perfiles de energía (tuned / power-profiles-daemon / cpupower)..."
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    if apt-get install -y tuned || { apt-get update -y || true; apt-get install -y tuned; }; then
+      enable_power_service "tuned"
+    elif apt-get install -y power-profiles-daemon; then
+      enable_power_service "power-profiles-daemon"
+    elif apt-get install -y linux-cpupower || apt-get install -y cpufrequtils; then
+      true
+    fi
+  elif command -v dnf >/dev/null 2>&1; then
+    if dnf install -y tuned; then
+      enable_power_service "tuned"
+    elif dnf install -y power-profiles-daemon; then
+      enable_power_service "power-profiles-daemon"
+    else
+      dnf install -y kernel-tools || true
+    fi
+  elif command -v yum >/dev/null 2>&1; then
+    if yum install -y tuned; then
+      enable_power_service "tuned"
+    else
+      yum install -y kernel-tools || true
+    fi
+  elif command -v apk >/dev/null 2>&1; then
+    if apk add --no-cache tuned; then
+      enable_power_service "tuned"
+    elif apk add --no-cache power-profiles-daemon; then
+      enable_power_service "power-profiles-daemon"
+    else
+      apk add --no-cache cpupower || true
+    fi
+  elif command -v pacman >/dev/null 2>&1; then
+    if pacman -Sy --noconfirm tuned; then
+      enable_power_service "tuned"
+    elif pacman -Sy --noconfirm power-profiles-daemon; then
+      enable_power_service "power-profiles-daemon"
+    else
+      pacman -Sy --noconfirm cpupower || true
+    fi
+  fi
+
+  if command -v tuned-adm >/dev/null 2>&1; then
+    echo "==> Controlador de energía instalado: tuned-adm"
+  elif command -v powerprofilesctl >/dev/null 2>&1; then
+    echo "==> Controlador de energía instalado: powerprofilesctl"
+  elif command -v cpupower >/dev/null 2>&1; then
+    echo "==> Controlador de energía instalado: cpupower"
+  else
+    echo "Nota: no fue posible instalar un controlador de perfiles de energía automáticamente en ${HOST_ARCH}." >&2
+  fi
+  return 0
+}
+
 # ------------------------------------------------------------------------------
 # Helper: Verificar / aplicar actualizaciones vía Git, recompilar y republicar
 # ------------------------------------------------------------------------------
@@ -1717,9 +1799,10 @@ finalize_update_service() {
     fi
   fi
 
-  # Asegurar disponibilidad de gocryptfs y openssh-client incluso en actualizaciones (--update)
+  # Asegurar disponibilidad de gocryptfs, openssh-client y perfiles de energía incluso en --update
   ensure_gocryptfs
   ensure_openssh_client
+  ensure_power_profiles
 
   echo "==> Republicando servicio ${SERVICE_NAME} (${INIT_SYSTEM})..."
   restart_anodo_service "${INIT_SYSTEM}" "${target_dir}"
@@ -1945,6 +2028,7 @@ if command -v apt-get >/dev/null 2>&1; then
   apt-get install -y git curl ca-certificates python3 python3-venv python3-pip pamtester libpam0g encfs fuse3 openssh-client
   ensure_gocryptfs
   ensure_openssh_client
+  ensure_power_profiles
   if [[ "${NODE_ARCH_SUPPORTED}" == "true" ]]; then
     if [[ "$(node_major_version)" -lt 20 ]]; then
       echo "==> Instalando Node.js 22 LTS (${HOST_ARCH})..."
@@ -1962,6 +2046,7 @@ elif command -v dnf >/dev/null 2>&1; then
   dnf install -y encfs || echo "Nota: instala encfs desde EPEL/RPM Fusion si deseas usar Baúl cifrado."
   ensure_gocryptfs
   ensure_openssh_client
+  ensure_power_profiles
   if [[ "${NODE_ARCH_SUPPORTED}" == "true" ]]; then
     if [[ "$(node_major_version)" -lt 20 ]]; then
       echo "==> Instalando Node.js 22 LTS (${HOST_ARCH})..."
@@ -1979,10 +2064,11 @@ elif command -v yum >/dev/null 2>&1; then
   yum install -y fuse3 encfs || echo "Nota: instala fuse3/encfs desde EPEL si deseas usar Baúl cifrado."
   ensure_gocryptfs
   ensure_openssh_client
+  ensure_power_profiles
   PAM_COMMON_FILE="system-auth"
   PAM_ACCT_FILE="system-auth"
 else
-  echo "Advertencia: gestor de paquetes no reconocido. Asegúrate de tener git, python3, python3-venv, pamtester, openssh-client, encfs y gocryptfs." >&2
+  echo "Advertencia: gestor de paquetes no reconocido. Asegúrate de tener git, python3, python3-venv, pamtester, openssh-client, encfs, gocryptfs y tuned." >&2
   PAM_COMMON_FILE="common-auth"
   PAM_ACCT_FILE="common-account"
 fi
