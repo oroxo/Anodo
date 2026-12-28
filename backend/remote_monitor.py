@@ -75,6 +75,11 @@ echo "ARCH=$(uname -m)"
 echo "UPTIME=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)"
 echo "LOAD=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo '0 0 0')"
 echo "CORES=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+CPU_MODEL=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n1 || true)
+if [ -z "$CPU_MODEL" ]; then
+  CPU_MODEL=$(sed -n 's/^Hardware[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n1 || true)
+fi
+echo "CPU_MODEL=$CPU_MODEL"
 
 echo "===CPU==="
 head -n1 /proc/stat 2>/dev/null || true
@@ -83,7 +88,26 @@ echo "===MEM==="
 cat /proc/meminfo 2>/dev/null | grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree):' || true
 
 echo "===DISK==="
-(df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay -x devpts -x sysfs -x proc -x cgroup -x cgroup2 -x fusectl -x efivarfs 2>/dev/null || df -P -k 2>/dev/null) | tail -n +2 | head -n 20 || true
+(df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay -x devpts -x sysfs -x proc -x cgroup -x cgroup2 -x fusectl -x efivarfs 2>/dev/null || df -P -k 2>/dev/null) | tail -n +2 | head -n 40 || true
+
+echo "===BLOCK==="
+if [ -d /sys/block ]; then
+  for b in /sys/block/*; do
+    [ -d "$b" ] || continue
+    BNAME=$(basename "$b")
+    case "$BNAME" in
+      loop*|ram*|zram*|sr*) continue ;;
+    esac
+    BSIZE=$(cat "$b/size" 2>/dev/null || echo 0)
+    case "$BSIZE" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    [ "$BSIZE" -gt 0 ] || continue
+    BROT=$(cat "$b/queue/rotational" 2>/dev/null || echo "")
+    BMOD=$(tr -d '\r\n|' < "$b/device/model" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
+    printf 'BLK|%s|%s|%s|%s\n' "$BNAME" "$BSIZE" "$BROT" "$BMOD"
+  done | head -n 32 || true
+fi
 
 echo "===NET==="
 cat /proc/net/dev 2>/dev/null | tail -n +3 || true
@@ -413,6 +437,39 @@ def _parse_probe_output(
     disks.sort(key=lambda d: (0 if d["mount"] == "/" else 1, -d["totalBytes"]))
     primary_disk_pct = disks[0]["usagePercent"] if disks else 0.0
 
+    # BLOCK (discos físicos)
+    block_disks: list[dict[str, Any]] = []
+    for line in sections.get("BLOCK", []):
+        if not line.startswith("BLK|"):
+            continue
+        parts = line.split("|", 4)
+        if len(parts) < 5:
+            continue
+        bname = parts[1].strip()
+        try:
+            sectors = int(parts[2].strip())
+        except ValueError:
+            continue
+        if not bname or sectors <= 0:
+            continue
+        rot_raw = parts[3].strip()
+        if rot_raw == "0":
+            disk_type = "SSD"
+        elif rot_raw == "1":
+            disk_type = "HDD"
+        else:
+            disk_type = "unknown"
+        model = parts[4].strip() or None
+        block_disks.append(
+            {
+                "name": bname,
+                "sizeBytes": sectors * 512,
+                "type": disk_type,
+                "model": model,
+            }
+        )
+    block_disks.sort(key=lambda b: (-b["sizeBytes"], b["name"]))
+
     # NET
     cur_net: dict[str, dict[str, int]] = {}
     for line in sections.get("NET", []):
@@ -558,6 +615,7 @@ def _parse_probe_output(
         "loadAvg15m": load15,
         "cpuPercent": cpu_pct,
         "cpuCores": cores,
+        "cpuModel": meta.get("CPU_MODEL") or None,
         "memory": {
             "totalBytes": mem_total,
             "usedBytes": mem_used,
@@ -568,6 +626,7 @@ def _parse_probe_output(
             "swapPercent": round((swap_used / swap_total) * 100.0, 1) if swap_total > 0 else 0.0,
         },
         "disks": disks,
+        "blockDisks": block_disks,
         "primaryDiskPercent": primary_disk_pct,
         "temperature": temperature,
         "network": {

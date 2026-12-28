@@ -266,6 +266,13 @@ export interface RemoteHostHistoryPoint {
   netTxBytesPerSec: number;
 }
 
+export interface RemoteBlockDisk {
+  name: string;
+  sizeBytes: number;
+  type: 'SSD' | 'HDD' | 'unknown';
+  model: string | null;
+}
+
 export interface RemoteHostMetrics {
   checkedAt: string;
   hostname: string | null;
@@ -278,6 +285,7 @@ export interface RemoteHostMetrics {
   loadAvg15m: number;
   cpuPercent: number;
   cpuCores: number;
+  cpuModel?: string | null;
   memory: {
     totalBytes: number;
     usedBytes: number;
@@ -288,6 +296,7 @@ export interface RemoteHostMetrics {
     swapPercent: number;
   };
   disks: DiskPartition[];
+  blockDisks?: RemoteBlockDisk[];
   primaryDiskPercent: number;
   temperature: TemperatureStatus;
   network: NetworkSnapshot;

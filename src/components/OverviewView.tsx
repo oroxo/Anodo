@@ -175,17 +175,21 @@ export function OverviewView({
           hasTemperature ? 'lg:grid-cols-3 xl:grid-cols-5' : 'xl:grid-cols-4'
         } gap-4`}
       >
-        <div className="surface-card rounded-xl p-5 flex flex-col justify-between gap-3">
-          <div className="flex items-center justify-between text-xs text-[#8A96A8]">
-            <span>{dict.overview.cpuUsage}</span>
-            <Cpu className="w-4 h-4 text-[#14B8A6]" />
+        <div className="surface-card rounded-xl p-5 flex flex-col gap-3 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-[#8A96A8]">
+            <span className="truncate">{dict.overview.cpuUsage}</span>
+            <Cpu className="w-4 h-4 text-[#14B8A6] shrink-0" />
           </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-3xl font-semibold font-mono tabular-nums text-white">
-              {cpu.usagePercent.toFixed(1)}%
-            </span>
-            <span className="text-xs font-mono tabular-nums text-[#8A96A8]">
-              {fmt(dict.overview.cores, { count: cpu.coreCount })}
+          <div className="flex flex-col gap-1 min-w-0">
+            <div className="min-h-[2rem] flex items-end">
+              <span className="text-[26px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
+                {cpu.usagePercent.toFixed(1)}%
+              </span>
+            </div>
+            <span className="text-xs font-mono tabular-nums text-[#8A96A8] truncate">
+              {fmt(cpu.coreCount === 1 ? dict.overview.coreSingular : dict.overview.cores, {
+                count: cpu.coreCount,
+              })}
             </span>
           </div>
           <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
@@ -194,7 +198,7 @@ export function OverviewView({
               style={{ width: `${Math.min(100, cpu.usagePercent)}%` }}
             />
           </div>
-          <p className="text-xs text-[#8A96A8] font-mono tabular-nums">
+          <p className="mt-auto text-xs text-[#8A96A8] font-mono tabular-nums leading-snug">
             {fmt(dict.overview.load, {
               l1: cpu.loadAvg1m,
               l5: cpu.loadAvg5m,
@@ -203,16 +207,18 @@ export function OverviewView({
           </p>
         </div>
 
-        <div className="surface-card rounded-xl p-5 flex flex-col justify-between gap-3">
-          <div className="flex items-center justify-between text-xs text-[#8A96A8]">
-            <span>{dict.overview.memoryRam}</span>
-            <MemoryStick className="w-4 h-4 text-[#38BDF8]" />
+        <div className="surface-card rounded-xl p-5 flex flex-col gap-3 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-[#8A96A8]">
+            <span className="truncate">{dict.overview.memoryRam}</span>
+            <MemoryStick className="w-4 h-4 text-[#38BDF8] shrink-0" />
           </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-3xl font-semibold font-mono tabular-nums text-white">
-              {memory.usagePercent.toFixed(1)}%
-            </span>
-            <span className="text-xs font-mono tabular-nums text-[#8A96A8]">
+          <div className="flex flex-col gap-1 min-w-0">
+            <div className="min-h-[2rem] flex items-end">
+              <span className="text-[26px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
+                {memory.usagePercent.toFixed(1)}%
+              </span>
+            </div>
+            <span className="text-xs font-mono tabular-nums text-[#8A96A8] truncate">
               {formatBytes(memory.usedBytes)}
             </span>
           </div>
@@ -222,7 +228,7 @@ export function OverviewView({
               style={{ width: `${Math.min(100, memory.usagePercent)}%` }}
             />
           </div>
-          <p className="text-xs text-[#8A96A8] font-mono tabular-nums">
+          <p className="mt-auto text-xs text-[#8A96A8] font-mono tabular-nums leading-snug">
             {fmt(dict.overview.totalFree, {
               total: formatBytes(memory.totalBytes),
               free: formatBytes(memory.availableBytes),
@@ -230,16 +236,20 @@ export function OverviewView({
           </p>
         </div>
 
-        <div className="surface-card rounded-xl p-5 flex flex-col justify-between gap-3">
-          <div className="flex items-center justify-between text-xs text-[#8A96A8]">
-            <span>{fmt(dict.overview.storage, { mount: rootDisk?.mount || '/' })}</span>
-            <HardDrive className="w-4 h-4 text-[#F59E0B]" />
-          </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-3xl font-semibold font-mono tabular-nums text-white">
-              {(rootDisk?.usagePercent ?? 0).toFixed(1)}%
+        <div className="surface-card rounded-xl p-5 flex flex-col gap-3 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-[#8A96A8]">
+            <span className="truncate">
+              {fmt(dict.overview.storage, { mount: rootDisk?.mount || '/' })}
             </span>
-            <span className="text-xs font-mono tabular-nums text-[#8A96A8]">
+            <HardDrive className="w-4 h-4 text-[#F59E0B] shrink-0" />
+          </div>
+          <div className="flex flex-col gap-1 min-w-0">
+            <div className="min-h-[2rem] flex items-end">
+              <span className="text-[26px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
+                {(rootDisk?.usagePercent ?? 0).toFixed(1)}%
+              </span>
+            </div>
+            <span className="text-xs font-mono tabular-nums text-[#8A96A8] truncate">
               {rootDisk ? formatBytes(rootDisk.usedBytes) : '—'}
             </span>
           </div>
@@ -249,7 +259,7 @@ export function OverviewView({
               style={{ width: `${Math.min(100, rootDisk?.usagePercent ?? 0)}%` }}
             />
           </div>
-          <p className="text-xs text-[#8A96A8] font-mono tabular-nums">
+          <p className="mt-auto text-xs text-[#8A96A8] font-mono tabular-nums leading-snug">
             {rootDisk
               ? fmt(dict.overview.capacity, {
                   total: formatBytes(rootDisk.totalBytes),
@@ -260,16 +270,20 @@ export function OverviewView({
         </div>
 
         {hasTemperature && (
-          <div className="surface-card rounded-xl p-5 flex flex-col justify-between gap-3">
-            <div className="flex items-center justify-between text-xs text-[#8A96A8]">
-              <span>{dict.overview.temperatureTitle}</span>
-              <Thermometer className={`w-4 h-4 ${tempColorClass}`} />
+          <div className="surface-card rounded-xl p-5 flex flex-col gap-3 min-w-0">
+            <div className="flex items-center justify-between gap-2 text-xs text-[#8A96A8]">
+              <span className="truncate">{dict.overview.temperatureTitle}</span>
+              <Thermometer className={`w-4 h-4 shrink-0 ${tempColorClass}`} />
             </div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-semibold font-mono tabular-nums text-white">
-                {tempCelsius.toFixed(1)}°C
+            <div className="flex flex-col gap-1 min-w-0">
+              <div className="min-h-[2rem] flex items-end">
+                <span className="text-[26px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
+                  {tempCelsius.toFixed(1)}°C
+                </span>
+              </div>
+              <span className={`text-xs font-medium truncate ${tempColorClass}`}>
+                {tempStateLabel}
               </span>
-              <span className={`text-xs font-medium ${tempColorClass}`}>{tempStateLabel}</span>
             </div>
             <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
               <div
@@ -278,7 +292,7 @@ export function OverviewView({
               />
             </div>
             <p
-              className="text-xs text-[#8A96A8] font-mono tabular-nums truncate"
+              className="mt-auto text-xs text-[#8A96A8] font-mono tabular-nums leading-snug truncate"
               title={temperature.sensorName || undefined}
             >
               {temperature.maxCelsius != null && temperature.criticalCelsius != null
@@ -299,27 +313,34 @@ export function OverviewView({
           </div>
         )}
 
-        <div className="surface-card rounded-xl p-5 flex flex-col justify-between gap-3">
-          <div className="flex items-center justify-between text-xs text-[#8A96A8]">
-            <span>{dict.overview.hostActivity}</span>
-            <Clock className="w-4 h-4 text-[#94A3B8]" />
+        <div className="surface-card rounded-xl p-5 flex flex-col gap-3 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-[#8A96A8]">
+            <span className="truncate">{dict.overview.hostActivity}</span>
+            <Clock className="w-4 h-4 text-[#94A3B8] shrink-0" />
           </div>
-          <div>
-            <div className="text-2xl font-semibold font-mono tabular-nums text-white truncate">
-              {formatUptime(host.uptimeSeconds)}
+          <div className="flex flex-col gap-1 min-w-0">
+            <div className="min-h-[2rem] flex items-end">
+              <span className="text-xl xl:text-[22px] 2xl:text-2xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight truncate">
+                {formatUptime(host.uptimeSeconds)}
+              </span>
             </div>
-            <p className="text-xs text-[#8A96A8] font-mono mt-1 truncate">{host.hostname}</p>
+            <span className="text-xs font-mono text-[#8A96A8] truncate">{host.hostname}</span>
           </div>
-          <p className="text-xs text-[#8A96A8] font-mono tabular-nums">
-            {host.arch} · {host.primaryIp}
-          </p>
-          <p className="text-xs text-[#94A3B8] tabular-nums">
-            {fmt(dict.overview.servicesFastApiSummary, {
-              active: activeServicesCount,
-              total: services.length,
-              fastapi: runningFastApiCount,
-            })}
-          </p>
+          <div className="h-1.5 flex items-center" aria-hidden="true">
+            <div className="w-full border-t border-slate-800/80" />
+          </div>
+          <div className="mt-auto space-y-1">
+            <p className="text-xs text-[#8A96A8] font-mono tabular-nums leading-snug truncate">
+              {host.arch} · {host.primaryIp}
+            </p>
+            <p className="text-xs text-[#94A3B8] tabular-nums leading-snug">
+              {fmt(dict.overview.servicesFastApiSummary, {
+                active: activeServicesCount,
+                total: services.length,
+                fastapi: runningFastApiCount,
+              })}
+            </p>
+          </div>
         </div>
       </section>
 
