@@ -186,6 +186,34 @@ def _read_uptime_seconds() -> int:
         return 0
 
 
+def _read_net_dev() -> dict[str, dict[str, int]]:
+    stats: dict[str, dict[str, int]] = {}
+    try:
+        with open("/proc/net/dev", "r", encoding="utf-8") as f:
+            for line in f:
+                if ":" not in line:
+                    continue
+                iface, rest = line.split(":", 1)
+                iface = iface.strip()
+                if not iface or iface == "lo":
+                    continue
+                cols = rest.split()
+                if len(cols) < 10:
+                    continue
+                try:
+                    stats[iface] = {
+                        "rxBytes": int(cols[0]),
+                        "rxPackets": int(cols[1]),
+                        "txBytes": int(cols[8]),
+                        "txPackets": int(cols[9]),
+                    }
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return stats
+
+
 _PREFERRED_TEMP_TOKENS = (
     "package",
     "tctl",
@@ -416,6 +444,8 @@ class TelemetryCollector:
     def __init__(self, fastapi_base_dir: str, file_browser_root: str, vault_base_dir: str) -> None:
         self._prev_total: tuple[int, int] | None = None
         self._prev_cores: list[tuple[int, int]] = []
+        self._prev_net: dict[str, dict[str, int]] | None = None
+        self._prev_net_mono: float | None = None
         self._history: deque[dict[str, Any]] = deque(maxlen=HISTORY_LIMIT)
         self._latest: dict[str, Any] | None = None
         self._battery_provider: Callable[[], dict[str, Any]] | None = None
@@ -548,6 +578,59 @@ class TelemetryCollector:
 
         temperature = _read_temperature()
 
+        cur_net = _read_net_dev()
+        now_mono = time.monotonic()
+        dt = (
+            max(0.05, now_mono - self._prev_net_mono)
+            if self._prev_net_mono is not None
+            else 0.0
+        )
+        net_interfaces: list[dict[str, Any]] = []
+        total_rx = 0
+        total_tx = 0
+        total_rx_rate = 0.0
+        total_tx_rate = 0.0
+        for iface, cur_vals in cur_net.items():
+            total_rx += cur_vals["rxBytes"]
+            total_tx += cur_vals["txBytes"]
+            rx_rate = 0.0
+            tx_rate = 0.0
+            if self._prev_net is not None and dt > 0 and iface in self._prev_net:
+                prev_vals = self._prev_net[iface]
+                drx = max(0, cur_vals["rxBytes"] - prev_vals["rxBytes"])
+                dtx = max(0, cur_vals["txBytes"] - prev_vals["txBytes"])
+                rx_rate = round(drx / dt, 1)
+                tx_rate = round(dtx / dt, 1)
+            total_rx_rate += rx_rate
+            total_tx_rate += tx_rate
+            net_interfaces.append(
+                {
+                    "name": iface,
+                    "rxBytes": cur_vals["rxBytes"],
+                    "txBytes": cur_vals["txBytes"],
+                    "rxPackets": cur_vals["rxPackets"],
+                    "txPackets": cur_vals["txPackets"],
+                    "rxBytesPerSec": rx_rate,
+                    "txBytesPerSec": tx_rate,
+                }
+            )
+        net_interfaces.sort(
+            key=lambda it: (
+                -(it["rxBytesPerSec"] + it["txBytesPerSec"]),
+                -(it["rxBytes"] + it["txBytes"]),
+                it["name"],
+            )
+        )
+        self._prev_net = cur_net
+        self._prev_net_mono = now_mono
+        network = {
+            "rxBytesPerSec": round(total_rx_rate, 1),
+            "txBytesPerSec": round(total_tx_rate, 1),
+            "totalRxBytes": total_rx,
+            "totalTxBytes": total_tx,
+            "interfaces": net_interfaces,
+        }
+
         now_ms = int(time.time() * 1000)
         label = datetime.now().strftime("%H:%M:%S")
         point = {
@@ -559,6 +642,8 @@ class TelemetryCollector:
             "load1m": round(load1, 2),
             "batteryPercent": battery.get("percent"),
             "temperatureCelsius": temperature.get("celsius") if temperature.get("detected") else None,
+            "netRxBytesPerSec": network["rxBytesPerSec"],
+            "netTxBytesPerSec": network["txBytesPerSec"],
         }
         self._history.append(point)
 
@@ -578,6 +663,7 @@ class TelemetryCollector:
             "primaryDiskPercent": primary_disk,
             "battery": battery,
             "temperature": temperature,
+            "network": network,
             "host": {
                 "hostname": socket.gethostname(),
                 "platform": platform.system().lower(),

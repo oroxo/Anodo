@@ -168,6 +168,27 @@ CREATE TABLE IF NOT EXISTS events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_time ON events(timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS remote_hosts (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  host TEXT NOT NULL,
+  port INTEGER NOT NULL DEFAULT 22,
+  username TEXT NOT NULL,
+  host_key_fingerprint TEXT,
+  host_key_type TEXT,
+  host_key_b64 TEXT,
+  os_info TEXT,
+  hostname TEXT,
+  ssh_status TEXT NOT NULL DEFAULT 'pending',
+  last_setup_at TEXT,
+  last_setup_summary TEXT,
+  last_seen_at TEXT,
+  last_error TEXT,
+  notifications_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 """
 
 
@@ -1506,6 +1527,115 @@ class SQLiteStore:
                 (MAX_EVENTS,),
             )
         return evt
+
+    # ---- Remote SSH hosts (no passwords stored) ----
+    def _row_to_remote_host(self, row: sqlite3.Row) -> dict[str, Any]:
+        default_notif = {
+            "enabled": False,
+            "notifyOffline": True,
+            "notifyRecovery": True,
+            "notifyHighCpu": False,
+            "cpuThresholdPercent": 85,
+            "notifyHighMemory": False,
+            "memoryThresholdPercent": 85,
+            "notifyHighDisk": False,
+            "diskThresholdPercent": 90,
+            "notifyHighTemperature": True,
+            "temperatureThresholdCelsius": 80,
+        }
+        raw_notif = _safe_json(row["notifications_json"], {})
+        if isinstance(raw_notif, dict):
+            default_notif.update(raw_notif)
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "host": row["host"],
+            "port": int(row["port"] or 22),
+            "username": row["username"],
+            "hostKeyFingerprint": row["host_key_fingerprint"],
+            "hostKeyType": row["host_key_type"],
+            "hostKeyB64": row["host_key_b64"],
+            "osInfo": row["os_info"],
+            "hostname": row["hostname"],
+            "sshStatus": row["ssh_status"] or "pending",
+            "lastSetupAt": row["last_setup_at"],
+            "lastSetupSummary": row["last_setup_summary"],
+            "lastSeenAt": row["last_seen_at"],
+            "lastError": row["last_error"],
+            "notifications": default_notif,
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        }
+
+    def list_remote_hosts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM remote_hosts ORDER BY LOWER(name) ASC, created_at ASC"
+            ).fetchall()
+        return [self._row_to_remote_host(r) for r in rows]
+
+    def get_remote_host(self, host_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM remote_hosts WHERE id = ?", (host_id,)
+            ).fetchone()
+        return self._row_to_remote_host(row) if row else None
+
+    def upsert_remote_host(self, rec: dict[str, Any]) -> dict[str, Any]:
+        now = now_iso()
+        with self._lock, self.conn:
+            self.conn.execute(
+                """INSERT INTO remote_hosts (
+                       id, name, host, port, username,
+                       host_key_fingerprint, host_key_type, host_key_b64,
+                       os_info, hostname, ssh_status,
+                       last_setup_at, last_setup_summary, last_seen_at, last_error,
+                       notifications_json, created_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                       name = excluded.name,
+                       host = excluded.host,
+                       port = excluded.port,
+                       username = excluded.username,
+                       host_key_fingerprint = excluded.host_key_fingerprint,
+                       host_key_type = excluded.host_key_type,
+                       host_key_b64 = excluded.host_key_b64,
+                       os_info = excluded.os_info,
+                       hostname = excluded.hostname,
+                       ssh_status = excluded.ssh_status,
+                       last_setup_at = excluded.last_setup_at,
+                       last_setup_summary = excluded.last_setup_summary,
+                       last_seen_at = excluded.last_seen_at,
+                       last_error = excluded.last_error,
+                       notifications_json = excluded.notifications_json,
+                       updated_at = excluded.updated_at""",
+                (
+                    rec["id"],
+                    rec["name"],
+                    rec["host"],
+                    int(rec.get("port") or 22),
+                    rec["username"],
+                    rec.get("hostKeyFingerprint"),
+                    rec.get("hostKeyType"),
+                    rec.get("hostKeyB64"),
+                    rec.get("osInfo"),
+                    rec.get("hostname"),
+                    rec.get("sshStatus") or "pending",
+                    rec.get("lastSetupAt"),
+                    rec.get("lastSetupSummary"),
+                    rec.get("lastSeenAt"),
+                    rec.get("lastError"),
+                    json.dumps(rec.get("notifications") or {}),
+                    rec.get("createdAt") or now,
+                    rec.get("updatedAt") or now,
+                ),
+            )
+        return self.get_remote_host(rec["id"]) or rec
+
+    def delete_remote_host(self, host_id: str) -> bool:
+        with self._lock, self.conn:
+            cur = self.conn.execute("DELETE FROM remote_hosts WHERE id = ?", (host_id,))
+            return cur.rowcount > 0
 
     def close(self) -> None:
         with self._lock:

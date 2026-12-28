@@ -42,6 +42,7 @@ from .security import (
     verify_password,
     verify_session_token,
 )
+from .remote_monitor import HostKeyMismatchError, RemoteHostMonitor
 from .security_monitor import SecurityMonitor, extract_client_ip
 from .telegram_bot import TelegramNotifier
 from .telemetry import TelemetryCollector, get_suggested_os_user, list_os_users
@@ -170,6 +171,7 @@ def _notify_vault_security(vault: dict[str, Any], title: str, detail: str, _acto
 
 
 security_monitor = SecurityMonitor(store, telegram, emit_event)
+remote_monitor = RemoteHostMonitor(store, telegram, emit_event)
 vault_manager = VaultManager(
     store,
     VAULT_BASE_DIR,
@@ -428,6 +430,11 @@ async def _background_loops() -> None:
             if tick % 5 == 0:
                 openvpn_manager.poll_connections()
                 asyncio.get_running_loop().run_in_executor(None, security_monitor.poll_ssh_failures)
+                def _poll_hosts_bg() -> None:
+                    hosts = remote_monitor.poll_all()
+                    if hosts and _ws_clients:
+                        _schedule_broadcast("hosts:update", hosts)
+                asyncio.get_running_loop().run_in_executor(None, _poll_hosts_bg)
                 if _ws_clients:
                     await _broadcast_ws("services:update", process_manager.list_services())
                     await _broadcast_ws("fastapi:update", process_manager.list_fastapi_apps())
@@ -2007,6 +2014,144 @@ def delete_vault(vault_id: str, user: dict[str, Any] = Depends(require_permissio
         return {"ok": True, **_vaults_meta(user["username"])}
     except VaultOwnershipError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+
+
+# ---- Remote LAN Hosts (SSH monitoring & network traffic) ----
+@app.get("/api/hosts")
+def list_remote_hosts(user: dict[str, Any] = Depends(require_permission("metrics:read"))):
+    _ = user
+    return remote_monitor.list_hosts_payload()
+
+
+@app.post("/api/hosts", status_code=201)
+async def create_remote_host(
+    request: Request,
+    user: dict[str, Any] = Depends(require_permission("hosts:manage")),
+):
+    body = await request.json()
+    try:
+        host = await asyncio.get_running_loop().run_in_executor(
+            None,
+            remote_monitor.add_and_provision_host,
+            body,
+            user["username"],
+            user["roleName"],
+        )
+        payload = remote_monitor.list_hosts_payload()
+        if _ws_clients:
+            await _broadcast_ws("hosts:update", payload["hosts"])
+        return {
+            "ok": True,
+            "host": host,
+            "message": f"Equipo \"{host['name']}\" configurado por SSH correctamente.",
+            **payload,
+        }
+    except HostKeyMismatchError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/hosts/{host_id}/provision")
+async def reprovision_remote_host(
+    host_id: str,
+    request: Request,
+    user: dict[str, Any] = Depends(require_permission("hosts:manage")),
+):
+    body = await request.json()
+    try:
+        host = await asyncio.get_running_loop().run_in_executor(
+            None,
+            remote_monitor.reprovision_host,
+            host_id,
+            body,
+            user["username"],
+            user["roleName"],
+        )
+        payload = remote_monitor.list_hosts_payload()
+        if _ws_clients:
+            await _broadcast_ws("hosts:update", payload["hosts"])
+        return {
+            "ok": True,
+            "host": host,
+            "message": f"SSH de \"{host['name']}\" reconfigurado correctamente.",
+            **payload,
+        }
+    except HostKeyMismatchError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/hosts/{host_id}/refresh")
+async def refresh_remote_host(
+    host_id: str,
+    user: dict[str, Any] = Depends(require_permission("metrics:read")),
+):
+    _ = user
+    try:
+        host = await asyncio.get_running_loop().run_in_executor(
+            None, remote_monitor.poll_host, host_id
+        )
+        payload = remote_monitor.list_hosts_payload()
+        if _ws_clients:
+            await _broadcast_ws("hosts:update", payload["hosts"])
+        return {"ok": True, "host": host, **payload}
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/hosts/refresh-all")
+async def refresh_all_remote_hosts(
+    user: dict[str, Any] = Depends(require_permission("metrics:read")),
+):
+    _ = user
+    await asyncio.get_running_loop().run_in_executor(None, remote_monitor.poll_all)
+    payload = remote_monitor.list_hosts_payload()
+    if _ws_clients:
+        await _broadcast_ws("hosts:update", payload["hosts"])
+    return {"ok": True, **payload}
+
+
+@app.patch("/api/hosts/{host_id}")
+async def update_remote_host(
+    host_id: str,
+    request: Request,
+    user: dict[str, Any] = Depends(require_permission("hosts:manage")),
+):
+    body = await request.json()
+    try:
+        host = remote_monitor.update_host(host_id, body, user["username"], user["roleName"])
+        payload = remote_monitor.list_hosts_payload()
+        if _ws_clients:
+            await _broadcast_ws("hosts:update", payload["hosts"])
+        return {
+            "ok": True,
+            "host": host,
+            "message": f"Configuración de \"{host['name']}\" guardada.",
+            **payload,
+        }
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/hosts/{host_id}")
+async def delete_remote_host(
+    host_id: str,
+    user: dict[str, Any] = Depends(require_permission("hosts:manage")),
+):
+    if not remote_monitor.delete_host(host_id, user["username"], user["roleName"]):
+        raise HTTPException(status_code=404, detail="Equipo remoto no encontrado.")
+    payload = remote_monitor.list_hosts_payload()
+    if _ws_clients:
+        await _broadcast_ws("hosts:update", payload["hosts"])
+    return {"ok": True, **payload}
 
 
 # ---- WebSocket ----

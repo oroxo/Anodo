@@ -140,6 +140,7 @@ export function EventsView({ events }: EventsViewProps) {
             <option value="archivos">{dict.categories.archivos}</option>
             <option value="baul">{dict.categories.baul}</option>
             <option value="openvpn">{dict.categories.openvpn}</option>
+            <option value="red">{dict.categories.red}</option>
           </select>
         </div>
 

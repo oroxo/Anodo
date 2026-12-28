@@ -363,6 +363,7 @@ install_python_deps() {
       "pydantic>=2.7.0,<3.0.0" \
       "uvicorn>=0.30.0,<1.0.0" \
       "websockets>=12.0,<15.0"
+    "${pip_bin}" install --quiet "paramiko>=3.4.0,<5.0.0" || true
   fi
 }
 

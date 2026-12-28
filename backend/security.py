@@ -28,6 +28,7 @@ ALL_PERMISSIONS: list[str] = [
     "vault:manage",
     "power:manage",
     "openvpn:manage",
+    "hosts:manage",
 ]
 
 TOKEN_TTL_SECONDS = 60 * 60 * 12  # 12 horas

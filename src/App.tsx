@@ -7,6 +7,7 @@ import {
   Lock,
   LogOut,
   Menu,
+  Monitor,
   MoreHorizontal,
   ScrollText,
   Server,
@@ -21,6 +22,7 @@ import type {
   BatterySummary,
   FastApiInstance,
   Permission,
+  RemoteHost,
   ServerEvent,
   ServiceRecord,
   SystemCapabilities,
@@ -38,6 +40,7 @@ import { FilesView } from './components/FilesView.tsx';
 import { VaultsView } from './components/VaultsView.tsx';
 import { PowerView } from './components/PowerView.tsx';
 import { OpenVpnView } from './components/OpenVpnView.tsx';
+import { HostsView } from './components/HostsView.tsx';
 import { TelegramView } from './components/TelegramView.tsx';
 import { EventsView } from './components/EventsView.tsx';
 import { AccessView } from './components/AccessView.tsx';
@@ -53,6 +56,7 @@ type TabId =
   | 'vaults'
   | 'power'
   | 'openvpn'
+  | 'hosts'
   | 'telegram'
   | 'events'
   | 'access';
@@ -69,6 +73,7 @@ const NAV_ITEMS: {
   { id: 'vaults', icon: Lock, requiredPerm: 'metrics:read' },
   { id: 'power', icon: Zap, requiredPerm: 'metrics:read' },
   { id: 'openvpn', icon: Shield, requiredPerm: 'metrics:read' },
+  { id: 'hosts', icon: Monitor, requiredPerm: 'metrics:read' },
   { id: 'telegram', icon: Bell, requiredPerm: 'metrics:read' },
   { id: 'events', icon: ScrollText, requiredPerm: 'events:read' },
   { id: 'access', icon: ShieldCheck, requiredPerm: 'users:manage' },
@@ -88,6 +93,7 @@ export default function App() {
   const [services, setServices] = useState<ServiceRecord[]>([]);
   const [fastapiApps, setFastApiApps] = useState<FastApiInstance[]>([]);
   const [events, setEvents] = useState<ServerEvent[]>([]);
+  const [remoteHosts, setRemoteHosts] = useState<RemoteHost[] | null>(null);
   const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
   const [wsState, setWsState] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
 
@@ -241,6 +247,8 @@ export default function App() {
             setServices(msg.payload as ServiceRecord[]);
           } else if (msg.type === 'fastapi:update') {
             setFastApiApps(msg.payload as FastApiInstance[]);
+          } else if (msg.type === 'hosts:update') {
+            setRemoteHosts(msg.payload as RemoteHost[]);
           } else if (msg.type === 'event:new' && canReadEvents) {
             const incoming = msg.payload as ServerEvent;
             setEvents((prev) => {
@@ -304,6 +312,7 @@ export default function App() {
     setBatterySummary(null);
     setServices([]);
     setFastApiApps([]);
+    setRemoteHosts(null);
     setEvents([]);
   }
 
@@ -573,6 +582,16 @@ export default function App() {
             <OpenVpnView
               token={token}
               canManage={hasPerm('openvpn:manage')}
+              onNotify={notify}
+            />
+          )}
+          {activeTab === 'hosts' && (
+            <HostsView
+              token={token}
+              canManage={hasPerm('hosts:manage')}
+              serverTelemetry={telemetry}
+              liveHosts={remoteHosts}
+              onHostsChanged={setRemoteHosts}
               onNotify={notify}
             />
           )}

@@ -29,6 +29,7 @@ const PERMISSION_IDS: Permission[] = [
   'vault:manage',
   'power:manage',
   'openvpn:manage',
+  'hosts:manage',
   'telegram:manage',
   'users:manage',
 ];

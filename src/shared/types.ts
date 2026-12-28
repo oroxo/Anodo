@@ -9,7 +9,8 @@ export type Permission =
   | 'files:manage'
   | 'vault:manage'
   | 'power:manage'
-  | 'openvpn:manage';
+  | 'openvpn:manage'
+  | 'hosts:manage';
 
 export interface RoleDefinition {
   id: string;
@@ -177,6 +178,24 @@ export interface TemperatureStatus {
   checkedAt: string;
 }
 
+export interface NetworkInterfaceStats {
+  name: string;
+  rxBytes: number;
+  txBytes: number;
+  rxPackets?: number;
+  txPackets?: number;
+  rxBytesPerSec: number;
+  txBytesPerSec: number;
+}
+
+export interface NetworkSnapshot {
+  rxBytesPerSec: number;
+  txBytesPerSec: number;
+  totalRxBytes: number;
+  totalTxBytes: number;
+  interfaces: NetworkInterfaceStats[];
+}
+
 export interface TelemetryPoint {
   timestamp: number;
   label: string;
@@ -186,6 +205,8 @@ export interface TelemetryPoint {
   load1m: number;
   batteryPercent: number | null;
   temperatureCelsius?: number | null;
+  netRxBytesPerSec?: number;
+  netTxBytesPerSec?: number;
 }
 
 export type InitSystem = 'systemd' | 'sysvinit' | 'openrc' | 'none';
@@ -215,8 +236,92 @@ export interface TelemetrySnapshot {
   primaryDiskPercent: number;
   battery: BatteryStatus;
   temperature: TemperatureStatus;
+  network?: NetworkSnapshot;
   host: HostInfo;
   history: TelemetryPoint[];
+}
+
+export interface RemoteHostNotifications {
+  enabled: boolean;
+  notifyOffline: boolean;
+  notifyRecovery: boolean;
+  notifyHighCpu: boolean;
+  cpuThresholdPercent: number;
+  notifyHighMemory: boolean;
+  memoryThresholdPercent: number;
+  notifyHighDisk: boolean;
+  diskThresholdPercent: number;
+  notifyHighTemperature: boolean;
+  temperatureThresholdCelsius: number;
+}
+
+export interface RemoteHostHistoryPoint {
+  timestamp: number;
+  label: string;
+  cpuPercent: number;
+  memoryPercent: number;
+  diskPercent: number;
+  temperatureCelsius: number | null;
+  netRxBytesPerSec: number;
+  netTxBytesPerSec: number;
+}
+
+export interface RemoteHostMetrics {
+  checkedAt: string;
+  hostname: string | null;
+  osInfo: string | null;
+  kernel: string | null;
+  arch: string | null;
+  uptimeSeconds: number;
+  loadAvg1m: number;
+  loadAvg5m: number;
+  loadAvg15m: number;
+  cpuPercent: number;
+  cpuCores: number;
+  memory: {
+    totalBytes: number;
+    usedBytes: number;
+    availableBytes: number;
+    swapTotalBytes: number;
+    swapUsedBytes: number;
+    usagePercent: number;
+    swapPercent: number;
+  };
+  disks: DiskPartition[];
+  primaryDiskPercent: number;
+  temperature: TemperatureStatus;
+  network: NetworkSnapshot;
+}
+
+export interface RemoteHost {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  hostKeyFingerprint: string | null;
+  hostKeyType: string | null;
+  osInfo: string | null;
+  hostname: string | null;
+  sshStatus: 'pending' | 'configured' | 'error';
+  online: boolean;
+  lastSetupAt: string | null;
+  lastSetupSummary: string | null;
+  lastSeenAt: string | null;
+  lastError: string | null;
+  notifications: RemoteHostNotifications;
+  metrics: RemoteHostMetrics | null;
+  history: RemoteHostHistoryPoint[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RemoteHostsPayload {
+  hosts: RemoteHost[];
+  publicKey: string | null;
+  publicKeyFingerprint: string | null;
+  paramikoAvailable: boolean;
+  sshCliAvailable: boolean;
 }
 
 export type ServiceKind = 'systemd' | 'internal' | 'tcp';
@@ -335,7 +440,8 @@ export type EventCategory =
   | 'energia'
   | 'archivos'
   | 'baul'
-  | 'openvpn';
+  | 'openvpn'
+  | 'red';
 
 export interface ServerEvent {
   id: string;

@@ -10,7 +10,9 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   Battery,
   BatteryCharging,
   BatteryWarning,
@@ -18,6 +20,7 @@ import {
   HardDrive,
   MemoryStick,
   Clock,
+  Network,
   Thermometer,
 } from 'lucide-react';
 import type {
@@ -46,6 +49,7 @@ interface OverviewViewProps {
       | 'vaults'
       | 'power'
       | 'openvpn'
+      | 'hosts'
       | 'telegram'
       | 'events'
       | 'access'
@@ -98,6 +102,11 @@ function formatDurationShort(seconds: number): string {
   return `${s}s`;
 }
 
+function formatRate(bytesPerSec: number): string {
+  const safe = Number.isFinite(bytesPerSec) && bytesPerSec > 0 ? bytesPerSec : 0;
+  return `${formatBytes(safe)}/s`;
+}
+
 export function OverviewView({
   telemetry,
   batterySummary,
@@ -120,7 +129,8 @@ export function OverviewView({
     );
   }
 
-  const { cpu, memory, disks, host, history, battery, temperature } = telemetry;
+  const { cpu, memory, disks, host, history, battery, temperature, network } = telemetry;
+  const networkInterfaces = network?.interfaces ?? [];
   const rootDisk = disks.find((d) => d.mount === '/') || disks[0];
   const coreData = cpu.cores.map((pct, index) => ({
     core: `C${index}`,
@@ -478,6 +488,164 @@ export function OverviewView({
                   : dict.overview.swapDisabled}
               </div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Server Network Traffic */}
+      <section className="surface-card rounded-xl p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Network className="w-4 h-4 text-[#14B8A6] shrink-0" />
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold text-white">{dict.overview.netTitle}</h2>
+              <p className="text-xs text-[#8A96A8] mt-0.5">{dict.overview.netSubtitle}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('hosts')}
+            className="flex items-center gap-1.5 text-xs text-[#14B8A6] hover:text-[#2DD4BF] transition-colors whitespace-nowrap"
+          >
+            {dict.overview.netOpenHosts}
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="rounded-lg bg-[#0D1219] border border-slate-800/80 px-4 py-3">
+            <div className="flex items-center gap-1.5 text-[11px] text-[#8A96A8]">
+              <ArrowDown className="w-3.5 h-3.5 text-[#14B8A6]" />
+              <span>{dict.overview.netRx}</span>
+            </div>
+            <div className="text-lg font-semibold font-mono tabular-nums text-white mt-1">
+              {formatRate(network?.rxBytesPerSec ?? 0)}
+            </div>
+          </div>
+          <div className="rounded-lg bg-[#0D1219] border border-slate-800/80 px-4 py-3">
+            <div className="flex items-center gap-1.5 text-[11px] text-[#8A96A8]">
+              <ArrowUp className="w-3.5 h-3.5 text-[#38BDF8]" />
+              <span>{dict.overview.netTx}</span>
+            </div>
+            <div className="text-lg font-semibold font-mono tabular-nums text-white mt-1">
+              {formatRate(network?.txBytesPerSec ?? 0)}
+            </div>
+          </div>
+          <div className="rounded-lg bg-[#0D1219] border border-slate-800/80 px-4 py-3">
+            <div className="text-[11px] text-[#8A96A8]">{dict.overview.netTotalRx}</div>
+            <div className="text-lg font-semibold font-mono tabular-nums text-[#CBD5E1] mt-1">
+              {formatBytes(network?.totalRxBytes ?? 0)}
+            </div>
+          </div>
+          <div className="rounded-lg bg-[#0D1219] border border-slate-800/80 px-4 py-3">
+            <div className="text-[11px] text-[#8A96A8]">{dict.overview.netTotalTx}</div>
+            <div className="text-lg font-semibold font-mono tabular-nums text-[#CBD5E1] mt-1">
+              {formatBytes(network?.totalTxBytes ?? 0)}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 items-start">
+          <div className="h-[200px] w-full xl:col-span-2">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={history} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                <defs>
+                  <linearGradient id="netRxFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#14B8A6" stopOpacity={0.28} />
+                    <stop offset="95%" stopColor="#14B8A6" stopOpacity={0} />
+                  </linearGradient>
+                  <linearGradient id="netTxFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.22} />
+                    <stop offset="95%" stopColor="#38BDF8" stopOpacity={0} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid stroke="rgba(148,163,184,0.08)" vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  stroke="#64748B"
+                  tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  tickLine={false}
+                  axisLine={false}
+                  minTickGap={28}
+                />
+                <YAxis
+                  stroke="#64748B"
+                  width={68}
+                  tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  tickLine={false}
+                  axisLine={false}
+                  tickFormatter={(v) => formatRate(Number(v))}
+                />
+                <Tooltip
+                  contentStyle={{
+                    backgroundColor: '#141A23',
+                    border: '1px solid rgba(148,163,184,0.18)',
+                    borderRadius: 8,
+                    fontSize: 12,
+                    fontFamily: 'JetBrains Mono',
+                    color: '#E6ECF5',
+                  }}
+                  formatter={(value: unknown, name: unknown) => [
+                    formatRate(Number(value)),
+                    name === 'netRxBytesPerSec' ? dict.overview.netRx : dict.overview.netTx,
+                  ]}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="netRxBytesPerSec"
+                  stroke="#14B8A6"
+                  strokeWidth={2}
+                  fill="url(#netRxFill)"
+                  isAnimationActive={false}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="netTxBytesPerSec"
+                  stroke="#38BDF8"
+                  strokeWidth={1.75}
+                  fill="url(#netTxFill)"
+                  isAnimationActive={false}
+                />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+
+          <div className="overflow-x-auto">
+            <div className="text-xs font-medium text-[#8A96A8] mb-2">
+              {dict.overview.netInterfaces}
+            </div>
+            {networkInterfaces.length > 0 ? (
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800/80 text-[#8A96A8]">
+                    <th className="text-left font-medium pb-2">IF</th>
+                    <th className="text-right font-medium pb-2">RX</th>
+                    <th className="text-right font-medium pb-2">TX</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/50 font-mono tabular-nums">
+                  {networkInterfaces.slice(0, 6).map((iface) => (
+                    <tr key={iface.name} className="hover:bg-slate-800/25">
+                      <td className="py-2 text-white pr-2">{iface.name}</td>
+                      <td className="py-2 text-right text-[#5EEAD4] whitespace-nowrap">
+                        <div>{formatRate(iface.rxBytesPerSec)}</div>
+                        <div className="text-[10px] text-[#64748B]">
+                          {formatBytes(iface.rxBytes)}
+                        </div>
+                      </td>
+                      <td className="py-2 text-right text-[#38BDF8] whitespace-nowrap">
+                        <div>{formatRate(iface.txBytesPerSec)}</div>
+                        <div className="text-[10px] text-[#64748B]">
+                          {formatBytes(iface.txBytes)}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <p className="py-6 text-xs text-[#8A96A8]">{dict.overview.netNoInterfaces}</p>
+            )}
           </div>
         </div>
       </section>
