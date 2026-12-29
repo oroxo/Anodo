@@ -355,9 +355,39 @@ export interface ServiceRecord {
   stateDetail: string;
   pid: number | null;
   memoryBytes: number | null;
+  installed?: boolean;
+  enabled?: boolean | null;
+  initSystem?: InitSystem;
   lastCheckedAt: string;
   lastActionAt: string | null;
   restartCount: number;
+}
+
+export interface DiscoveredService {
+  unitName: string;
+  name: string;
+  description: string;
+  state: 'active' | 'inactive' | 'failed' | 'degraded';
+  subState: string;
+  loadState: string;
+  unitFileState: string | null;
+  enabled: boolean | null;
+  installed: boolean;
+  initSystem: InitSystem;
+  monitored: boolean;
+  serviceId: string | null;
+}
+
+export interface ServiceDiscoveryResponse {
+  initSystem: InitSystem;
+  available: boolean;
+  services: DiscoveredService[];
+  summary: {
+    total: number;
+    running: number;
+    stopped: number;
+    failed: number;
+  };
 }
 
 export interface EnvVarEntry {

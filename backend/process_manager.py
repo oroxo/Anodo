@@ -23,7 +23,12 @@ from .security import (
     is_valid_venv_name,
     resolve_confined_path,
 )
-from .service_control import control_unit, probe_unit_status
+from .service_control import (
+    _normalize_unit_key,
+    control_unit,
+    discover_system_services,
+    probe_unit_status,
+)
 from .telegram_bot import TelegramNotifier
 from .telemetry import TelemetryCollector
 
@@ -85,12 +90,16 @@ class ProcessManager:
     def list_services(self) -> list[dict[str, Any]]:
         caps = self.telemetry.get_capabilities()
         mgr_ok = bool(caps.get("serviceManagerAvailable") or caps.get("systemctlAvailable"))
+        init_system = str(caps.get("initSystem") or "none")
         out: list[dict[str, Any]] = []
         for s in self.store.list_services():
             state = "unavailable"
             detail = "No disponible en este entorno"
             pid: int | None = None
             mem_bytes: int | None = None
+            installed = False
+            enabled: bool | None = None
+            svc_init = init_system
             port = self._safe_port(s.get("port"))
             kind = str(s.get("kind") or "systemd")
             unit_name = str(s.get("unitName") or "")
@@ -100,17 +109,24 @@ class ProcessManager:
                     state = "active"
                     detail = "Proceso FastAPI principal activo"
                     pid = os.getpid()
+                    installed = True
+                    enabled = True
                 elif kind == "systemd" and mgr_ok and is_valid_systemd_unit(unit_name):
                     probed = probe_unit_status(unit_name)
                     state = str(probed.get("state") or "unavailable")
                     detail = str(probed.get("detail") or "Estado no disponible")
                     pid = probed.get("pid")
                     mem_bytes = probed.get("memoryBytes")
+                    installed = bool(probed.get("installed", state != "unavailable"))
+                    enabled = probed.get("enabled")
+                    svc_init = str(probed.get("initSystem") or init_system)
                     if state == "unavailable" and port is not None:
                         if _tcp_probe("127.0.0.1", port):
                             state = "active"
+                            installed = True
                             detail = f"Puerto {port} respondiendo"
                 elif port is not None:
+                    installed = True
                     if _tcp_probe("127.0.0.1", port):
                         state = "active"
                         detail = f"Puerto {port} respondiendo"
@@ -119,6 +135,7 @@ class ProcessManager:
                         detail = f"Puerto {port} sin respuesta"
             except Exception as exc:
                 state = "unavailable"
+                installed = False
                 detail = f"Error al consultar servicio: {str(exc)[:120]}"
 
             out.append(
@@ -129,10 +146,75 @@ class ProcessManager:
                     "stateDetail": detail,
                     "pid": pid,
                     "memoryBytes": mem_bytes,
+                    "installed": installed,
+                    "enabled": enabled,
+                    "initSystem": svc_init,
                     "lastCheckedAt": now_iso(),
                 }
             )
         return out
+
+    def discover_services(self) -> dict[str, Any]:
+        payload = discover_system_services()
+        monitored_map: dict[str, str] = {}
+        for s in self.store.list_services():
+            key = _normalize_unit_key(str(s.get("unitName") or ""))
+            if key:
+                monitored_map[key] = str(s["id"])
+        for entry in payload.get("services", []):
+            key = _normalize_unit_key(str(entry.get("unitName") or ""))
+            svc_id = monitored_map.get(key)
+            entry["monitored"] = svc_id is not None
+            entry["serviceId"] = svc_id
+        return payload
+
+    def control_discovered_unit(
+        self, unit_name: str, action: str, actor: str, actor_role: str
+    ) -> tuple[bool, str]:
+        if action not in ("start", "stop", "restart", "reload"):
+            return False, "Acción no permitida."
+        if not is_valid_systemd_unit(unit_name):
+            return False, "Nombre de unidad inválido."
+        caps = self.telemetry.get_capabilities()
+        if not (caps.get("serviceManagerAvailable") or caps.get("systemctlAvailable")):
+            return False, "No hay gestor de servicios (systemd/SysVinit/OpenRC) disponible en este entorno."
+
+        ok, detail_msg, init_sys = control_unit(unit_name, action)
+        if not ok:
+            evt = self.store.add_event(
+                "error",
+                "servicios",
+                actor,
+                actor_role,
+                f"Error en {unit_name} ({action})",
+                detail_msg[:200],
+            )
+            self.on_event(evt)
+            return False, f"{init_sys} rechazó la operación (verifica permisos sudo/root): {detail_msg[:160]}"
+
+        # Si también está registrado en el panel, actualizar métricas de acción
+        target_key = _normalize_unit_key(unit_name)
+        for svc in self.store.list_services():
+            if _normalize_unit_key(str(svc.get("unitName") or "")) == target_key:
+                svc["restartCount"] = int(svc.get("restartCount") or 0) + (
+                    1 if action in ("restart", "reload") else 0
+                )
+                svc["lastActionAt"] = now_iso()
+                self.store.upsert_service(svc)
+                break
+
+        evt = self.store.add_event(
+            "info",
+            "servicios",
+            actor,
+            actor_role,
+            f"Servicio {unit_name}: {action}",
+            f"Unidad controlada directamente ({init_sys}).",
+        )
+        self.on_event(evt)
+        self.telegram.notify_event("service", f"Servicio {unit_name}: {action}", f"Actor: {actor}")
+        self.on_services_change()
+        return True, f"Acción '{action}' aplicada en {unit_name} ({init_sys})."
 
     def control_service(
         self, service_id: str, action: str, actor: str, actor_role: str

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,38 @@ from typing import Any
 from .security import command_exists, is_valid_systemd_unit
 
 ALLOWED_ACTIONS = ("start", "stop", "restart", "reload")
+
+_SYSV_SKIP_NAMES = {
+    "README",
+    "skeleton",
+    "rc",
+    "rcS",
+    "halt",
+    "reboot",
+    "sendsigs",
+    "killprocs",
+    "single",
+    "functions.sh",
+    "checkfs.sh",
+    "checkroot.sh",
+    "checkroot-bootclean.sh",
+    "mountall.sh",
+    "mountall-bootclean.sh",
+    "mountdevsubfs.sh",
+    "mountkernfs.sh",
+    "mountnfs.sh",
+    "mountnfs-bootclean.sh",
+    "umountfs",
+    "umountnfs.sh",
+    "umountroot",
+    "rmnologin",
+    "bootmisc.sh",
+    "bootlogs",
+    "brightness",
+    "hwclock.sh",
+    "hostname.sh",
+    "urandom",
+}
 
 _UNIT_ALIASES: dict[str, tuple[str, ...]] = {
     "sshd": ("ssh", "sshd"),
@@ -115,6 +148,8 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
             "pid": None,
             "memoryBytes": None,
             "initSystem": "none",
+            "installed": False,
+            "enabled": None,
         }
 
     try:
@@ -126,6 +161,8 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
             "pid": None,
             "memoryBytes": None,
             "initSystem": "none",
+            "installed": False,
+            "enabled": None,
         }
     pid: int | None = None
     mem_bytes: int | None = None
@@ -137,7 +174,7 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                     bins["systemctl"],
                     "show",
                     unit_name,
-                    "--property=ActiveState,SubState,MainPID,MemoryCurrent",
+                    "--property=ActiveState,SubState,LoadState,UnitFileState,MainPID,MemoryCurrent",
                 ],
                 capture_output=True,
                 text=True,
@@ -152,17 +189,39 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 if "=" in line:
                     k, v = line.split("=", 1)
                     kv[k.strip()] = v.strip()
+            load_state = kv.get("LoadState", "")
+            unit_file_state = kv.get("UnitFileState", "")
             active = kv.get("ActiveState", "")
             sub = kv.get("SubState", "")
-            if active == "active":
+            installed = load_state not in ("", "not-found")
+            enabled: bool | None = None
+            if unit_file_state in ("enabled", "enabled-runtime"):
+                enabled = True
+            elif unit_file_state in ("disabled", "masked", "masked-runtime"):
+                enabled = False
+
+            if not installed:
+                return {
+                    "state": "unavailable",
+                    "detail": "No instalado · systemd",
+                    "pid": None,
+                    "memoryBytes": None,
+                    "initSystem": init,
+                    "installed": False,
+                    "enabled": None,
+                }
+
+            if active in ("active", "reloading"):
                 state = "active"
+            elif active == "activating":
+                state = "degraded"
             elif active == "failed":
                 state = "failed"
             elif active in ("inactive", "deactivating"):
                 state = "inactive"
             else:
                 state = "unavailable"
-            detail = f"{active} ({sub}) · systemd" if active else "Unidad no encontrada"
+            detail = f"{active} ({sub}) · systemd" if active else f"{load_state} · systemd"
             if kv.get("MainPID", "0").isdigit() and int(kv["MainPID"]) > 0:
                 pid = int(kv["MainPID"])
             if kv.get("MemoryCurrent", "").isdigit():
@@ -175,6 +234,8 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 "pid": pid,
                 "memoryBytes": mem_bytes,
                 "initSystem": init,
+                "installed": True,
+                "enabled": enabled,
             }
         except (OSError, subprocess.SubprocessError, ValueError):
             return {
@@ -183,17 +244,21 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 "pid": None,
                 "memoryBytes": None,
                 "initSystem": init,
+                "installed": False,
+                "enabled": None,
             }
 
     if init == "openrc" and bins["rcService"]:
         name = resolve_openrc_name(unit_name)
-        if not name:
+        if not name or not (Path("/etc/init.d") / name).is_file():
             return {
                 "state": "unavailable",
-                "detail": "Servicio no encontrado (OpenRC)",
+                "detail": "No instalado (OpenRC)",
                 "pid": None,
                 "memoryBytes": None,
                 "initSystem": init,
+                "installed": False,
+                "enabled": None,
             }
         try:
             proc = subprocess.run(
@@ -207,6 +272,7 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 check=False,
             )
             combined = f"{proc.stdout or ''} {proc.stderr or ''}".lower()
+            installed = True
             if proc.returncode == 0 or "started" in combined:
                 state = "active"
                 detail = f"activo ({name} · OpenRC)"
@@ -215,6 +281,7 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 detail = f"falló ({name} · OpenRC)"
             elif "could not find" in combined or "not found" in combined:
                 state = "unavailable"
+                installed = False
                 detail = f"no instalado ({name} · OpenRC)"
             else:
                 state = "inactive"
@@ -225,6 +292,8 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 "pid": None,
                 "memoryBytes": None,
                 "initSystem": init,
+                "installed": installed,
+                "enabled": None,
             }
         except (OSError, subprocess.SubprocessError, ValueError):
             return {
@@ -233,6 +302,8 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 "pid": None,
                 "memoryBytes": None,
                 "initSystem": init,
+                "installed": False,
+                "enabled": None,
             }
 
     if init == "sysvinit":
@@ -240,10 +311,12 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
         if not name or not script:
             return {
                 "state": "unavailable",
-                "detail": "Script no encontrado en /etc/init.d",
+                "detail": "No instalado (/etc/init.d)",
                 "pid": None,
                 "memoryBytes": None,
                 "initSystem": init,
+                "installed": False,
+                "enabled": None,
             }
         cmd = [bins["service"], name, "status"] if bins["service"] else [str(script), "status"]
         try:
@@ -276,6 +349,8 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 "pid": None,
                 "memoryBytes": None,
                 "initSystem": init,
+                "installed": True,
+                "enabled": None,
             }
         except (OSError, subprocess.SubprocessError, ValueError):
             return {
@@ -284,6 +359,8 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
                 "pid": None,
                 "memoryBytes": None,
                 "initSystem": init,
+                "installed": False,
+                "enabled": None,
             }
 
     return {
@@ -292,6 +369,281 @@ def probe_unit_status(unit_name: str) -> dict[str, Any]:
         "pid": None,
         "memoryBytes": None,
         "initSystem": "none",
+        "installed": False,
+        "enabled": None,
+    }
+
+
+def _human_service_name(unit_name: str) -> str:
+    clean = unit_name.strip()
+    if clean.endswith(".service"):
+        clean = clean[: -len(".service")]
+    clean = clean.replace("@", " ").replace("_", " ").replace("-", " ")
+    return clean.strip().title() if clean.strip() else unit_name
+
+
+def _normalize_unit_key(unit_name: str) -> str:
+    clean = unit_name.strip().lower()
+    if clean.endswith(".service"):
+        clean = clean[: -len(".service")]
+    return clean
+
+
+def discover_system_services(limit: int = 250) -> dict[str, Any]:
+    """Descubre de forma ligera todos los servicios instalados en el sistema."""
+    try:
+        init, bins = detect_init_system()
+    except OSError:
+        init, bins = "none", {"systemctl": None, "rcService": None, "service": None}
+
+    items: dict[str, dict[str, Any]] = {}
+
+    if init == "systemd" and bins["systemctl"]:
+        # 1) Unidades conocidas/cargadas por systemd (estado en ejecución real)
+        try:
+            proc_units = subprocess.run(
+                [
+                    bins["systemctl"],
+                    "list-units",
+                    "--type=service",
+                    "--all",
+                    "--no-pager",
+                    "--no-legend",
+                    "--plain",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=6,
+                shell=False,
+                check=False,
+            )
+            for raw_line in (proc_units.stdout or "").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split(None, 4)
+                if len(parts) < 4:
+                    continue
+                unit, load_state, active_state, sub_state = parts[0], parts[1], parts[2], parts[3]
+                desc = parts[4].strip() if len(parts) >= 5 else ""
+                if not unit.endswith(".service") or unit.endswith("@.service"):
+                    continue
+                if load_state == "not-found" or not is_valid_systemd_unit(unit):
+                    continue
+                if active_state in ("active", "reloading"):
+                    state = "active"
+                elif active_state == "failed":
+                    state = "failed"
+                elif active_state == "activating":
+                    state = "degraded"
+                else:
+                    state = "inactive"
+                items[unit] = {
+                    "unitName": unit,
+                    "name": _human_service_name(unit),
+                    "description": desc[:180],
+                    "state": state,
+                    "subState": sub_state,
+                    "loadState": load_state,
+                    "unitFileState": None,
+                    "enabled": None,
+                    "installed": True,
+                    "initSystem": init,
+                }
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        # 2) Archivos de unidad instalados (incluye deshabilitados/no cargados)
+        try:
+            proc_files = subprocess.run(
+                [
+                    bins["systemctl"],
+                    "list-unit-files",
+                    "--type=service",
+                    "--no-pager",
+                    "--no-legend",
+                    "--plain",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=6,
+                shell=False,
+                check=False,
+            )
+            for raw_line in (proc_files.stdout or "").splitlines():
+                parts = raw_line.strip().split()
+                if len(parts) < 2:
+                    continue
+                unit, file_state = parts[0], parts[1]
+                if not unit.endswith(".service") or unit.endswith("@.service"):
+                    continue
+                if not is_valid_systemd_unit(unit):
+                    continue
+                enabled: bool | None = None
+                if file_state in ("enabled", "enabled-runtime"):
+                    enabled = True
+                elif file_state in ("disabled", "masked", "masked-runtime"):
+                    enabled = False
+
+                if unit in items:
+                    items[unit]["unitFileState"] = file_state
+                    items[unit]["enabled"] = enabled
+                else:
+                    items[unit] = {
+                        "unitName": unit,
+                        "name": _human_service_name(unit),
+                        "description": "",
+                        "state": "inactive",
+                        "subState": file_state,
+                        "loadState": "installed",
+                        "unitFileState": file_state,
+                        "enabled": enabled,
+                        "installed": True,
+                        "initSystem": init,
+                    }
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    elif init == "openrc":
+        statuses: dict[str, str] = {}
+        rc_status_bin = command_exists("rc-status")
+        if rc_status_bin:
+            try:
+                proc = subprocess.run(
+                    [rc_status_bin, "-a"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=6,
+                    shell=False,
+                    check=False,
+                )
+                for line in (proc.stdout or "").splitlines():
+                    m = re.match(r"^\s*([a-zA-Z0-9_.@-]+)\s+\[\s*([a-zA-Z0-9_ -]+)\s*\]", line)
+                    if m:
+                        statuses[m.group(1)] = m.group(2).strip().lower()
+            except (OSError, subprocess.SubprocessError):
+                pass
+        init_dir = Path("/etc/init.d")
+        if init_dir.is_dir():
+            try:
+                for entry in sorted(init_dir.iterdir()):
+                    name = entry.name
+                    if (
+                        name.startswith(".")
+                        or name in _SYSV_SKIP_NAMES
+                        or not entry.is_file()
+                        or not os.access(entry, os.X_OK)
+                        or not is_valid_systemd_unit(name)
+                    ):
+                        continue
+                    raw_st = statuses.get(name, "stopped")
+                    if "started" in raw_st:
+                        state = "active"
+                    elif "crashed" in raw_st or "failed" in raw_st:
+                        state = "failed"
+                    else:
+                        state = "inactive"
+                    items[name] = {
+                        "unitName": name,
+                        "name": _human_service_name(name),
+                        "description": "Servicio OpenRC (/etc/init.d)",
+                        "state": state,
+                        "subState": raw_st,
+                        "loadState": "installed",
+                        "unitFileState": "enabled" if name in statuses else None,
+                        "enabled": True if name in statuses else None,
+                        "installed": True,
+                        "initSystem": init,
+                    }
+            except OSError:
+                pass
+
+    elif init == "sysvinit":
+        statuses_sysv: dict[str, str] = {}
+        if bins["service"]:
+            try:
+                proc = subprocess.run(
+                    [bins["service"], "--status-all"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=8,
+                    shell=False,
+                    check=False,
+                )
+                combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+                for line in combined.splitlines():
+                    m = re.match(r"^\s*\[\s*([+\-?])\s*\]\s+(\S+)", line)
+                    if m:
+                        statuses_sysv[m.group(2)] = m.group(1)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        init_dir = Path("/etc/init.d")
+        if init_dir.is_dir():
+            try:
+                for entry in sorted(init_dir.iterdir()):
+                    name = entry.name
+                    if (
+                        name.startswith(".")
+                        or name in _SYSV_SKIP_NAMES
+                        or ".dpkg-" in name
+                        or name.endswith((".bak", ".orig", ".old"))
+                        or not entry.is_file()
+                        or not os.access(entry, os.X_OK)
+                        or not is_valid_systemd_unit(name)
+                    ):
+                        continue
+                    mark = statuses_sysv.get(name, "?")
+                    if mark == "+":
+                        state = "active"
+                        sub = "running"
+                    elif mark == "-":
+                        state = "inactive"
+                        sub = "stopped"
+                    else:
+                        state = "inactive"
+                        sub = "unknown"
+                    items[name] = {
+                        "unitName": name,
+                        "name": _human_service_name(name),
+                        "description": "Servicio SysVinit (/etc/init.d)",
+                        "state": state,
+                        "subState": sub,
+                        "loadState": "installed",
+                        "unitFileState": None,
+                        "enabled": None,
+                        "installed": True,
+                        "initSystem": init,
+                    }
+            except OSError:
+                pass
+
+    state_rank = {"active": 0, "failed": 1, "degraded": 2, "inactive": 3}
+    services = sorted(
+        items.values(),
+        key=lambda s: (state_rank.get(s["state"], 9), s["unitName"].lower()),
+    )
+    running = sum(1 for s in services if s["state"] == "active")
+    failed = sum(1 for s in services if s["state"] in ("failed", "degraded"))
+    stopped = len(services) - running - failed
+
+    return {
+        "initSystem": init,
+        "available": init in ("systemd", "openrc", "sysvinit"),
+        "services": services[:limit],
+        "summary": {
+            "total": len(services),
+            "running": running,
+            "stopped": stopped,
+            "failed": failed,
+        },
     }
 
 

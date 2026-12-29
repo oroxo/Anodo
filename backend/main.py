@@ -839,27 +839,48 @@ def list_services(_user: dict[str, Any] = Depends(require_permission("metrics:re
     return {"services": process_manager.list_services()}
 
 
+@app.get("/api/services/discover")
+def discover_services(_user: dict[str, Any] = Depends(require_permission("metrics:read"))):
+    return process_manager.discover_services()
+
+
 @app.post("/api/services", status_code=201)
 async def add_service(request: Request, user: dict[str, Any] = Depends(require_permission("services:control"))):
     body = await request.json()
     name = str(body.get("name") or "").strip()[:60]
     unit = str(body.get("unitName") or "").strip()
     desc = str(body.get("description") or "").strip()[:200]
-    port = int(body["port"]) if body.get("port") else None
+    kind = "tcp" if str(body.get("kind") or "systemd") == "tcp" else "systemd"
+    raw_port = body.get("port")
+    port: int | None = None
+    if raw_port not in (None, ""):
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Puerto TCP inválido.")
+        if port < 1 or port > 65535:
+            raise HTTPException(status_code=400, detail="El puerto TCP debe estar entre 1 y 65535.")
+    if kind == "tcp" and port is None:
+        raise HTTPException(status_code=400, detail="Debes indicar un puerto TCP local.")
     if not name or not is_valid_systemd_unit(unit):
         raise HTTPException(status_code=400, detail="Nombre o unidad systemd inválidos.")
+    norm_unit = unit.lower().removesuffix(".service")
+    for existing in store.list_services():
+        ex_norm = str(existing.get("unitName") or "").lower().removesuffix(".service")
+        if ex_norm == norm_unit and existing.get("kind") == kind:
+            raise HTTPException(status_code=409, detail=f"El servicio '{unit}' ya está registrado en el panel.")
     svc = {
         "id": generate_id("svc"),
         "name": name,
         "unitName": unit,
         "description": desc,
-        "kind": "systemd",
+        "kind": kind,
         "port": port,
         "restartCount": 0,
         "lastActionAt": None,
     }
     store.upsert_service(svc)
-    emit_event(store.add_event("info", "servicios", user["username"], user["roleName"], f"Servicio registrado: {name}", unit))
+    emit_event(store.add_event("info", "servicios", user["username"], user["roleName"], f"Servicio registrado: {name}", f"{unit} ({kind})"))
     return {"services": process_manager.list_services()}
 
 
@@ -869,6 +890,19 @@ def remove_service(service_id: str, user: dict[str, Any] = Depends(require_permi
         raise HTTPException(status_code=404, detail="Servicio no encontrado o protegido.")
     emit_event(store.add_event("warning", "servicios", user["username"], user["roleName"], "Servicio eliminado", service_id))
     return {"services": process_manager.list_services()}
+
+
+@app.post("/api/services/unit/{unit_name}/{action}")
+def control_service_unit(unit_name: str, action: str, user: dict[str, Any] = Depends(require_permission("services:control"))):
+    ok, message = process_manager.control_discovered_unit(unit_name, action, user["username"], user["roleName"])
+    if not ok:
+        raise HTTPException(status_code=400, detail=message)
+    return {
+        "ok": True,
+        "message": message,
+        "services": process_manager.list_services(),
+        "discovery": process_manager.discover_services(),
+    }
 
 
 @app.post("/api/services/{service_id}/{action}")
