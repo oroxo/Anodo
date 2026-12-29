@@ -132,7 +132,7 @@ def _notify_vault_opened(vault: dict[str, Any], method: str, actor: str) -> None
                 f"Servidor: {host}\n"
                 f"{lock_line}"
             )
-            res = telegram.send_to_user(owner, text)
+            res = telegram.enqueue_user_message(owner, text)
             if not res.get("ok"):
                 emit_event(
                     store.add_event(
@@ -147,27 +147,24 @@ def _notify_vault_opened(vault: dict[str, Any], method: str, actor: str) -> None
         except Exception:
             pass
 
-    threading.Thread(target=_send, daemon=True).start()
+    _send()
 
 
 def _notify_vault_security(vault: dict[str, Any], title: str, detail: str, _actor: str) -> None:
-    def _send() -> None:
-        try:
-            owner = str(vault.get("ownerUsername") or _actor)
-            latest = telemetry.get_latest()
-            host = str(((latest or {}).get("host") or {}).get("hostname") or "servidor")
-            text = (
-                f"Ánodo — {title}\n"
-                f"Baúl: {vault.get('name')}\n"
-                f"Titular: {owner}\n"
-                f"Servidor: {host}\n"
-                f"{detail}"
-            )
-            telegram.send_to_user(owner, text)
-        except Exception:
-            pass
-
-    threading.Thread(target=_send, daemon=True).start()
+    try:
+        owner = str(vault.get("ownerUsername") or _actor)
+        latest = telemetry.get_latest()
+        host = str(((latest or {}).get("host") or {}).get("hostname") or "servidor")
+        text = (
+            f"Ánodo — {title}\n"
+            f"Baúl: {vault.get('name')}\n"
+            f"Titular: {owner}\n"
+            f"Servidor: {host}\n"
+            f"{detail}"
+        )
+        telegram.enqueue_user_message(owner, text)
+    except Exception:
+        pass
 
 
 security_monitor = SecurityMonitor(store, telegram, emit_event)

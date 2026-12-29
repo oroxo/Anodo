@@ -16,7 +16,22 @@ from .db import SQLiteStore, normalize_telegram_username, now_iso
 from .security import mask_secret
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
+MAX_QUEUE_ATTEMPTS = 3
+DEFAULT_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (20.0, 45.0)
 logger = logging.getLogger("anodo.telegram")
+
+
+def _is_retryable_tg_code(error_code: Any) -> bool:
+    try:
+        code = int(error_code)
+    except (TypeError, ValueError):
+        return False
+    return code == 429 or code >= 500
+
+
+def _short_notification_title(text: str) -> str:
+    first_line = str(text or "").strip().splitlines()[0] if str(text or "").strip() else "Notificación"
+    return first_line[:90]
 
 
 class TelegramNotifier:
@@ -29,6 +44,13 @@ class TelegramNotifier:
         self._polling_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._wakeup_event = threading.Event()
+        self._queue_thread: threading.Thread | None = None
+        self._queue_stop_event = threading.Event()
+        self._queue_wakeup_event = threading.Event()
+        self._queue_process_lock = threading.Lock()
+        self._queue_processed_since_prune = 0
+        self.max_queue_attempts = MAX_QUEUE_ATTEMPTS
+        self.retry_backoff_seconds: tuple[float, ...] = DEFAULT_RETRY_BACKOFF_SECONDS
         self._cfg_lock = threading.RLock()
         self._get_updates_lock = threading.Lock()
         self._update_offset = 0
@@ -136,6 +158,7 @@ class TelegramNotifier:
             "lastStatus": cfg.get("lastStatus"),
             "commandsActive": self.commands_active,
             "commandsStatus": self.commands_status,
+            "queue": self.store.get_notification_queue_stats(),
         }
 
     def update_config(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -353,13 +376,13 @@ class TelegramNotifier:
 
         return linked_now
 
-    def _sync_pending_links(self, token: str) -> None:
+    def _sync_pending_links(self, token: str) -> str | None:
         if not self._get_updates_lock.acquire(timeout=6.0):
-            return
+            return "Consulta de Telegram ocupada."
         try:
             recipients = self._get_authorized_recipients()
             if not any(not r["chatId"] for r in recipients):
-                return
+                return None
             body: dict[str, Any] = {
                 "timeout": 0,
                 "limit": 100,
@@ -369,14 +392,21 @@ class TelegramNotifier:
                 body["offset"] = self._update_offset
             data = self._tg_request(token, "getUpdates", body, timeout=8)
             if not data.get("ok"):
-                self.commands_status = f"Error de Telegram: {self._describe_tg_error(data)}"
-                return
+                err_desc = self._describe_tg_error(data)
+                self.commands_status = f"Error de Telegram: {err_desc}"
+                if _is_retryable_tg_code(data.get("error_code")):
+                    return err_desc
+                return None
             updates = data.get("result") or []
             if updates:
                 self._process_updates(updates, allow_commands=False)
             self._initialized_offset = True
+            return None
         except Exception as exc:
-            self.commands_status = f"Error consultando updates ({type(exc).__name__}: {exc})."
+            reason = getattr(exc, "reason", None)
+            err_detail = str(reason or exc or type(exc).__name__)
+            self.commands_status = f"Error consultando updates ({type(exc).__name__}: {err_detail})."
+            return err_detail
         finally:
             self._get_updates_lock.release()
 
@@ -390,14 +420,14 @@ class TelegramNotifier:
     ) -> dict[str, Any]:
         enabled, token, _ = self._effective_credentials()
         if not force and not enabled:
-            return {"ok": False, "detail": "Alertas de Telegram deshabilitadas."}
+            return {"ok": False, "retryable": False, "detail": "Alertas de Telegram deshabilitadas."}
         if not token:
             msg = "Falta configurar el token del bot de Telegram."
             with self._cfg_lock:
                 cfg = self.store.get_telegram()
                 cfg["lastStatus"] = msg
                 self.store.set_telegram(cfg)
-            return {"ok": False, "detail": msg}
+            return {"ok": False, "retryable": False, "detail": msg}
 
         missing_tg_users: list[str] = []
         pending_start_users: list[str] = []
@@ -424,11 +454,12 @@ class TelegramNotifier:
                     cfg = self.store.get_telegram()
                     cfg["lastStatus"] = msg
                     self.store.set_telegram(cfg)
-                return {"ok": False, "detail": msg}
+                return {"ok": False, "retryable": False, "detail": msg}
 
+            sync_err: str | None = None
             has_unlinked = any(not r["chatId"] for r in recipients)
             if has_unlinked:
-                self._sync_pending_links(token)
+                sync_err = self._sync_pending_links(token)
                 recipients = self._get_authorized_recipients()
 
             seen_ids: set[str] = set()
@@ -444,25 +475,29 @@ class TelegramNotifier:
 
             if not targets:
                 pending_label = ", ".join(dict.fromkeys(pending_start_users))
-                msg = (
-                    f"Ningún usuario habilitado ha enviado /start al bot todavía ({pending_label}). "
-                    "Abre el bot en Telegram y envía /start desde tu cuenta."
-                )
+                if sync_err:
+                    msg = f"Sin conexión con Telegram para verificar vinculación ({sync_err})."
+                else:
+                    msg = (
+                        f"Ningún usuario habilitado ha enviado /start al bot todavía ({pending_label}). "
+                        "Abre el bot en Telegram y envía /start desde tu cuenta."
+                    )
                 with self._cfg_lock:
                     cfg = self.store.get_telegram()
                     cfg["lastStatus"] = msg
                     self.store.set_telegram(cfg)
-                return {"ok": False, "detail": msg}
+                return {"ok": False, "retryable": bool(sync_err), "detail": msg}
 
         cfg = self.store.get_telegram()
         cooldown_sec = max(60, int(cfg["rules"].get("cooldownMinutes", 5)) * 60)
         if not force and cooldown_key:
             last = self._last_sent.get(cooldown_key, 0.0)
             if time.time() - last < cooldown_sec:
-                return {"ok": False, "detail": "Alerta suprimida temporalmente por enfriamiento."}
+                return {"ok": False, "retryable": False, "detail": "Alerta suprimida temporalmente por enfriamiento."}
 
         sent_ok = 0
         last_err = ""
+        any_retryable = False
         for cid in targets:
             try:
                 res = self._tg_request(
@@ -475,9 +510,12 @@ class TelegramNotifier:
                     sent_ok += 1
                 else:
                     last_err = self._describe_tg_error(res)
-            except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError) as exc:
+                    if _is_retryable_tg_code(res.get("error_code")):
+                        any_retryable = True
+            except (urllib.error.URLError, TimeoutError, OSError, RuntimeError, ValueError) as exc:
                 reason = getattr(exc, "reason", None)
                 last_err = str(reason or exc or type(exc).__name__)
+                any_retryable = True
 
         if cooldown_key and sent_ok > 0:
             self._last_sent[cooldown_key] = time.time()
@@ -488,7 +526,11 @@ class TelegramNotifier:
             if sent_ok == 0:
                 cfg["lastStatus"] = f"Error al enviar: {last_err or 'Sin respuesta'}"
                 self.store.set_telegram(cfg)
-                return {"ok": False, "detail": cfg["lastStatus"]}
+                return {
+                    "ok": False,
+                    "retryable": any_retryable or not last_err,
+                    "detail": cfg["lastStatus"],
+                }
 
             detail = (
                 f"Enviado correctamente a {sent_ok} usuario(s)."
@@ -506,7 +548,91 @@ class TelegramNotifier:
             self.store.set_telegram(cfg)
         return {"ok": True, "detail": detail}
 
-    def notify_event(self, kind: str, title: str, detail: str, cooldown_key: str | None = None) -> None:
+    def enqueue_message(
+        self,
+        text: str,
+        *,
+        force: bool = False,
+        cooldown_key: str | None = None,
+        target_chat_id: str | None = None,
+        delay_seconds: float = 0.0,
+        max_attempts: int | None = None,
+    ) -> dict[str, Any]:
+        """Encola una notificación para envío asíncrono persistente con reintentos."""
+        enabled, token, _ = self._effective_credentials()
+        if not force and not enabled:
+            return {"ok": False, "queued": False, "detail": "Alertas de Telegram deshabilitadas."}
+        if not token:
+            return {"ok": False, "queued": False, "detail": "Falta configurar el token del bot de Telegram."}
+
+        if not force and cooldown_key:
+            cfg = self.store.get_telegram()
+            cooldown_sec = max(60, int(cfg["rules"].get("cooldownMinutes", 5)) * 60)
+            last = self._last_sent.get(cooldown_key, 0.0)
+            if time.time() - last < cooldown_sec:
+                return {"ok": False, "queued": False, "detail": "Alerta suprimida temporalmente por enfriamiento."}
+            if self.store.has_pending_notification_cooldown(cooldown_key):
+                return {"ok": True, "queued": False, "detail": "Alerta ya está en cola."}
+
+        due_ts = time.time() + max(0.0, float(delay_seconds))
+        item = self.store.enqueue_notification(
+            kind="broadcast",
+            text=text,
+            target_chat_id=target_chat_id,
+            force=force,
+            cooldown_key=cooldown_key,
+            max_attempts=max_attempts or self.max_queue_attempts,
+            next_attempt_at=due_ts,
+        )
+        self._queue_wakeup_event.set()
+        return {"ok": True, "queued": True, "id": item["id"]}
+
+    def enqueue_user_message(
+        self,
+        username: str,
+        text: str,
+        *,
+        fallback_broadcast: bool = False,
+        delay_seconds: float = 0.0,
+        max_attempts: int | None = None,
+    ) -> dict[str, Any]:
+        """Encola una notificación directa para un usuario titular con reintentos persistentes."""
+        clean_user = (username or "").strip()
+        if not clean_user:
+            if fallback_broadcast:
+                return self.enqueue_message(
+                    text,
+                    force=True,
+                    delay_seconds=delay_seconds,
+                    max_attempts=max_attempts,
+                )
+            return {"ok": False, "queued": False, "detail": "Usuario destino vacío."}
+        _, token, _ = self._effective_credentials()
+        if not token:
+            return {"ok": False, "queued": False, "detail": "Token de Telegram no configurado."}
+
+        due_ts = time.time() + max(0.0, float(delay_seconds))
+        item = self.store.enqueue_notification(
+            kind="direct",
+            target_user=clean_user,
+            fallback_broadcast=fallback_broadcast,
+            text=text,
+            force=True,
+            max_attempts=max_attempts or self.max_queue_attempts,
+            next_attempt_at=due_ts,
+        )
+        self._queue_wakeup_event.set()
+        return {"ok": True, "queued": True, "id": item["id"]}
+
+    def notify_event(
+        self,
+        kind: str,
+        title: str,
+        detail: str,
+        cooldown_key: str | None = None,
+        *,
+        delay_seconds: float = 0.0,
+    ) -> None:
         cfg = self.store.get_telegram()
         enabled, token, _ = self._effective_credentials()
         if not enabled:
@@ -527,18 +653,17 @@ class TelegramNotifier:
         if kind == "power" and not rules.get("alertOnPowerDisconnect"):
             return
 
-        def _dispatch() -> None:
-            res = self.send_message(f"Ánodo — {title}\n{detail}", cooldown_key=cooldown_key)
-            if not res.get("ok") and "enfriamiento" not in str(res.get("detail") or "").lower():
-                logger.warning("Fallo enviando evento Telegram (%s): %s", title, res.get("detail"))
-
-        threading.Thread(target=_dispatch, daemon=True).start()
+        self.enqueue_message(
+            f"Ánodo — {title}\n{detail}",
+            cooldown_key=cooldown_key,
+            delay_seconds=delay_seconds,
+        )
 
     def send_to_user(self, username: str, text: str) -> dict[str, Any]:
         """Envía una notificación directa por Telegram al titular de una cuenta si tiene @usuario vinculado."""
         _, token, _ = self._effective_credentials()
         if not token:
-            return {"ok": False, "detail": "Token de Telegram no configurado."}
+            return {"ok": False, "retryable": False, "detail": "Token de Telegram no configurado."}
 
         tg_user = self.store.get_user_telegram_username(username)
         if not tg_user:
@@ -546,20 +671,28 @@ class TelegramNotifier:
             if admin:
                 tg_user = normalize_telegram_username(str(admin.get("telegramUsername") or ""))
         if not tg_user:
-            return {"ok": False, "detail": f"{username} no tiene @usuario de Telegram configurado."}
+            return {
+                "ok": False,
+                "retryable": False,
+                "detail": f"{username} no tiene @usuario de Telegram configurado.",
+            }
 
         cfg = self.store.get_telegram()
         linked_map = cfg.get("linkedChatIds") if isinstance(cfg.get("linkedChatIds"), dict) else {}
         chat_id = str(linked_map.get(tg_user) or "")
+        sync_err: str | None = None
         if not chat_id:
-            self._sync_pending_links(token)
+            sync_err = self._sync_pending_links(token)
             cfg = self.store.get_telegram()
             linked_map = cfg.get("linkedChatIds") if isinstance(cfg.get("linkedChatIds"), dict) else {}
             chat_id = str(linked_map.get(tg_user) or "")
         if not chat_id:
-            detail = f"@{tg_user} aún no ha iniciado el bot con /start."
-            logger.warning("Alerta directa Telegram omitida para %s: %s", username, detail)
-            return {"ok": False, "detail": detail}
+            if sync_err:
+                detail = f"Sin conexión con Telegram para verificar vinculación de @{tg_user} ({sync_err})."
+            else:
+                detail = f"@{tg_user} aún no ha iniciado el bot con /start."
+            logger.warning("Alerta directa Telegram pendiente para %s: %s", username, detail)
+            return {"ok": False, "retryable": bool(sync_err), "detail": detail}
 
         try:
             res = self._tg_request(
@@ -577,15 +710,155 @@ class TelegramNotifier:
                     self.store.set_telegram(latest_cfg)
                     return {"ok": True, "detail": detail}
                 err_detail = self._describe_tg_error(res)
+                retryable = _is_retryable_tg_code(res.get("error_code"))
                 latest_cfg["lastStatus"] = f"Error al enviar a @{tg_user}: {err_detail}"
                 self.store.set_telegram(latest_cfg)
                 logger.warning("Error enviando alerta directa Telegram a @%s: %s", tg_user, err_detail)
-                return {"ok": False, "detail": err_detail}
-        except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError) as exc:
+                return {"ok": False, "retryable": retryable, "detail": err_detail}
+        except (urllib.error.URLError, TimeoutError, OSError, RuntimeError, ValueError) as exc:
             reason = getattr(exc, "reason", None)
             err_detail = str(reason or exc or type(exc).__name__)
             logger.warning("Excepción enviando alerta directa Telegram a @%s: %s", tg_user, err_detail)
-            return {"ok": False, "detail": err_detail}
+            return {"ok": False, "retryable": True, "detail": err_detail}
+
+    def process_queue_once(self, now_ts: float | None = None, limit: int = 10) -> int:
+        """Procesa notificaciones vencidas de la cola persistente. Devuelve cuántas intentó enviar."""
+        if not self._queue_process_lock.acquire(blocking=False):
+            return 0
+        processed = 0
+        try:
+            ref_now = float(now_ts) if now_ts is not None else time.time()
+            due_items = self.store.get_due_notifications(ref_now, limit=limit)
+            for item in due_items:
+                if self._queue_stop_event.is_set():
+                    break
+                processed += 1
+                notif_id = item["id"]
+                kind = item["kind"]
+                text = item["text"]
+                attempts = int(item.get("attempts") or 0) + 1
+                max_attempts = max(1, int(item.get("maxAttempts") or self.max_queue_attempts))
+
+                if kind == "direct":
+                    target_user = str(item.get("targetUser") or "")
+                    res = self.send_to_user(target_user, text)
+                    if not res.get("ok") and item.get("fallbackBroadcast") and not res.get("retryable"):
+                        res = self.send_message(text, force=True)
+                else:
+                    res = self.send_message(
+                        text,
+                        force=bool(item.get("force")),
+                        cooldown_key=item.get("cooldownKey"),
+                        target_chat_id=item.get("targetChatId"),
+                    )
+
+                attempt_ts = float(now_ts) if now_ts is not None else time.time()
+                if res.get("ok"):
+                    self.store.update_notification_state(
+                        notif_id,
+                        status="sent",
+                        attempts=attempts,
+                        next_attempt_at=attempt_ts,
+                        last_error=None,
+                    )
+                    continue
+
+                err_detail = str(res.get("detail") or "Error al enviar")
+                retryable = bool(res.get("retryable", False))
+                if retryable and attempts < max_attempts:
+                    backoff_list = self.retry_backoff_seconds or DEFAULT_RETRY_BACKOFF_SECONDS
+                    delay = float(backoff_list[min(attempts - 1, len(backoff_list) - 1)])
+                    next_ts = attempt_ts + max(0.0, delay)
+                    self.store.update_notification_state(
+                        notif_id,
+                        status="pending",
+                        attempts=attempts,
+                        next_attempt_at=next_ts,
+                        last_error=err_detail,
+                    )
+                    logger.warning(
+                        "Notificación Telegram reencolada (%d/%d, reintento en %.0fs): %s — %s",
+                        attempts,
+                        max_attempts,
+                        delay,
+                        _short_notification_title(text),
+                        err_detail,
+                    )
+                else:
+                    self.store.update_notification_state(
+                        notif_id,
+                        status="discarded",
+                        attempts=attempts,
+                        next_attempt_at=attempt_ts,
+                        last_error=err_detail,
+                    )
+                    if "enfriamiento" not in err_detail.lower():
+                        title_line = _short_notification_title(text)
+                        logger.warning(
+                            "Notificación Telegram descartada (%d/%d): %s — %s",
+                            attempts,
+                            max_attempts,
+                            title_line,
+                            err_detail,
+                        )
+                        try:
+                            evt = self.store.add_event(
+                                "warning",
+                                "telegram",
+                                "sistema",
+                                "Cola Telegram",
+                                f"Notificación descartada ({attempts}/{max_attempts} intentos)",
+                                f"{title_line} · {err_detail}",
+                            )
+                            self.on_event(evt)
+                        except Exception:
+                            pass
+
+            if processed > 0:
+                self._queue_processed_since_prune += processed
+                if self._queue_processed_since_prune >= 50:
+                    self._queue_processed_since_prune = 0
+                    self.store.prune_notification_queue(200)
+        finally:
+            self._queue_process_lock.release()
+        return processed
+
+    def _queue_loop(self) -> None:
+        while not self._queue_stop_event.is_set():
+            self._queue_wakeup_event.clear()
+            try:
+                self.process_queue_once()
+            except Exception as exc:
+                logger.warning("Error procesando cola de notificaciones Telegram: %s", exc)
+            if self._queue_stop_event.is_set():
+                break
+            next_due = self.store.get_next_notification_due_time()
+            if next_due is None:
+                wait_sec = 60.0
+            else:
+                remaining = next_due - time.time()
+                if remaining <= 0:
+                    wait_sec = 0.2
+                else:
+                    wait_sec = min(30.0, max(0.5, remaining))
+            self._queue_wakeup_event.wait(timeout=wait_sec)
+
+    def start_queue_worker(self) -> None:
+        self._queue_stop_event.clear()
+        if self._queue_thread and self._queue_thread.is_alive():
+            self._queue_wakeup_event.set()
+            return
+        self._queue_wakeup_event.clear()
+        self._queue_thread = threading.Thread(
+            target=self._queue_loop,
+            name="anodo-tg-queue",
+            daemon=True,
+        )
+        self._queue_thread.start()
+
+    def stop_queue_worker(self) -> None:
+        self._queue_stop_event.set()
+        self._queue_wakeup_event.set()
 
     def evaluate_telemetry(self, snapshot: dict[str, Any]) -> None:
         enabled, token, _ = self._effective_credentials()
@@ -599,7 +872,7 @@ class TelegramNotifier:
         if cpu >= float(rules.get("cpuThresholdPercent", 85)):
             self._cpu_high_samples += 1
             if self._cpu_high_samples >= int(rules.get("cpuSustainedSamples", 3)):
-                self.send_message(
+                self.enqueue_message(
                     f"Ánodo — Alerta de CPU\nUso sostenido en {cpu:.1f}% ({snapshot['host']['hostname']}).",
                     cooldown_key="metric_cpu",
                 )
@@ -607,13 +880,13 @@ class TelegramNotifier:
             self._cpu_high_samples = 0
 
         if mem >= float(rules.get("memoryThresholdPercent", 85)):
-            self.send_message(
+            self.enqueue_message(
                 f"Ánodo — Alerta de Memoria\nRAM al {mem:.1f}% ({snapshot['host']['hostname']}).",
                 cooldown_key="metric_mem",
             )
 
         if disk >= float(rules.get("diskThresholdPercent", 90)):
-            self.send_message(
+            self.enqueue_message(
                 f"Ánodo — Alerta de Almacenamiento\nDisco principal al {disk:.1f}% ({snapshot['host']['hostname']}).",
                 cooldown_key="metric_disk",
             )
@@ -628,7 +901,7 @@ class TelegramNotifier:
             temp_threshold = float(rules.get("temperatureThresholdCelsius", 80))
             if temp_c >= temp_threshold:
                 sensor_label = str(temp_info.get("sensorName") or "sensor")
-                self.send_message(
+                self.enqueue_message(
                     f"Ánodo — Alerta de Temperatura\n"
                     f"{sensor_label}: {temp_c:.1f}°C (umbral {temp_threshold:.0f}°C) en {snapshot['host']['hostname']}.",
                     cooldown_key="metric_temp",
@@ -663,6 +936,7 @@ class TelegramNotifier:
 
     def start_polling(self) -> None:
         self._stop_event.clear()
+        self.start_queue_worker()
         self._check_polling_state(update_status=False)
         if self._polling_thread and self._polling_thread.is_alive():
             self._wakeup_event.set()
@@ -674,11 +948,13 @@ class TelegramNotifier:
     def stop_polling(self) -> None:
         self._stop_event.set()
         self._wakeup_event.set()
+        self.stop_queue_worker()
         self.commands_active = False
         self.commands_status = "Bot detenido."
 
     def restart_polling(self) -> None:
         self._stop_event.clear()
+        self.start_queue_worker()
         self._check_polling_state(update_status=False)
         if self._polling_thread and self._polling_thread.is_alive():
             self._wakeup_event.set()

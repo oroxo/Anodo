@@ -190,6 +190,26 @@ CREATE TABLE IF NOT EXISTS remote_hosts (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS notification_queue (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  target_user TEXT,
+  target_chat_id TEXT,
+  fallback_broadcast INTEGER NOT NULL DEFAULT 0,
+  text TEXT NOT NULL,
+  force INTEGER NOT NULL DEFAULT 0,
+  cooldown_key TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  next_attempt_at REAL NOT NULL,
+  last_error TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_notif_queue_due ON notification_queue(status, next_attempt_at ASC);
 """
 
 
@@ -1643,6 +1663,162 @@ class SQLiteStore:
         with self._lock, self.conn:
             cur = self.conn.execute("DELETE FROM remote_hosts WHERE id = ?", (host_id,))
             return cur.rowcount > 0
+
+    # ---- Persistent Telegram notification queue ----
+    def _row_to_notification(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "kind": row["kind"],
+            "targetUser": row["target_user"],
+            "targetChatId": row["target_chat_id"],
+            "fallbackBroadcast": bool(row["fallback_broadcast"]),
+            "text": row["text"],
+            "force": bool(row["force"]),
+            "cooldownKey": row["cooldown_key"],
+            "attempts": int(row["attempts"] or 0),
+            "maxAttempts": int(row["max_attempts"] or 3),
+            "nextAttemptAt": float(row["next_attempt_at"] or 0.0),
+            "lastError": row["last_error"],
+            "status": row["status"],
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        }
+
+    def enqueue_notification(
+        self,
+        *,
+        kind: str,
+        text: str,
+        target_user: str | None = None,
+        target_chat_id: str | None = None,
+        fallback_broadcast: bool = False,
+        force: bool = False,
+        cooldown_key: str | None = None,
+        max_attempts: int = 3,
+        next_attempt_at: float | None = None,
+    ) -> dict[str, Any]:
+        now = now_iso()
+        notif_id = generate_id("ntf")
+        due_ts = float(next_attempt_at) if next_attempt_at is not None else datetime.now(timezone.utc).timestamp()
+        capped_attempts = max(1, min(10, int(max_attempts)))
+        with self._lock, self.conn:
+            self.conn.execute(
+                """INSERT INTO notification_queue (
+                       id, kind, target_user, target_chat_id, fallback_broadcast,
+                       text, force, cooldown_key, attempts, max_attempts,
+                       next_attempt_at, last_error, status, created_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, 'pending', ?, ?)""",
+                (
+                    notif_id,
+                    kind,
+                    target_user,
+                    target_chat_id,
+                    1 if fallback_broadcast else 0,
+                    text,
+                    1 if force else 0,
+                    cooldown_key,
+                    capped_attempts,
+                    due_ts,
+                    now,
+                    now,
+                ),
+            )
+            row = self.conn.execute(
+                "SELECT * FROM notification_queue WHERE id = ?", (notif_id,)
+            ).fetchone()
+        return self._row_to_notification(row) if row else {
+            "id": notif_id,
+            "kind": kind,
+            "targetUser": target_user,
+            "targetChatId": target_chat_id,
+            "fallbackBroadcast": fallback_broadcast,
+            "text": text,
+            "force": force,
+            "cooldownKey": cooldown_key,
+            "attempts": 0,
+            "maxAttempts": capped_attempts,
+            "nextAttemptAt": due_ts,
+            "lastError": None,
+            "status": "pending",
+            "createdAt": now,
+            "updatedAt": now,
+        }
+
+    def has_pending_notification_cooldown(self, cooldown_key: str) -> bool:
+        if not cooldown_key:
+            return False
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM notification_queue WHERE status = 'pending' AND cooldown_key = ? LIMIT 1",
+                (cooldown_key,),
+            ).fetchone()
+        return row is not None
+
+    def get_due_notifications(self, now_ts: float, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT * FROM notification_queue
+                   WHERE status = 'pending' AND next_attempt_at <= ?
+                   ORDER BY next_attempt_at ASC, created_at ASC
+                   LIMIT ?""",
+                (float(now_ts), max(1, int(limit))),
+            ).fetchall()
+        return [self._row_to_notification(r) for r in rows]
+
+    def get_next_notification_due_time(self) -> float | None:
+        with self._lock:
+            row = self.conn.execute(
+                """SELECT MIN(next_attempt_at) AS next_ts
+                   FROM notification_queue
+                   WHERE status = 'pending'"""
+            ).fetchone()
+        if row is None or row["next_ts"] is None:
+            return None
+        return float(row["next_ts"])
+
+    def update_notification_state(
+        self,
+        notif_id: str,
+        *,
+        status: str,
+        attempts: int,
+        next_attempt_at: float,
+        last_error: str | None = None,
+    ) -> None:
+        now = now_iso()
+        with self._lock, self.conn:
+            self.conn.execute(
+                """UPDATE notification_queue
+                   SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ?
+                   WHERE id = ?""",
+                (status, int(attempts), float(next_attempt_at), last_error, now, notif_id),
+            )
+
+    def get_notification_queue_stats(self) -> dict[str, int]:
+        stats = {"pending": 0, "sent": 0, "discarded": 0}
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM notification_queue GROUP BY status"
+            ).fetchall()
+        for row in rows:
+            st = str(row["status"])
+            if st in stats:
+                stats[st] = int(row["cnt"])
+        return stats
+
+    def prune_notification_queue(self, max_keep_done: int = 200) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                """DELETE FROM notification_queue
+                   WHERE status IN ('sent', 'discarded')
+                     AND id NOT IN (
+                       SELECT id FROM notification_queue
+                       WHERE status IN ('sent', 'discarded')
+                       ORDER BY updated_at DESC
+                       LIMIT ?
+                     )""",
+                (max(10, int(max_keep_done)),),
+            )
 
     def close(self) -> None:
         with self._lock:

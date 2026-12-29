@@ -1529,9 +1529,24 @@ class RemoteHostMonitor:
             + (f"\nTitular: {owner}" if owner else "")
         )
 
+        if not self.telegram:
+            return
+        if hasattr(self.telegram, "enqueue_user_message"):
+            if owner:
+                res = self.telegram.enqueue_user_message(owner, text, fallback_broadcast=True)
+            else:
+                res = self.telegram.enqueue_message(text, force=True)
+            if not res.get("ok"):
+                err_detail = str(res.get("detail") or "No se pudo encolar la alerta de Telegram.")
+                logger.warning(
+                    "Fallo encolando alerta Telegram de equipo LAN %s (%s): %s",
+                    rec.get("name"),
+                    kind,
+                    err_detail,
+                )
+            return
+
         def _dispatch() -> None:
-            if not self.telegram:
-                return
             try:
                 res: dict[str, Any] | None = None
                 if owner and hasattr(self.telegram, "send_to_user"):

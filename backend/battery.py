@@ -317,7 +317,7 @@ class BatteryMonitor:
                 )
                 self.on_event(evt)
                 if rules.get("alertOnPowerDisconnect", True):
-                    self.telegram.send_message(
+                    self.telegram.enqueue_message(
                         f"Ánodo — Corte de energía detectado\n"
                         f"Equipo operando con batería ({active['deviceName']}, {pct if pct is not None else '?'}%).\n"
                         f"Uptime al momento del evento: {uptime_text}.",
@@ -336,7 +336,7 @@ class BatteryMonitor:
                 self.store.set_setting("active_battery_session", active)
 
             if pct is not None and pct <= float(rules.get("batteryLowThresholdPercent", 20)):
-                self.telegram.send_message(
+                self.telegram.enqueue_message(
                     f"Ánodo — Batería baja ({pct:.0f}%)\nDispositivo: {status['deviceName']}.",
                     cooldown_key="battery_low",
                 )
@@ -407,7 +407,7 @@ class BatteryMonitor:
             )
             self.on_event(evt)
             if rules.get("alertOnPowerDisconnect", True):
-                self.telegram.send_message(
+                self.telegram.enqueue_message(
                     f"Ánodo — Energía restaurada\nDuración en batería: {format_duration_es(total_elapsed)} ({pct if pct is not None else '?'}%).",
                     cooldown_key="power_restored",
                 )
