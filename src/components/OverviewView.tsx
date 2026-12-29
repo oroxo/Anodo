@@ -30,7 +30,14 @@ import type {
   ServiceRecord,
   TelemetrySnapshot,
 } from '../shared/types.ts';
-import { formatBytes, formatDateTime, formatTimeShort, formatUptime } from '../lib/format.ts';
+import {
+  computeMemoryBreakdown,
+  formatBytes,
+  formatCpuFreq,
+  formatDateTime,
+  formatTimeShort,
+  formatUptime,
+} from '../lib/format.ts';
 import { useI18n } from '../i18n/I18nContext.tsx';
 import type { TranslationDict } from '../i18n/translations.ts';
 
@@ -132,6 +139,7 @@ export function OverviewView({
   const { cpu, memory, disks, host, history, battery, temperature, network } = telemetry;
   const networkInterfaces = network?.interfaces ?? [];
   const rootDisk = disks.find((d) => d.mount === '/') || disks[0];
+  const memBreakdown = computeMemoryBreakdown(memory);
   const coreData = cpu.cores.map((pct, index) => ({
     core: `C${index}`,
     usage: pct,
@@ -199,11 +207,7 @@ export function OverviewView({
             />
           </div>
           <p className="mt-auto text-xs text-[#8A96A8] font-mono tabular-nums leading-snug">
-            {fmt(dict.overview.load, {
-              l1: cpu.loadAvg1m,
-              l5: cpu.loadAvg5m,
-              l15: cpu.loadAvg15m,
-            })}
+            {fmt(dict.overview.cpuFreq, { freq: formatCpuFreq(cpu.freqMhz) })}
           </p>
         </div>
 
@@ -215,25 +219,47 @@ export function OverviewView({
           <div className="flex flex-col gap-1 min-w-0">
             <div className="min-h-[2rem] flex items-end">
               <span className="text-[26px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
-                {memory.usagePercent.toFixed(1)}%
+                {memBreakdown.usedPercent.toFixed(1)}%
               </span>
             </div>
             <span className="text-xs font-mono tabular-nums text-[#8A96A8] truncate">
-              {formatBytes(memory.usedBytes)}
+              {formatBytes(memBreakdown.usedBytes)}
             </span>
           </div>
-          <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
+          <div
+            className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden flex"
+            title={`${fmt(dict.overview.ramUsedShort, { value: `${formatBytes(memBreakdown.usedBytes)} (${memBreakdown.usedPercent.toFixed(1)}%)` })} · ${fmt(dict.overview.ramCacheShort, { value: `${formatBytes(memBreakdown.cacheBytes)} (${memBreakdown.cachePercent.toFixed(1)}%)` })} · ${fmt(dict.overview.ramFreeFull, { pct: memBreakdown.freePercent.toFixed(1), free: formatBytes(memBreakdown.freeBytes) })}`}
+          >
             <div
-              className="h-full rounded-full bg-[#38BDF8] transition-[width] duration-300"
-              style={{ width: `${Math.min(100, memory.usagePercent)}%` }}
+              className="h-full bg-[#38BDF8] transition-[width] duration-300"
+              style={{ width: `${Math.min(100, memBreakdown.usedPercent)}%` }}
+            />
+            <div
+              className="h-full bg-[#818CF8] transition-[width] duration-300"
+              style={{
+                width: `${Math.min(
+                  Math.max(0, 100 - memBreakdown.usedPercent),
+                  memBreakdown.cachePercent
+                )}%`,
+              }}
             />
           </div>
-          <p className="mt-auto text-xs text-[#8A96A8] font-mono tabular-nums leading-snug">
-            {fmt(dict.overview.totalFree, {
-              total: formatBytes(memory.totalBytes),
-              free: formatBytes(memory.availableBytes),
-            })}
-          </p>
+          <div className="mt-auto space-y-1 text-[11px] font-mono tabular-nums leading-snug text-[#8A96A8]">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#38BDF8] shrink-0" />
+                {fmt(dict.overview.ramUsedShort, { value: `${memBreakdown.usedPercent.toFixed(1)}%` })}
+              </span>
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#818CF8] shrink-0" />
+                {fmt(dict.overview.ramCacheShort, { value: `${memBreakdown.cachePercent.toFixed(1)}%` })}
+              </span>
+            </div>
+            <p className="text-xs text-[#94A3B8]">
+              {fmt(dict.overview.ramTotalShort, { total: formatBytes(memory.totalBytes) })} ·{' '}
+              {fmt(dict.overview.ramFreeShort, { pct: memBreakdown.freePercent.toFixed(1) })}
+            </p>
+          </div>
         </div>
 
         <div className="surface-card rounded-xl p-5 flex flex-col gap-3 min-w-0">
@@ -259,14 +285,27 @@ export function OverviewView({
               style={{ width: `${Math.min(100, rootDisk?.usagePercent ?? 0)}%` }}
             />
           </div>
-          <p className="mt-auto text-xs text-[#8A96A8] font-mono tabular-nums leading-snug">
-            {rootDisk
-              ? fmt(dict.overview.capacity, {
-                  total: formatBytes(rootDisk.totalBytes),
-                  count: disks.length,
-                })
-              : dict.overview.noPartitions}
-          </p>
+          <div className="mt-auto space-y-0.5 text-xs text-[#8A96A8] font-mono tabular-nums leading-snug">
+            {rootDisk ? (
+              <>
+                <p>
+                  {fmt(dict.overview.storageCapacity, {
+                    total: formatBytes(rootDisk.totalBytes),
+                  })}
+                </p>
+                <p className="text-[#94A3B8]">
+                  {fmt(
+                    disks.length === 1
+                      ? dict.overview.storagePartitionSingular
+                      : dict.overview.storagePartitionPlural,
+                    { count: disks.length }
+                  )}
+                </p>
+              </>
+            ) : (
+              <p>{dict.overview.noPartitions}</p>
+            )}
+          </div>
         </div>
 
         {hasTemperature && (

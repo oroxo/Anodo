@@ -87,6 +87,44 @@ def _read_cpu_model() -> str:
     return platform.processor() or platform.machine() or "CPU Linux"
 
 
+def _read_cpu_freq_mhz() -> float | None:
+    freqs: list[float] = []
+    cpu_root = "/sys/devices/system/cpu"
+    if os.path.isdir(cpu_root):
+        try:
+            entries = sorted(os.listdir(cpu_root))
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not (entry.startswith("cpu") and entry[3:].isdigit()):
+                continue
+            path = os.path.join(cpu_root, entry, "cpufreq", "scaling_cur_freq")
+            raw = _read_text_file(path)
+            if raw.isdigit():
+                freqs.append(int(raw) / 1000.0)
+    if freqs:
+        return round(sum(freqs) / len(freqs), 1)
+
+    cpuinfo_freqs: list[float] = []
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("cpu MHz"):
+                    try:
+                        cpuinfo_freqs.append(float(line.split(":", 1)[1].strip()))
+                    except (ValueError, IndexError):
+                        continue
+    except OSError:
+        pass
+    if cpuinfo_freqs:
+        return round(sum(cpuinfo_freqs) / len(cpuinfo_freqs), 1)
+
+    max_raw = _read_text_file("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+    if max_raw.isdigit():
+        return round(int(max_raw) / 1000.0, 1)
+    return None
+
+
 def _read_memory() -> dict[str, Any]:
     vals: dict[str, int] = {}
     try:
@@ -102,7 +140,8 @@ def _read_memory() -> dict[str, Any]:
         pass
 
     total = vals.get("MemTotal", 0)
-    avail = vals.get("MemAvailable", vals.get("MemFree", 0))
+    mem_free = vals.get("MemFree", vals.get("MemAvailable", 0))
+    avail = vals.get("MemAvailable", mem_free)
     cached = vals.get("Cached", 0) + vals.get("Buffers", 0)
     used = max(0, total - avail)
     swap_total = vals.get("SwapTotal", 0)
@@ -112,6 +151,7 @@ def _read_memory() -> dict[str, Any]:
         "totalBytes": total,
         "usedBytes": used,
         "availableBytes": avail,
+        "freeBytes": mem_free,
         "cachedBytes": cached,
         "swapTotalBytes": swap_total,
         "swapUsedBytes": swap_used,
@@ -654,6 +694,7 @@ class TelemetryCollector:
                 "cores": core_percents,
                 "model": self._cpu_model,
                 "coreCount": max(1, len(cur_cores) or os.cpu_count() or 1),
+                "freqMhz": _read_cpu_freq_mhz(),
                 "loadAvg1m": round(load1, 2),
                 "loadAvg5m": round(load5, 2),
                 "loadAvg15m": round(load15, 2),

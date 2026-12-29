@@ -36,7 +36,13 @@ import type {
   TelemetrySnapshot,
 } from '../shared/types.ts';
 import { ApiError, apiFetch } from '../lib/api.ts';
-import { formatBytes, formatDateTime, formatUptime } from '../lib/format.ts';
+import {
+  computeMemoryBreakdown,
+  formatBytes,
+  formatCpuFreq,
+  formatDateTime,
+  formatUptime,
+} from '../lib/format.ts';
 import { useI18n } from '../i18n/I18nContext.tsx';
 
 interface HostsViewProps {
@@ -708,6 +714,7 @@ export function HostsView({
                   : dict.overview.tempNormal
               : dict.hosts.tempNone;
             const primaryDisk = m?.disks.find((d) => d.mount === '/') || m?.disks[0] || null;
+            const memBreakdown = m ? computeMemoryBreakdown(m.memory) : null;
             const blockDisks = m?.blockDisks ?? [];
             const totalPhysicalBytes = blockDisks.reduce((sum, b) => sum + b.sizeBytes, 0);
             const totalMountedBytes = (m?.disks ?? []).reduce((sum, d) => sum + d.totalBytes, 0);
@@ -775,179 +782,209 @@ export function HostsView({
 
                 {m ? (
                   <>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                      <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 p-3 flex flex-col gap-2 min-w-0">
-                        <div className="flex items-center justify-between gap-1.5 text-[11px] text-[#8A96A8]">
-                          <span className="truncate">{dict.hosts.cpu}</span>
-                          <Cpu className="w-3.5 h-3.5 text-[#14B8A6] shrink-0" />
-                        </div>
-                        <div className="flex flex-col gap-0.5 min-w-0">
-                          <div className="min-h-[1.6rem] flex items-end">
-                            <span className="font-mono tabular-nums text-lg font-semibold text-white leading-none tracking-tight">
-                              {m.cpuPercent.toFixed(1)}%
+                    <div className="flex flex-col gap-2.5 text-xs">
+                      {/* CPU */}
+                      <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 px-3.5 py-3 flex flex-col gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-[#8A96A8]">
+                            <Cpu className="w-3.5 h-3.5 text-[#14B8A6] shrink-0" />
+                            <span className="font-medium text-[#CBD5E1]">{dict.hosts.cpu}</span>
+                            <span className="text-slate-600" aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">
+                              {fmt(
+                                m.cpuCores === 1
+                                  ? dict.overview.coreSingular
+                                  : dict.overview.cores,
+                                { count: m.cpuCores }
+                              )}
                             </span>
                           </div>
-                          <span className="text-[11px] font-mono tabular-nums text-[#8A96A8] truncate">
-                            {fmt(
-                              m.cpuCores === 1
-                                ? dict.overview.coreSingular
-                                : dict.overview.cores,
-                              { count: m.cpuCores }
+                          <span className="text-[11px] font-mono tabular-nums text-[#CBD5E1]">
+                            {fmt(dict.overview.cpuFreq, { freq: formatCpuFreq(m.cpuFreqMhz) })}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <span className="font-mono tabular-nums text-base font-semibold text-white w-16 shrink-0">
+                            {m.cpuPercent.toFixed(1)}%
+                          </span>
+                          <div className="h-1.5 flex-1 rounded-full bg-[#1B2330] overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-[#14B8A6] transition-[width] duration-300"
+                              style={{ width: `${Math.min(100, m.cpuPercent)}%` }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* RAM */}
+                      {memBreakdown && (
+                        <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 px-3.5 py-3 flex flex-col gap-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 text-[#8A96A8]">
+                              <MemoryStick className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                              <span className="font-medium text-[#CBD5E1]">{dict.overview.memoryRam}</span>
+                              <span className="text-slate-600" aria-hidden="true">·</span>
+                              <span className="font-mono tabular-nums">
+                                {fmt(dict.overview.ramTotalShort, {
+                                  total: formatBytes(m.memory.totalBytes),
+                                })}
+                              </span>
+                            </div>
+                            <span className="text-[11px] font-mono tabular-nums text-[#CBD5E1]">
+                              {fmt(dict.overview.ramFreeFull, {
+                                pct: memBreakdown.freePercent.toFixed(1),
+                                free: formatBytes(memBreakdown.freeBytes),
+                              })}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-3">
+                            <span className="font-mono tabular-nums text-base font-semibold text-white w-16 shrink-0">
+                              {memBreakdown.usedPercent.toFixed(1)}%
+                            </span>
+                            <div className="h-1.5 flex-1 rounded-full bg-[#1B2330] overflow-hidden flex">
+                              <div
+                                className="h-full bg-[#38BDF8] transition-[width] duration-300"
+                                style={{ width: `${Math.min(100, memBreakdown.usedPercent)}%` }}
+                              />
+                              <div
+                                className="h-full bg-[#818CF8] transition-[width] duration-300"
+                                style={{
+                                  width: `${Math.min(
+                                    Math.max(0, 100 - memBreakdown.usedPercent),
+                                    memBreakdown.cachePercent
+                                  )}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums text-[#94A3B8]">
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="inline-block w-2 h-2 rounded-full bg-[#38BDF8] shrink-0" />
+                              {fmt(dict.overview.ramUsedShort, {
+                                value: `${formatBytes(memBreakdown.usedBytes)} (${memBreakdown.usedPercent.toFixed(1)}%)`,
+                              })}
+                            </span>
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="inline-block w-2 h-2 rounded-full bg-[#818CF8] shrink-0" />
+                              {fmt(dict.overview.ramCacheShort, {
+                                value: `${formatBytes(memBreakdown.cacheBytes)} (${memBreakdown.cachePercent.toFixed(1)}%)`,
+                              })}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Storage */}
+                      <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 px-3.5 py-3 flex flex-col gap-2">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="flex items-center gap-2 text-[#8A96A8]">
+                            <HardDrive className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+                            <span className="font-medium text-[#CBD5E1]">
+                              {primaryDisk
+                                ? `${dict.hosts.disk} (${primaryDisk.mount})`
+                                : dict.hosts.disk}
+                            </span>
+                            {primaryDisk && (
+                              <>
+                                <span className="text-slate-600" aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums">
+                                  {formatBytes(primaryDisk.usedBytes)}
+                                </span>
+                              </>
                             )}
-                          </span>
-                        </div>
-                        <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-[#14B8A6] transition-[width] duration-300"
-                            style={{ width: `${Math.min(100, m.cpuPercent)}%` }}
-                          />
-                        </div>
-                        <p
-                          className="mt-auto text-[11px] font-mono tabular-nums text-[#8A96A8] truncate"
-                          title={fmt(dict.hosts.hwLoadShort, {
-                            l1: m.loadAvg1m,
-                            l5: m.loadAvg5m,
-                            l15: m.loadAvg15m,
-                          })}
-                        >
-                          {fmt(dict.hosts.hwLoadShort, {
-                            l1: m.loadAvg1m,
-                            l5: m.loadAvg5m,
-                            l15: m.loadAvg15m,
-                          })}
-                        </p>
-                      </div>
-
-                      <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 p-3 flex flex-col gap-2 min-w-0">
-                        <div className="flex items-center justify-between gap-1.5 text-[11px] text-[#8A96A8]">
-                          <span className="truncate">{dict.hosts.ram}</span>
-                          <MemoryStick className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
-                        </div>
-                        <div className="flex flex-col gap-0.5 min-w-0">
-                          <div className="min-h-[1.6rem] flex items-end">
-                            <span className="font-mono tabular-nums text-lg font-semibold text-white leading-none tracking-tight">
-                              {m.memory.usagePercent.toFixed(1)}%
-                            </span>
                           </div>
-                          <span className="text-[11px] font-mono tabular-nums text-[#8A96A8] truncate">
-                            {formatBytes(m.memory.usedBytes)}
-                          </span>
-                        </div>
-                        <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-[#38BDF8] transition-[width] duration-300"
-                            style={{ width: `${Math.min(100, m.memory.usagePercent)}%` }}
-                          />
-                        </div>
-                        <p
-                          className="mt-auto text-[11px] font-mono tabular-nums text-[#8A96A8] truncate"
-                          title={fmt(dict.overview.totalFree, {
-                            total: formatBytes(m.memory.totalBytes),
-                            free: formatBytes(m.memory.availableBytes),
-                          })}
-                        >
-                          {fmt(dict.hosts.hwDiskTotal, {
-                            total: formatBytes(m.memory.totalBytes),
-                          })}
-                        </p>
-                      </div>
-
-                      <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 p-3 flex flex-col gap-2 min-w-0">
-                        <div className="flex items-center justify-between gap-1.5 text-[11px] text-[#8A96A8]">
-                          <span className="truncate">
-                            {primaryDisk ? `${dict.hosts.disk} (${primaryDisk.mount})` : dict.hosts.disk}
-                          </span>
-                          <HardDrive className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
-                        </div>
-                        <div className="flex flex-col gap-0.5 min-w-0">
-                          <div className="min-h-[1.6rem] flex items-end">
-                            <span className="font-mono tabular-nums text-lg font-semibold text-white leading-none tracking-tight">
-                              {m.primaryDiskPercent.toFixed(1)}%
-                            </span>
+                          <div className="text-[11px] font-mono tabular-nums sm:text-right leading-snug">
+                            {primaryDisk ? (
+                              <>
+                                <div className="text-[#CBD5E1]">
+                                  {fmt(dict.overview.storageCapacity, {
+                                    total: formatBytes(primaryDisk.totalBytes),
+                                  })}
+                                </div>
+                                <div className="text-[#8A96A8]">
+                                  {fmt(
+                                    m.disks.length === 1
+                                      ? dict.overview.storagePartitionSingular
+                                      : dict.overview.storagePartitionPlural,
+                                    { count: m.disks.length }
+                                  )}
+                                </div>
+                              </>
+                            ) : (
+                              <div className="text-[#8A96A8]">{dict.overview.noPartitions}</div>
+                            )}
                           </div>
-                          <span className="text-[11px] font-mono tabular-nums text-[#8A96A8] truncate">
-                            {primaryDisk ? formatBytes(primaryDisk.usedBytes) : '—'}
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <span className="font-mono tabular-nums text-base font-semibold text-white w-16 shrink-0">
+                            {m.primaryDiskPercent.toFixed(1)}%
                           </span>
+                          <div className="h-1.5 flex-1 rounded-full bg-[#1B2330] overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-[#F59E0B] transition-[width] duration-300"
+                              style={{ width: `${Math.min(100, m.primaryDiskPercent)}%` }}
+                            />
+                          </div>
                         </div>
-                        <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-[#F59E0B] transition-[width] duration-300"
-                            style={{ width: `${Math.min(100, m.primaryDiskPercent)}%` }}
-                          />
-                        </div>
-                        <p
-                          className="mt-auto text-[11px] font-mono tabular-nums text-[#8A96A8] truncate"
-                          title={
-                            primaryDisk
-                              ? fmt(dict.overview.capacity, {
-                                  total: formatBytes(primaryDisk.totalBytes),
-                                  count: m.disks.length,
-                                })
-                              : dict.overview.noPartitions
-                          }
-                        >
-                          {primaryDisk
-                            ? m.disks.length > 1
-                              ? fmt(dict.hosts.hwDiskTotalCount, {
-                                  total: formatBytes(primaryDisk.totalBytes),
-                                  count: m.disks.length,
-                                })
-                              : fmt(dict.hosts.hwDiskTotal, {
-                                  total: formatBytes(primaryDisk.totalBytes),
-                                })
-                            : '—'}
-                        </p>
                       </div>
 
-                      <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 p-3 flex flex-col gap-2 min-w-0">
-                        <div className="flex items-center justify-between gap-1.5 text-[11px] text-[#8A96A8]">
-                          <span className="truncate">{dict.overview.temperatureTitle}</span>
-                          <Thermometer
-                            className={`w-3.5 h-3.5 shrink-0 ${hasTemp ? tempColor : 'text-[#64748B]'}`}
-                          />
-                        </div>
-                        <div className="flex flex-col gap-0.5 min-w-0">
-                          <div className="min-h-[1.6rem] flex items-end">
+                      {/* Temperature */}
+                      <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 px-3.5 py-3 flex flex-col gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-[#8A96A8]">
+                            <Thermometer
+                              className={`w-3.5 h-3.5 shrink-0 ${hasTemp ? tempColor : 'text-[#64748B]'}`}
+                            />
+                            <span className="font-medium text-[#CBD5E1]">
+                              {dict.overview.temperatureTitle}
+                            </span>
+                            <span className="text-slate-600" aria-hidden="true">·</span>
                             <span
-                              className={`font-mono tabular-nums text-lg font-semibold leading-none tracking-tight ${
-                                hasTemp ? 'text-white' : 'text-[#64748B]'
+                              className={`font-medium ${
+                                hasTemp ? tempColor : 'text-[#64748B]'
                               }`}
                             >
-                              {hasTemp ? `${tempC.toFixed(1)}°C` : '—'}
+                              {tempStateLabel}
                             </span>
                           </div>
-                          <span
-                            className={`text-[11px] font-medium truncate ${
-                              hasTemp ? tempColor : 'text-[#64748B]'
-                            }`}
-                          >
-                            {tempStateLabel}
+                          <span className="text-[11px] font-mono tabular-nums text-[#8A96A8]">
+                            {hasTemp
+                              ? tempInfo?.maxCelsius != null && tempInfo?.criticalCelsius != null
+                                ? fmt(dict.overview.tempMaxCrit, {
+                                    max: tempInfo.maxCelsius.toFixed(0),
+                                    crit: tempInfo.criticalCelsius.toFixed(0),
+                                  })
+                                : tempInfo?.criticalCelsius != null
+                                  ? fmt(dict.overview.tempCritOnly, {
+                                      crit: tempInfo.criticalCelsius.toFixed(0),
+                                    })
+                                  : tempInfo?.maxCelsius != null
+                                    ? fmt(dict.overview.tempMaxOnly, {
+                                        max: tempInfo.maxCelsius.toFixed(0),
+                                      })
+                                    : fmt(dict.overview.tempSensorSource, {
+                                        source: tempInfo?.sensorName || tempInfo?.source || '—',
+                                      })
+                              : '—'}
                           </span>
                         </div>
-                        <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
-                          <div
-                            className={`h-full rounded-full transition-[width] duration-300 ${
-                              hasTemp ? tempBarBg : 'bg-transparent'
+                        <div className="flex items-center gap-3">
+                          <span
+                            className={`font-mono tabular-nums text-base font-semibold w-16 shrink-0 ${
+                              hasTemp ? 'text-white' : 'text-[#64748B]'
                             }`}
-                            style={{ width: `${tempBarPct}%` }}
-                          />
+                          >
+                            {hasTemp ? `${tempC.toFixed(1)}°C` : '—'}
+                          </span>
+                          <div className="h-1.5 flex-1 rounded-full bg-[#1B2330] overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-[width] duration-300 ${
+                                hasTemp ? tempBarBg : 'bg-transparent'
+                              }`}
+                              style={{ width: `${tempBarPct}%` }}
+                            />
+                          </div>
                         </div>
-                        <p
-                          className="mt-auto text-[11px] font-mono tabular-nums text-[#8A96A8] truncate"
-                          title={hasTemp ? tempInfo?.sensorName || tempInfo?.source : undefined}
-                        >
-                          {hasTemp
-                            ? tempInfo?.criticalCelsius != null
-                              ? fmt(dict.overview.tempCritOnly, {
-                                  crit: tempInfo.criticalCelsius.toFixed(0),
-                                })
-                              : tempInfo?.maxCelsius != null
-                                ? fmt(dict.overview.tempMaxOnly, {
-                                    max: tempInfo.maxCelsius.toFixed(0),
-                                  })
-                                : tempInfo?.sensorName || tempInfo?.source
-                            : '—'}
-                        </p>
                       </div>
                     </div>
 

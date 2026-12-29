@@ -80,6 +80,25 @@ if [ -z "$CPU_MODEL" ]; then
   CPU_MODEL=$(sed -n 's/^Hardware[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n1 || true)
 fi
 echo "CPU_MODEL=$CPU_MODEL"
+CPU_FREQ_KHZ_LIST=""
+for _cf in /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq; do
+  [ -r "$_cf" ] || continue
+  _fv=$(cat "$_cf" 2>/dev/null || true)
+  case "$_fv" in
+    ''|*[!0-9]*) continue ;;
+  esac
+  CPU_FREQ_KHZ_LIST="$CPU_FREQ_KHZ_LIST $_fv"
+done
+if [ -n "$CPU_FREQ_KHZ_LIST" ]; then
+  echo "CPU_FREQ_KHZ_LIST=$CPU_FREQ_KHZ_LIST"
+else
+  CPU_FREQ_MHZ=$(awk -F: '/^cpu MHz[ \t]*:/ {s+=$2; c++} END {if (c>0) printf "%.1f", s/c}' /proc/cpuinfo 2>/dev/null || true)
+  if [ -n "$CPU_FREQ_MHZ" ]; then
+    echo "CPU_FREQ_MHZ=$CPU_FREQ_MHZ"
+  elif [ -r /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq ]; then
+    echo "CPU_FREQ_KHZ_LIST=$(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null || true)"
+  fi
+fi
 
 echo "===CPU==="
 head -n1 /proc/stat 2>/dev/null || true
@@ -387,6 +406,22 @@ def _parse_probe_output(
         if dt > 0:
             cpu_pct = round(max(0.0, min(100.0, ((dt - di) / dt) * 100.0)), 1)
 
+    # CPU FREQ (MHz)
+    cpu_freq_mhz: float | None = None
+    freq_khz_raw = meta.get("CPU_FREQ_KHZ_LIST", "").split()
+    freq_vals = [int(tok) / 1000.0 for tok in freq_khz_raw if tok.isdigit()]
+    if freq_vals:
+        cpu_freq_mhz = round(sum(freq_vals) / len(freq_vals), 1)
+    else:
+        raw_mhz = meta.get("CPU_FREQ_MHZ", "").strip()
+        if raw_mhz:
+            try:
+                parsed_mhz = float(raw_mhz)
+                if parsed_mhz > 0:
+                    cpu_freq_mhz = round(parsed_mhz, 1)
+            except ValueError:
+                cpu_freq_mhz = None
+
     # MEM
     mem_vals: dict[str, int] = {}
     for line in sections.get("MEM", []):
@@ -397,7 +432,9 @@ def _parse_probe_output(
         if tok and tok[0].isdigit():
             mem_vals[k.strip()] = int(tok[0]) * 1024
     mem_total = mem_vals.get("MemTotal", 0)
-    mem_avail = mem_vals.get("MemAvailable", mem_vals.get("MemFree", 0))
+    mem_free = mem_vals.get("MemFree", mem_vals.get("MemAvailable", 0))
+    mem_avail = mem_vals.get("MemAvailable", mem_free)
+    mem_cached = mem_vals.get("Cached", 0) + mem_vals.get("Buffers", 0)
     mem_used = max(0, mem_total - mem_avail)
     swap_total = mem_vals.get("SwapTotal", 0)
     swap_free = mem_vals.get("SwapFree", 0)
@@ -616,10 +653,13 @@ def _parse_probe_output(
         "cpuPercent": cpu_pct,
         "cpuCores": cores,
         "cpuModel": meta.get("CPU_MODEL") or None,
+        "cpuFreqMhz": cpu_freq_mhz,
         "memory": {
             "totalBytes": mem_total,
             "usedBytes": mem_used,
             "availableBytes": mem_avail,
+            "freeBytes": mem_free,
+            "cachedBytes": mem_cached,
             "swapTotalBytes": swap_total,
             "swapUsedBytes": swap_used,
             "usagePercent": round((mem_used / mem_total) * 100.0, 1) if mem_total > 0 else 0.0,

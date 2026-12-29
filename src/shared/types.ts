@@ -94,6 +94,7 @@ export interface CpuSnapshot {
   cores: number[];
   model: string;
   coreCount: number;
+  freqMhz?: number | null;
   loadAvg1m: number;
   loadAvg5m: number;
   loadAvg15m: number;
@@ -103,6 +104,7 @@ export interface MemorySnapshot {
   totalBytes: number;
   usedBytes: number;
   availableBytes: number;
+  freeBytes?: number;
   cachedBytes: number;
   swapTotalBytes: number;
   swapUsedBytes: number;
@@ -286,10 +288,13 @@ export interface RemoteHostMetrics {
   cpuPercent: number;
   cpuCores: number;
   cpuModel?: string | null;
+  cpuFreqMhz?: number | null;
   memory: {
     totalBytes: number;
     usedBytes: number;
     availableBytes: number;
+    freeBytes?: number;
+    cachedBytes?: number;
     swapTotalBytes: number;
     swapUsedBytes: number;
     usagePercent: number;
