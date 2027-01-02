@@ -1,22 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  Activity,
-  Bell,
-  Code2,
-  FolderOpen,
-  Lock,
-  LogOut,
-  Menu,
-  Monitor,
-  MoreHorizontal,
-  ScrollText,
-  Server,
-  Settings,
-  Shield,
-  ShieldCheck,
-  X,
-  Zap,
-} from 'lucide-react';
+import { AppUpdateBanner } from './components/AppUpdateBanner.tsx';
+import { useI18n } from './i18n/I18nContext.tsx';
+import { DefaultLayout } from './layout/DefaultLayout.tsx';
+import type { TabId } from './routes.ts';
+import { apiFetch } from './services/api.ts';
 import type {
   AuthSessionUser,
   BatterySummary,
@@ -28,64 +15,16 @@ import type {
   SystemCapabilities,
   TelemetrySnapshot,
   UserFilePrefs,
-} from './shared/types.ts';
-import { apiFetch } from './lib/api.ts';
-import { DEFAULT_FILE_PREFS } from './lib/fileSort.ts';
-import { useI18n } from './i18n/I18nContext.tsx';
-import { AuthGate } from './components/AuthGate.tsx';
-import { OverviewView } from './components/OverviewView.tsx';
-import { ServicesView } from './components/ServicesView.tsx';
-import { FastApiView } from './components/FastApiView.tsx';
-import { FilesView } from './components/FilesView.tsx';
-import { VaultsView } from './components/VaultsView.tsx';
-import { PowerView } from './components/PowerView.tsx';
-import { OpenVpnView } from './components/OpenVpnView.tsx';
-import { HostsView } from './components/HostsView.tsx';
-import { TelegramView } from './components/TelegramView.tsx';
-import { EventsView } from './components/EventsView.tsx';
-import { AccessView } from './components/AccessView.tsx';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton.tsx';
-import { AppUpdateBanner } from './components/AppUpdateBanner.tsx';
-import { UserSettingsModal } from './components/UserSettingsModal.tsx';
-
-type TabId =
-  | 'overview'
-  | 'services'
-  | 'fastapi'
-  | 'files'
-  | 'vaults'
-  | 'power'
-  | 'openvpn'
-  | 'hosts'
-  | 'telegram'
-  | 'events'
-  | 'access';
-
-const NAV_ITEMS: {
-  id: TabId;
-  icon: typeof Activity;
-  requiredPerm: Permission;
-}[] = [
-  { id: 'overview', icon: Activity, requiredPerm: 'metrics:read' },
-  { id: 'services', icon: Server, requiredPerm: 'metrics:read' },
-  { id: 'fastapi', icon: Code2, requiredPerm: 'metrics:read' },
-  { id: 'files', icon: FolderOpen, requiredPerm: 'files:read' },
-  { id: 'vaults', icon: Lock, requiredPerm: 'metrics:read' },
-  { id: 'power', icon: Zap, requiredPerm: 'metrics:read' },
-  { id: 'openvpn', icon: Shield, requiredPerm: 'metrics:read' },
-  { id: 'hosts', icon: Monitor, requiredPerm: 'metrics:read' },
-  { id: 'telegram', icon: Bell, requiredPerm: 'metrics:read' },
-  { id: 'events', icon: ScrollText, requiredPerm: 'events:read' },
-  { id: 'access', icon: ShieldCheck, requiredPerm: 'users:manage' },
-];
+} from './types/index.ts';
+import { DEFAULT_FILE_PREFS } from './utils/fileSort.ts';
+import { AuthGate } from './views/auth/AuthGate.tsx';
 
 export default function App() {
-  const { dict, setLang, fmt } = useI18n();
+  const { dict, setLang } = useI18n();
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<AuthSessionUser | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>('overview');
   const [fileInitialPath, setFileInitialPath] = useState('');
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
@@ -316,6 +255,13 @@ export default function App() {
     setEvents([]);
   }
 
+  function handleSelectTab(tab: TabId) {
+    if (tab === 'files' && activeTab !== 'files') {
+      setFileInitialPath('');
+    }
+    setActiveTab(tab);
+  }
+
   function handleOpenVaultInFiles(relPath: string) {
     setFileInitialPath(relPath);
     setActiveTab('files');
@@ -362,325 +308,39 @@ export default function App() {
     );
   }
 
-  const visibleNav = NAV_ITEMS.filter((item) => hasPerm(item.requiredPerm));
-  const currentTabLabel = dict.nav[activeTab] || dict.nav.overview;
-
-  const primaryMobileNav = visibleNav.filter((item) =>
-    ['overview', 'services', 'fastapi', 'files'].includes(item.id)
-  );
-
-  const authSourceLabel =
-    user.authSource === 'pam' ? 'PAM' : user.authSource === 'env' ? 'ENV' : 'Local';
-
   return (
-    <div className="min-h-dvh bg-[#0A0D12] text-[#E6ECF5] flex overflow-x-clip">
-      {/* Mobile Sidebar Backdrop */}
-      {mobileMenuOpen && (
-        <div
-          className="fixed inset-0 z-30 bg-black/60 lg:hidden"
-          onClick={() => setMobileMenuOpen(false)}
-        />
-      )}
-
-      {/* Sidebar */}
-      <aside
-        className={`fixed lg:sticky top-0 left-0 z-40 h-dvh w-[248px] max-w-[82vw] shrink-0 bg-[#0D1117] border-r border-slate-800/80 flex flex-col transition-transform duration-200 lg:translate-x-0 pb-[env(safe-area-inset-bottom)] ${
-          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
-        }`}
-      >
-        <div className="h-16 px-6 flex items-center justify-between border-b border-slate-800/70">
-          <div className="flex items-center gap-2.5">
-            <div className="h-7 w-7 rounded-md bg-[#14B8A6]/15 border border-[#14B8A6]/30 flex items-center justify-center text-[#14B8A6]">
-              <Server className="w-3.5 h-3.5" />
-            </div>
-            <span className="font-display font-semibold tracking-tight text-white text-lg">
-              {dict.common.appName}
-            </span>
-          </div>
-          <button
-            className="lg:hidden p-1 text-[#8A96A8] hover:text-white"
-            onClick={() => setMobileMenuOpen(false)}
-            aria-label={dict.common.closeMenu}
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        <nav className="flex-1 px-3 py-5 space-y-1 overflow-y-auto">
-          {visibleNav.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                onClick={() => {
-                  if (item.id === 'files' && activeTab !== 'files') {
-                    setFileInitialPath('');
-                  }
-                  setActiveTab(item.id);
-                  setMobileMenuOpen(false);
-                }}
-                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
-                  active
-                    ? 'bg-[#14B8A6]/12 text-[#5EEAD4]'
-                    : 'text-[#94A3B8] hover:text-white hover:bg-slate-800/45'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{dict.nav[item.id]}</span>
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="p-4 border-t border-slate-800/70 space-y-2.5">
-          <button
-            type="button"
-            onClick={() => {
-              setMobileMenuOpen(false);
-              setSettingsOpen(true);
-            }}
-            className="w-full px-2.5 py-2 rounded-lg text-left hover:bg-slate-800/50 transition-colors flex items-center justify-between gap-2"
-            aria-label={dict.settings.openSettings}
-          >
-            <div className="min-w-0">
-              <div className="text-xs font-medium text-white truncate font-mono">
-                {user.username}
-              </div>
-              <div className="text-[11px] text-[#8A96A8] truncate mt-0.5">
-                {user.roleName} · {authSourceLabel}
-              </div>
-            </div>
-            <Settings className="w-3.5 h-3.5 text-[#7C8BA1] shrink-0" />
-          </button>
-          <PWAInstallButton />
-          <button
-            onClick={handleLogout}
-            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-[#94A3B8] hover:text-white hover:bg-slate-800/60 transition-colors whitespace-nowrap"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            {dict.common.logout}
-          </button>
-        </div>
-      </aside>
-
-      {/* Main Column */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-20 min-h-16 pt-[env(safe-area-inset-top)] px-4 sm:px-5 lg:px-8 bg-[#0A0D12]/92 backdrop-blur border-b border-slate-800/80 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <button
-              className="lg:hidden p-2 -ml-1 rounded-lg text-[#94A3B8] hover:text-white hover:bg-slate-800/60"
-              onClick={() => setMobileMenuOpen(true)}
-              aria-label={dict.common.openMenu}
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-            <div className="flex items-center gap-2 text-sm truncate">
-              <span className="text-[#7C8BA1] hidden sm:inline">{dict.common.server}</span>
-              <span className="text-slate-600 hidden sm:inline" aria-hidden="true">/</span>
-              <span className="font-semibold text-white whitespace-nowrap">{currentTabLabel}</span>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 sm:gap-3.5 text-xs shrink-0">
-            <PWAInstallButton compact />
-            {telemetry?.battery.detected && telemetry.battery.percent !== null && (
-              <span className="hidden sm:inline font-mono tabular-nums text-[#CBD5E1] whitespace-nowrap">
-                {fmt(dict.common.batteryShort, { percent: telemetry.battery.percent.toFixed(0) })}
-                {telemetry.battery.state === 'discharging' ? dict.common.dischargingAbbr : ''}
-              </span>
-            )}
-            <span className="inline-flex items-center gap-1.5 text-[#94A3B8] whitespace-nowrap">
-              <span
-                className={`inline-block w-2 h-2 rounded-full ${
-                  wsState === 'connected' ? 'bg-[#14B8A6]' : 'bg-[#F59E0B]'
-                }`}
-                aria-hidden="true"
-              />
-              <span className="hidden sm:inline">
-                {wsState === 'connected' ? dict.common.live : dict.common.reconnecting}
-              </span>
-            </span>
-            {telemetry && (
-              <span className="hidden md:inline font-mono tabular-nums text-[#7C8BA1] whitespace-nowrap">
-                {telemetry.host.hostname}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              title={dict.settings.openSettings}
-              aria-label={dict.settings.openSettings}
-              className="p-2 rounded-lg text-[#94A3B8] hover:text-white hover:bg-slate-800/60 transition-colors"
-            >
-              <Settings className="w-4 h-4" />
-            </button>
-          </div>
-        </header>
-
-        <main className="flex-1 p-4 sm:p-5 lg:p-8 pb-24 lg:pb-8 max-w-[1440px] w-full mx-auto">
-          {activeTab === 'overview' && (
-            <OverviewView
-              telemetry={telemetry}
-              batterySummary={batterySummary}
-              services={services}
-              fastapiApps={fastapiApps}
-              events={events}
-              onNavigate={setActiveTab}
-            />
-          )}
-          {activeTab === 'services' && (
-            <ServicesView
-              token={token}
-              services={services}
-              systemctlAvailable={Boolean(capabilities?.systemctlAvailable)}
-              canControl={hasPerm('services:control')}
-              onRefresh={() => void refreshServices()}
-              onNotify={notify}
-            />
-          )}
-          {activeTab === 'fastapi' && (
-            <FastApiView
-              token={token}
-              apps={fastapiApps}
-              capabilities={capabilities}
-              canManage={hasPerm('fastapi:manage')}
-              onRefresh={() => void refreshFastApi()}
-              onNotify={notify}
-            />
-          )}
-          {activeTab === 'files' && hasPerm('files:read') && (
-            <FilesView
-              token={token}
-              initialPath={fileInitialPath}
-              canManage={hasPerm('files:manage')}
-              canManageVaults={hasPerm('vault:manage')}
-              filePrefs={filePrefs}
-              onUpdateFilePrefs={handleUpdateFilePrefs}
-              onNotify={notify}
-            />
-          )}
-          {activeTab === 'vaults' && (
-            <VaultsView
-              token={token}
-              canManage={hasPerm('vault:manage')}
-              canManageFiles={hasPerm('files:manage')}
-              filePrefs={filePrefs}
-              onUpdateFilePrefs={handleUpdateFilePrefs}
-              onOpenInFiles={handleOpenVaultInFiles}
-              onNotify={notify}
-            />
-          )}
-          {activeTab === 'power' && (
-            <PowerView
-              token={token}
-              canManage={hasPerm('power:manage')}
-              onNotify={notify}
-            />
-          )}
-          {activeTab === 'openvpn' && (
-            <OpenVpnView
-              token={token}
-              canManage={hasPerm('openvpn:manage')}
-              onNotify={notify}
-            />
-          )}
-          {activeTab === 'hosts' && (
-            <HostsView
-              token={token}
-              canManage={hasPerm('hosts:manage')}
-              serverTelemetry={telemetry}
-              liveHosts={remoteHosts}
-              onHostsChanged={setRemoteHosts}
-              onNotify={notify}
-            />
-          )}
-          {activeTab === 'telegram' && (
-            <TelegramView
-              token={token}
-              canManage={hasPerm('telegram:manage')}
-              onNotify={notify}
-            />
-          )}
-          {activeTab === 'events' && <EventsView events={events} />}
-          {activeTab === 'access' && hasPerm('users:manage') && (
-            <AccessView
-              token={token}
-              currentUsername={user.username}
-              onCurrentUserLanguageChanged={(nextLang) => {
-                setLang(nextLang);
-                setUser((prev) => (prev ? { ...prev, language: nextLang } : prev));
-              }}
-              onNotify={notify}
-            />
-          )}
-        </main>
-      </div>
-
-      {/* Mobile Bottom Navigation */}
-      <nav
-        aria-label={dict.common.mobileNavAria}
-        className="lg:hidden fixed bottom-0 inset-x-0 z-20 bg-[#0D1117]/95 backdrop-blur border-t border-slate-800/80 pb-[env(safe-area-inset-bottom)]"
-      >
-        <div className="flex items-stretch justify-around h-16 px-1">
-          {primaryMobileNav.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                onClick={() => {
-                  if (item.id === 'files' && activeTab !== 'files') {
-                    setFileInitialPath('');
-                  }
-                  setActiveTab(item.id);
-                }}
-                className={`flex-1 flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors min-w-0 ${
-                  active ? 'text-[#5EEAD4]' : 'text-[#8A96A8]'
-                }`}
-              >
-                <Icon className="w-5 h-5 shrink-0" />
-                <span className="truncate max-w-full px-1">{dict.nav[item.id]}</span>
-              </button>
-            );
-          })}
-          <button
-            onClick={() => setMobileMenuOpen(true)}
-            className={`flex-1 flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
-              !primaryMobileNav.some((n) => n.id === activeTab) ? 'text-[#5EEAD4]' : 'text-[#8A96A8]'
-            }`}
-          >
-            <MoreHorizontal className="w-5 h-5 shrink-0" />
-            <span>{dict.common.more}</span>
-          </button>
-        </div>
-      </nav>
-
-      <UserSettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        token={token}
-        user={user}
-        onUserUpdated={(updated) => setUser(updated)}
-        onNotify={notify}
-      />
-
-      <OfflineIndicator />
-      <AppUpdateBanner />
-
-      {/* Inline Toast */}
-      {toast && (
-        <div
-          role="status"
-          className={`fixed bottom-20 lg:bottom-5 left-4 right-4 sm:left-auto sm:right-5 z-50 sm:max-w-sm px-4 py-3 rounded-xl text-xs font-medium border shadow-xl transition-opacity ${
-            toast.tone === 'error'
-              ? 'bg-[#1F1215] border-[#EF4444]/40 text-[#FCA5A5]'
-              : 'bg-[#101C1B] border-[#14B8A6]/40 text-[#CCFBF1]'
-          }`}
-        >
-          {toast.message}
-        </div>
-      )}
-    </div>
+    <DefaultLayout
+      token={token}
+      user={user}
+      activeTab={activeTab}
+      telemetry={telemetry}
+      batterySummary={batterySummary}
+      services={services}
+      fastapiApps={fastapiApps}
+      events={events}
+      remoteHosts={remoteHosts}
+      capabilities={capabilities}
+      wsState={wsState}
+      fileInitialPath={fileInitialPath}
+      filePrefs={filePrefs}
+      settingsOpen={settingsOpen}
+      toast={toast}
+      hasPerm={hasPerm}
+      onSelectTab={handleSelectTab}
+      onOpenSettings={() => setSettingsOpen(true)}
+      onCloseSettings={() => setSettingsOpen(false)}
+      onUserUpdated={setUser}
+      onLogout={handleLogout}
+      onRefreshServices={() => void refreshServices()}
+      onRefreshFastApi={() => void refreshFastApi()}
+      onHostsChanged={setRemoteHosts}
+      onOpenVaultInFiles={handleOpenVaultInFiles}
+      onUpdateFilePrefs={handleUpdateFilePrefs}
+      onCurrentUserLanguageChanged={(nextLang) => {
+        setLang(nextLang);
+        setUser((prev) => (prev ? { ...prev, language: nextLang } : prev));
+      }}
+      onNotify={notify}
+    />
   );
 }

@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Bell, Send, Users } from 'lucide-react';
-import type { TelegramAuthorizedUserView, TelegramConfigView } from '../shared/types.ts';
-import { apiFetch } from '../lib/api.ts';
-import { formatDateTime } from '../lib/format.ts';
-import { useI18n } from '../i18n/I18nContext.tsx';
+import type { TelegramAuthorizedUserView, TelegramConfigView } from '../../types/index.ts';
+import { apiFetch } from '../../services/api.ts';
+import { formatDateTime } from '../../utils/format.ts';
+import { useI18n } from '../../i18n/I18nContext.tsx';
 
 interface TelegramViewProps {
   token: string;
@@ -197,7 +197,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
   }
 
   if (!config) {
-    return <div className="surface-card rounded-xl h-80 animate-pulse" />;
+    return <div className="surface-card rounded-2xl h-80 animate-pulse" />;
   }
 
   return (
@@ -223,7 +223,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
 
       <form onSubmit={handleSave} className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         {/* Credentials & Enabled Users Card */}
-        <div className="surface-card rounded-xl p-6 space-y-5">
+        <div className="surface-card rounded-2xl p-6 space-y-5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Bell className="w-4 h-4 text-[#14B8A6]" />
@@ -241,7 +241,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
             </label>
           </div>
 
-          <div className="text-xs text-[#8A96A8] pb-3 border-b border-slate-800/80 flex flex-wrap gap-x-3 gap-y-1">
+          <div className="text-xs text-[#8A96A8] pb-3 border-b border-white/[0.08] flex flex-wrap gap-x-3 gap-y-1">
             <span>
               Token:{' '}
               <span className="font-mono text-white">
@@ -284,7 +284,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
           </div>
 
           {/* Authorized panel users */}
-          <div className="space-y-2.5 pt-2 border-t border-slate-800/80">
+          <div className="space-y-2.5 pt-2 border-t border-white/[0.08]">
             <div className="flex items-center gap-2">
               <Users className="w-3.5 h-3.5 text-[#14B8A6]" />
               <h4 className="text-xs font-semibold text-white">
@@ -296,7 +296,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
             </p>
 
             {config.authorizedUsers.length === 0 ? (
-              <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 px-3.5 py-3 text-xs text-[#7C8BA1]">
+              <div className="glass-subtle rounded-xl px-3.5 py-3 text-xs text-[#7C8BA1]">
                 {dict.telegram.authorizedUsersEmpty}
               </div>
             ) : (
@@ -355,7 +355,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
             </p>
           </div>
 
-          <div className="pt-3 border-t border-slate-800/80 text-xs text-[#8A96A8] space-y-1">
+          <div className="pt-3 border-t border-white/[0.08] text-xs text-[#8A96A8] space-y-1">
             <div>
               {dict.telegram.lastSent}{' '}
               <span className="font-mono text-[#CBD5E1]">
@@ -378,7 +378,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
         </div>
 
         {/* Threshold Rules */}
-        <div className="surface-card rounded-xl p-6 space-y-5">
+        <div className="surface-card rounded-2xl p-6 space-y-5">
           <h3 className="text-sm font-semibold text-white">{dict.telegram.thresholdsTitle}</h3>
 
           <div className="space-y-4">
@@ -509,7 +509,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
             </div>
           </div>
 
-          <div className="pt-3 border-t border-slate-800/80 space-y-2.5 text-xs text-[#CBD5E1]">
+          <div className="pt-3 border-t border-white/[0.08] space-y-2.5 text-xs text-[#CBD5E1]">
             <label className="flex items-center gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
@@ -611,7 +611,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
       </form>
 
       {/* Interactive Bot Commands Reference */}
-      <section className="surface-card rounded-xl p-6 space-y-3">
+      <section className="surface-card rounded-2xl p-6 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold text-white">{dict.telegram.commandsTitle}</h3>
           <span className="text-xs text-[#8A96A8]">{dict.telegram.commandsHint}</span>
@@ -632,7 +632,7 @@ export function TelegramView({ token, canManage, onNotify }: TelegramViewProps) 
           ].map(([cmd, desc]) => (
             <div
               key={cmd}
-              className="px-3 py-2.5 rounded-lg bg-[#0D1117] border border-slate-800/70 space-y-0.5"
+              className="px-3 py-2.5 glass-subtle rounded-xl space-y-0.5"
             >
               <div className="font-mono text-[#5EEAD4]">{cmd}</div>
               <div className="text-[#8A96A8]">{desc}</div>

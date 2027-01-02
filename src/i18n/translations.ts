@@ -1,4 +1,4 @@
-import type { AppLanguage } from '../shared/types.ts';
+import type { AppLanguage } from '../types/index.ts';
 
 export const SUPPORTED_LANGUAGES: { code: AppLanguage; label: string; nativeLabel: string }[] = [
   { code: 'es', label: 'Spanish', nativeLabel: 'Español' },
@@ -64,6 +64,24 @@ const es = {
     events: 'Eventos',
     access: 'Accesos',
     settings: 'Parámetros',
+  },
+  navGroups: {
+    principal: 'Principal',
+    operations: 'Operaciones',
+    dataSecurity: 'Datos y seguridad',
+    system: 'Sistema',
+    collapseSidebar: 'Contraer barra lateral',
+    expandSidebar: 'Expandir barra lateral',
+  },
+  chartUi: {
+    grow: 'Agrandar gráfico',
+    shrink: 'Reducir gráfico',
+    expandWidth: 'Expandir ancho completo',
+    restoreWidth: 'Restaurar ancho',
+    fullscreen: 'Pantalla completa',
+    closeFullscreen: 'Salir de pantalla completa',
+    dragHint: 'Arrastra para cambiar la altura',
+    resetHeight: 'Restablecer altura',
   },
   settings: {
     title: 'Parámetros de usuario',
@@ -1151,6 +1169,24 @@ const en: TranslationDict = {
     events: 'Events',
     access: 'Access',
     settings: 'Settings',
+  },
+  navGroups: {
+    principal: 'General',
+    operations: 'Operations',
+    dataSecurity: 'Data & security',
+    system: 'System',
+    collapseSidebar: 'Collapse sidebar',
+    expandSidebar: 'Expand sidebar',
+  },
+  chartUi: {
+    grow: 'Increase chart height',
+    shrink: 'Decrease chart height',
+    expandWidth: 'Expand full width',
+    restoreWidth: 'Restore width',
+    fullscreen: 'Fullscreen',
+    closeFullscreen: 'Exit fullscreen',
+    dragHint: 'Drag to resize height',
+    resetHeight: 'Reset height',
   },
   settings: {
     title: 'User settings',

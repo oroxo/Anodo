@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import { Globe, Send, User, X } from 'lucide-react';
-import type { AppLanguage, AuthSessionUser } from '../shared/types.ts';
+import type { AppLanguage, AuthSessionUser } from '../types/index.ts';
 import { useI18n } from '../i18n/I18nContext.tsx';
 import { SUPPORTED_LANGUAGES } from '../i18n/translations.ts';
-import { apiFetch } from '../lib/api.ts';
+import { apiFetch } from '../services/api.ts';
 
 interface UserSettingsModalProps {
   open: boolean;

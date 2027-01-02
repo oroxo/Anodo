@@ -1,4 +1,4 @@
-import type { FileEntry, FileSortBy, FileSortDir, UserFilePrefs } from '../shared/types.ts';
+import type { FileEntry, FileSortBy, FileSortDir, UserFilePrefs } from '../types/index.ts';
 
 export const DEFAULT_FILE_PREFS: UserFilePrefs = {
   fileSortBy: 'name',

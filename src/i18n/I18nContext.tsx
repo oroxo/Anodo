@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import type { AppLanguage } from '../shared/types.ts';
+import type { AppLanguage } from '../types/index.ts';
 import {
   LOCALE_MAP,
   interpolate,

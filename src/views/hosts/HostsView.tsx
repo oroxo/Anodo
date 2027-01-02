@@ -8,6 +8,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { GLASS_TOOLTIP_STYLE, GrowingChartFrame } from '../../components/charts/GrowingChartFrame.tsx';
 import {
   AlertTriangle,
   ArrowDown,
@@ -34,16 +35,16 @@ import type {
   RemoteHostNotifications,
   RemoteHostsPayload,
   TelemetrySnapshot,
-} from '../shared/types.ts';
-import { ApiError, apiFetch } from '../lib/api.ts';
+} from '../../types/index.ts';
+import { ApiError, apiFetch } from '../../services/api.ts';
 import {
   computeMemoryBreakdown,
   formatBytes,
   formatCpuFreq,
   formatDateTime,
   formatUptime,
-} from '../lib/format.ts';
-import { useI18n } from '../i18n/I18nContext.tsx';
+} from '../../utils/format.ts';
+import { useI18n } from '../../i18n/I18nContext.tsx';
 
 interface HostsViewProps {
   token: string;
@@ -112,6 +113,12 @@ export function HostsView({
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [animateCharts, setAnimateCharts] = useState(true);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setAnimateCharts(false), 900);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -415,7 +422,7 @@ export function HostsView({
       </div>
 
       {!sshAvailable && (
-        <div className="surface-card rounded-xl px-5 py-4 border border-[#F59E0B]/40 flex items-start gap-3 text-xs text-[#FCD34D]">
+        <div className="surface-card rounded-2xl px-5 py-4 border border-[#F59E0B]/40 flex items-start gap-3 text-xs text-[#FCD34D]">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
           <p className="leading-relaxed">
             <strong className="text-white">{dict.hosts.missingBackendTitle}</strong>{' '}
@@ -425,7 +432,7 @@ export function HostsView({
       )}
 
       {/* Server Network Traffic Card */}
-      <section className="surface-card rounded-xl p-6 space-y-5">
+      <section className="surface-card rounded-2xl p-6 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex items-start gap-3">
             <div className="h-9 w-9 rounded-lg bg-[#14B8A6]/12 border border-[#14B8A6]/25 flex items-center justify-center text-[#5EEAD4] shrink-0">
@@ -471,71 +478,88 @@ export function HostsView({
           </div>
         </div>
 
-        <div className="h-[180px] w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={serverNetHistory} margin={{ top: 6, right: 12, left: -12, bottom: 0 }}>
-              <defs>
-                <linearGradient id="hostsServerRx" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#14B8A6" stopOpacity={0.28} />
-                  <stop offset="95%" stopColor="#14B8A6" stopOpacity={0} />
-                </linearGradient>
-                <linearGradient id="hostsServerTx" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.22} />
-                  <stop offset="95%" stopColor="#38BDF8" stopOpacity={0} />
-                </linearGradient>
-              </defs>
-              <CartesianGrid stroke="rgba(148,163,184,0.08)" vertical={false} />
-              <XAxis
-                dataKey="label"
-                stroke="#64748B"
-                tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
-                tickLine={false}
-                axisLine={false}
-                minTickGap={28}
-              />
-              <YAxis
-                stroke="#64748B"
-                tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
-                tickLine={false}
-                axisLine={false}
-                tickFormatter={(v) => formatBytes(Number(v))}
-              />
-              <Tooltip
-                contentStyle={{
-                  backgroundColor: '#141A23',
-                  border: '1px solid rgba(148,163,184,0.18)',
-                  borderRadius: 8,
-                  fontSize: 12,
-                  fontFamily: 'JetBrains Mono',
-                  color: '#E6ECF5',
-                }}
-                formatter={(value: unknown, key: unknown) => [
-                  formatRate(Number(value)),
-                  key === 'rx' ? dict.hosts.rxLegend : dict.hosts.txLegend,
-                ]}
-              />
-              <Area
-                type="monotone"
-                dataKey="rx"
-                stroke="#14B8A6"
-                strokeWidth={2}
-                fill="url(#hostsServerRx)"
-                isAnimationActive={false}
-              />
-              <Area
-                type="monotone"
-                dataKey="tx"
-                stroke="#38BDF8"
-                strokeWidth={1.75}
-                fill="url(#hostsServerTx)"
-                isAnimationActive={false}
-              />
-            </AreaChart>
-          </ResponsiveContainer>
-        </div>
+        <GrowingChartFrame
+          compact
+          title={dict.hosts.serverNetTitle}
+          defaultHeight={195}
+          minHeight={140}
+          maxHeight={560}
+          legend={
+            <div className="flex items-center gap-3 text-[11px] text-[#94A3B8]">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-block w-2 h-0.5 bg-[#14B8A6]" />
+                {dict.hosts.rxLegend}
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-block w-2 h-0.5 bg-[#38BDF8]" />
+                {dict.hosts.txLegend}
+              </span>
+            </div>
+          }
+        >
+          {() => (
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={serverNetHistory} margin={{ top: 6, right: 12, left: -12, bottom: 0 }}>
+                <defs>
+                  <linearGradient id="hostsServerRx" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#14B8A6" stopOpacity={0.32} />
+                    <stop offset="95%" stopColor="#14B8A6" stopOpacity={0.01} />
+                  </linearGradient>
+                  <linearGradient id="hostsServerTx" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.26} />
+                    <stop offset="95%" stopColor="#38BDF8" stopOpacity={0.01} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  stroke="#64748B"
+                  tick={{ fill: '#8A96A8', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  tickLine={false}
+                  axisLine={false}
+                  minTickGap={28}
+                />
+                <YAxis
+                  stroke="#64748B"
+                  tick={{ fill: '#8A96A8', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  tickLine={false}
+                  axisLine={false}
+                  tickFormatter={(v) => formatBytes(Number(v))}
+                />
+                <Tooltip
+                  contentStyle={GLASS_TOOLTIP_STYLE}
+                  formatter={(value: unknown, key: unknown) => [
+                    formatRate(Number(value)),
+                    key === 'rx' ? dict.hosts.rxLegend : dict.hosts.txLegend,
+                  ]}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="rx"
+                  stroke="#14B8A6"
+                  strokeWidth={2}
+                  fill="url(#hostsServerRx)"
+                  isAnimationActive={animateCharts}
+                  animationDuration={650}
+                  animationEasing="ease-out"
+                />
+                <Area
+                  type="monotone"
+                  dataKey="tx"
+                  stroke="#38BDF8"
+                  strokeWidth={1.75}
+                  fill="url(#hostsServerTx)"
+                  isAnimationActive={animateCharts}
+                  animationDuration={720}
+                  animationEasing="ease-out"
+                />
+              </AreaChart>
+            </ResponsiveContainer>
+          )}
+        </GrowingChartFrame>
 
         {serverNet && serverNet.interfaces.length > 0 && (
-          <div className="overflow-x-auto border-t border-slate-800/70 pt-3">
+          <div className="overflow-x-auto border-t border-white/[0.08] pt-3">
             <table className="w-full text-xs">
               <thead>
                 <tr className="text-left text-[#7C8BA1]">
@@ -546,7 +570,7 @@ export function HostsView({
                   <th className="py-1.5 pl-3 font-medium">{dict.hosts.totalTx}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/50 font-mono tabular-nums">
+              <tbody className="divide-y divide-white/[0.06] font-mono tabular-nums">
                 {serverNet.interfaces.map((iface) => (
                   <tr key={iface.name} className="text-[#CBD5E1]">
                     <td className="py-1.5 pr-4 text-white">{iface.name}</td>
@@ -564,7 +588,7 @@ export function HostsView({
 
       {/* Add host form */}
       {showAdd && canManage && (
-        <form onSubmit={handleAddHost} className="surface-card rounded-xl p-6 space-y-4">
+        <form onSubmit={handleAddHost} className="surface-card rounded-2xl p-6 space-y-4">
           <div>
             <h3 className="text-sm font-semibold text-white">{dict.hosts.addTitle}</h3>
             <p className="text-xs text-[#8A96A8] mt-1 leading-relaxed">{dict.hosts.addHint}</p>
@@ -670,11 +694,11 @@ export function HostsView({
       {/* Remote Hosts List */}
       {loading ? (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 animate-pulse">
-          <div className="surface-card rounded-xl h-56" />
-          <div className="surface-card rounded-xl h-56" />
+          <div className="surface-card rounded-2xl h-56" />
+          <div className="surface-card rounded-2xl h-56" />
         </div>
       ) : hosts.length === 0 ? (
-        <div className="surface-card rounded-xl p-10 text-center space-y-2.5">
+        <div className="surface-card rounded-2xl p-10 text-center space-y-2.5">
           <Monitor className="w-7 h-7 text-[#64748B] mx-auto" />
           <h3 className="text-base font-medium text-white">{dict.hosts.emptyTitle}</h3>
           <p className="text-xs text-[#8A96A8] max-w-lg mx-auto leading-relaxed">
@@ -726,7 +750,7 @@ export function HostsView({
             const statusDot = h.online ? 'bg-[#14B8A6]' : 'bg-[#F59E0B]';
 
             return (
-              <div key={h.id} className="surface-card rounded-xl p-5 flex flex-col gap-4">
+              <div key={h.id} className="surface-card rounded-2xl p-5 flex flex-col gap-4">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
@@ -784,7 +808,7 @@ export function HostsView({
                   <>
                     <div className="flex flex-col gap-2.5 text-xs">
                       {/* CPU */}
-                      <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 px-3.5 py-3 flex flex-col gap-2">
+                      <div className="glass-subtle rounded-xl px-3.5 py-3 flex flex-col gap-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2 text-[#8A96A8]">
                             <Cpu className="w-3.5 h-3.5 text-[#14B8A6] shrink-0" />
@@ -807,9 +831,9 @@ export function HostsView({
                           <span className="font-mono tabular-nums text-base font-semibold text-white w-16 shrink-0">
                             {m.cpuPercent.toFixed(1)}%
                           </span>
-                          <div className="h-1.5 flex-1 rounded-full bg-[#1B2330] overflow-hidden">
+                          <div className="h-1.5 flex-1 rounded-full bg-white/[0.08] overflow-hidden">
                             <div
-                              className="h-full rounded-full bg-[#14B8A6] transition-[width] duration-300"
+                              className="bar-grow h-full rounded-full bg-gradient-to-r from-[#14B8A6] to-[#5EEAD4] transition-[width] duration-300"
                               style={{ width: `${Math.min(100, m.cpuPercent)}%` }}
                             />
                           </div>
@@ -818,7 +842,7 @@ export function HostsView({
 
                       {/* RAM */}
                       {memBreakdown && (
-                        <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 px-3.5 py-3 flex flex-col gap-2">
+                        <div className="glass-subtle rounded-xl px-3.5 py-3 flex flex-col gap-2">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2 text-[#8A96A8]">
                               <MemoryStick className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
@@ -841,13 +865,13 @@ export function HostsView({
                             <span className="font-mono tabular-nums text-base font-semibold text-white w-16 shrink-0">
                               {memBreakdown.usedPercent.toFixed(1)}%
                             </span>
-                            <div className="h-1.5 flex-1 rounded-full bg-[#1B2330] overflow-hidden flex">
+                            <div className="h-1.5 flex-1 rounded-full bg-white/[0.08] overflow-hidden flex">
                               <div
-                                className="h-full bg-[#38BDF8] transition-[width] duration-300"
+                                className="bar-grow h-full bg-[#38BDF8] transition-[width] duration-300"
                                 style={{ width: `${Math.min(100, memBreakdown.usedPercent)}%` }}
                               />
                               <div
-                                className="h-full bg-[#818CF8] transition-[width] duration-300"
+                                className="bar-grow h-full bg-[#818CF8] transition-[width] duration-300"
                                 style={{
                                   width: `${Math.min(
                                     Math.max(0, 100 - memBreakdown.usedPercent),
@@ -875,7 +899,7 @@ export function HostsView({
                       )}
 
                       {/* Storage */}
-                      <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 px-3.5 py-3 flex flex-col gap-2">
+                      <div className="glass-subtle rounded-xl px-3.5 py-3 flex flex-col gap-2">
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <div className="flex items-center gap-2 text-[#8A96A8]">
                             <HardDrive className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
@@ -919,9 +943,9 @@ export function HostsView({
                           <span className="font-mono tabular-nums text-base font-semibold text-white w-16 shrink-0">
                             {m.primaryDiskPercent.toFixed(1)}%
                           </span>
-                          <div className="h-1.5 flex-1 rounded-full bg-[#1B2330] overflow-hidden">
+                          <div className="h-1.5 flex-1 rounded-full bg-white/[0.08] overflow-hidden">
                             <div
-                              className="h-full rounded-full bg-[#F59E0B] transition-[width] duration-300"
+                              className="bar-grow h-full rounded-full bg-gradient-to-r from-[#F59E0B] to-[#FCD34D] transition-[width] duration-300"
                               style={{ width: `${Math.min(100, m.primaryDiskPercent)}%` }}
                             />
                           </div>
@@ -929,7 +953,7 @@ export function HostsView({
                       </div>
 
                       {/* Temperature */}
-                      <div className="rounded-lg bg-[#0D1117] border border-slate-800/70 px-3.5 py-3 flex flex-col gap-2">
+                      <div className="glass-subtle rounded-xl px-3.5 py-3 flex flex-col gap-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2 text-[#8A96A8]">
                             <Thermometer
@@ -976,7 +1000,7 @@ export function HostsView({
                           >
                             {hasTemp ? `${tempC.toFixed(1)}°C` : '—'}
                           </span>
-                          <div className="h-1.5 flex-1 rounded-full bg-[#1B2330] overflow-hidden">
+                          <div className="h-1.5 flex-1 rounded-full bg-white/[0.08] overflow-hidden">
                             <div
                               className={`h-full rounded-full transition-[width] duration-300 ${
                                 hasTemp ? tempBarBg : 'bg-transparent'
@@ -988,7 +1012,7 @@ export function HostsView({
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#0D1117]/70 border border-slate-800/60 px-3.5 py-2.5 text-xs font-mono tabular-nums">
+                    <div className="flex flex-wrap items-center justify-between gap-3 glass-subtle rounded-xl px-3.5 py-2.5 text-xs font-mono tabular-nums">
                       <div className="flex items-center gap-4">
                         <span className="inline-flex items-center gap-1 text-[#5EEAD4]">
                           <ArrowDown className="w-3.5 h-3.5" />
@@ -1009,12 +1033,14 @@ export function HostsView({
                         (pt) => typeof pt.temperatureCelsius === 'number'
                       );
                       return (
-                        <div className="rounded-lg bg-[#0D1117]/70 border border-slate-800/60 p-3 space-y-2">
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                            <span className="font-medium text-[#CBD5E1]">
-                              {dict.hosts.resourceChartTitle}
-                            </span>
-                            <div className="flex items-center gap-3 text-[#8A96A8]">
+                        <GrowingChartFrame
+                          compact
+                          title={dict.hosts.resourceChartTitle}
+                          defaultHeight={150}
+                          minHeight={110}
+                          maxHeight={460}
+                          legend={
+                            <div className="flex items-center gap-3 text-[11px] text-[#8A96A8]">
                               <span className="inline-flex items-center gap-1">
                                 <span className="inline-block w-2 h-0.5 bg-[#14B8A6]" />
                                 {dict.hosts.cpu}
@@ -1030,8 +1056,9 @@ export function HostsView({
                                 </span>
                               )}
                             </div>
-                          </div>
-                          <div className="h-[130px] w-full">
+                          }
+                        >
+                          {() => (
                             <ResponsiveContainer width="100%" height="100%">
                               <AreaChart
                                 data={h.history}
@@ -1042,11 +1069,11 @@ export function HostsView({
                                   bottom: 0,
                                 }}
                               >
-                                <CartesianGrid stroke="rgba(148,163,184,0.08)" vertical={false} />
+                                <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
                                 <XAxis
                                   dataKey="label"
                                   stroke="#64748B"
-                                  tick={{ fill: '#7C8BA1', fontSize: 10, fontFamily: 'JetBrains Mono' }}
+                                  tick={{ fill: '#8A96A8', fontSize: 10, fontFamily: 'JetBrains Mono' }}
                                   tickLine={false}
                                   axisLine={false}
                                   minTickGap={24}
@@ -1055,7 +1082,7 @@ export function HostsView({
                                   yAxisId="pct"
                                   domain={[0, 100]}
                                   stroke="#64748B"
-                                  tick={{ fill: '#7C8BA1', fontSize: 10, fontFamily: 'JetBrains Mono' }}
+                                  tick={{ fill: '#8A96A8', fontSize: 10, fontFamily: 'JetBrains Mono' }}
                                   tickLine={false}
                                   axisLine={false}
                                   tickFormatter={(v) => `${v}%`}
@@ -1074,14 +1101,7 @@ export function HostsView({
                                   />
                                 )}
                                 <Tooltip
-                                  contentStyle={{
-                                    backgroundColor: '#141A23',
-                                    border: '1px solid rgba(148,163,184,0.18)',
-                                    borderRadius: 8,
-                                    fontSize: 11,
-                                    fontFamily: 'JetBrains Mono',
-                                    color: '#E6ECF5',
-                                  }}
+                                  contentStyle={GLASS_TOOLTIP_STYLE}
                                   formatter={(value: unknown, key: unknown) => {
                                     if (key === 'temperatureCelsius') {
                                       return [`${Number(value).toFixed(1)}°C`, dict.hosts.temp];
@@ -1099,8 +1119,10 @@ export function HostsView({
                                   stroke="#14B8A6"
                                   strokeWidth={1.75}
                                   fill="#14B8A6"
-                                  fillOpacity={0.14}
-                                  isAnimationActive={false}
+                                  fillOpacity={0.18}
+                                  isAnimationActive={animateCharts}
+                                  animationDuration={620}
+                                  animationEasing="ease-out"
                                 />
                                 <Area
                                   yAxisId="pct"
@@ -1109,8 +1131,10 @@ export function HostsView({
                                   stroke="#38BDF8"
                                   strokeWidth={1.5}
                                   fill="#38BDF8"
-                                  fillOpacity={0.1}
-                                  isAnimationActive={false}
+                                  fillOpacity={0.12}
+                                  isAnimationActive={animateCharts}
+                                  animationDuration={700}
+                                  animationEasing="ease-out"
                                 />
                                 {hasTempHistory && (
                                   <Area
@@ -1121,13 +1145,15 @@ export function HostsView({
                                     strokeWidth={1.6}
                                     fill="none"
                                     connectNulls
-                                    isAnimationActive={false}
+                                    isAnimationActive={animateCharts}
+                                    animationDuration={760}
+                                    animationEasing="ease-out"
                                   />
                                 )}
                               </AreaChart>
                             </ResponsiveContainer>
-                          </div>
-                        </div>
+                          )}
+                        </GrowingChartFrame>
                       );
                     })()}
                   </>
@@ -1135,7 +1161,7 @@ export function HostsView({
                   <p className="text-xs text-[#8A96A8] py-3">{dict.hosts.noMetricsYet}</p>
                 )}
 
-                <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-800/70">
+                <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-white/[0.08]">
                   <button
                     type="button"
                     onClick={() => setExpandedId(expanded ? null : h.id)}
@@ -1213,9 +1239,9 @@ export function HostsView({
                 </div>
 
                 {expanded && m && (
-                  <div className="space-y-4 pt-3 border-t border-slate-800/70 text-xs">
+                  <div className="space-y-4 pt-3 border-t border-white/[0.08] text-xs">
                     {/* Hardware Summary */}
-                    <div className="rounded-lg bg-[#0D1117]/80 border border-slate-800/70 p-3.5 space-y-3">
+                    <div className="glass-subtle rounded-xl p-3.5 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-medium text-[#CBD5E1]">{dict.hosts.hardwareTitle}</span>
                         {(m.arch || m.kernel) && (
@@ -1318,36 +1344,34 @@ export function HostsView({
                     </div>
 
                     {h.history.length > 1 && (
-                      <div className="space-y-2">
-                        <div className="font-medium text-[#CBD5E1]">{dict.hosts.historyTitle}</div>
-                        <div className="h-[140px] w-full">
+                      <GrowingChartFrame
+                        compact
+                        title={dict.hosts.historyTitle}
+                        defaultHeight={150}
+                        minHeight={110}
+                        maxHeight={460}
+                      >
+                        {() => (
                           <ResponsiveContainer width="100%" height="100%">
                             <AreaChart data={h.history} margin={{ top: 4, right: 8, left: -20, bottom: 0 }}>
-                              <CartesianGrid stroke="rgba(148,163,184,0.08)" vertical={false} />
+                              <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
                               <XAxis
                                 dataKey="label"
                                 stroke="#64748B"
-                                tick={{ fill: '#7C8BA1', fontSize: 10, fontFamily: 'JetBrains Mono' }}
+                                tick={{ fill: '#8A96A8', fontSize: 10, fontFamily: 'JetBrains Mono' }}
                                 tickLine={false}
                                 axisLine={false}
                                 minTickGap={24}
                               />
                               <YAxis
                                 stroke="#64748B"
-                                tick={{ fill: '#7C8BA1', fontSize: 10, fontFamily: 'JetBrains Mono' }}
+                                tick={{ fill: '#8A96A8', fontSize: 10, fontFamily: 'JetBrains Mono' }}
                                 tickLine={false}
                                 axisLine={false}
                                 tickFormatter={(v) => formatBytes(Number(v))}
                               />
                               <Tooltip
-                                contentStyle={{
-                                  backgroundColor: '#141A23',
-                                  border: '1px solid rgba(148,163,184,0.18)',
-                                  borderRadius: 8,
-                                  fontSize: 11,
-                                  fontFamily: 'JetBrains Mono',
-                                  color: '#E6ECF5',
-                                }}
+                                contentStyle={GLASS_TOOLTIP_STYLE}
                                 formatter={(value: unknown, key: unknown) => [
                                   formatRate(Number(value)),
                                   key === 'netRxBytesPerSec' ? dict.hosts.rxLegend : dict.hosts.txLegend,
@@ -1358,21 +1382,25 @@ export function HostsView({
                                 dataKey="netRxBytesPerSec"
                                 stroke="#14B8A6"
                                 fill="#14B8A6"
-                                fillOpacity={0.14}
-                                isAnimationActive={false}
+                                fillOpacity={0.18}
+                                isAnimationActive={animateCharts}
+                                animationDuration={620}
+                                animationEasing="ease-out"
                               />
                               <Area
                                 type="monotone"
                                 dataKey="netTxBytesPerSec"
                                 stroke="#38BDF8"
                                 fill="#38BDF8"
-                                fillOpacity={0.1}
-                                isAnimationActive={false}
+                                fillOpacity={0.12}
+                                isAnimationActive={animateCharts}
+                                animationDuration={700}
+                                animationEasing="ease-out"
                               />
                             </AreaChart>
                           </ResponsiveContainer>
-                        </div>
-                      </div>
+                        )}
+                      </GrowingChartFrame>
                     )}
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1439,7 +1467,7 @@ export function HostsView({
                                   {formatBytes(d.usedBytes)} / {formatBytes(d.totalBytes)} ({d.usagePercent.toFixed(1)}%)
                                 </span>
                               </div>
-                              <div className="h-1 w-full rounded-full bg-[#1B2330] overflow-hidden">
+                              <div className="h-1 w-full rounded-full bg-white/[0.08] overflow-hidden">
                                 <div
                                   className={`h-full rounded-full ${
                                     d.usagePercent >= 90
@@ -1487,7 +1515,7 @@ export function HostsView({
 
       {/* Ánodo SSH public key reference */}
       {publicKey && (
-        <div className="surface-card rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="surface-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0 space-y-0.5">
             <div className="text-xs font-medium text-[#CBD5E1]">{dict.hosts.keyTitle}</div>
             <div className="text-[11px] font-mono text-[#64748B] truncate max-w-2xl">

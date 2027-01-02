@@ -16,11 +16,11 @@ import type {
   FastApiInstance,
   FastApiLogEntry,
   SystemCapabilities,
-} from '../shared/types.ts';
-import { apiFetch } from '../lib/api.ts';
-import { formatBytes, formatTimeShort } from '../lib/format.ts';
-import { useI18n } from '../i18n/I18nContext.tsx';
-import type { TranslationDict } from '../i18n/translations.ts';
+} from '../../types/index.ts';
+import { apiFetch } from '../../services/api.ts';
+import { formatBytes, formatTimeShort } from '../../utils/format.ts';
+import { useI18n } from '../../i18n/I18nContext.tsx';
+import type { TranslationDict } from '../../i18n/translations.ts';
 
 interface FastApiViewProps {
   token: string;
@@ -260,7 +260,7 @@ export function FastApiView({
       </div>
 
       {/* Host Python summary */}
-      <div className="surface-card rounded-xl px-5 py-3.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#8A96A8]">
+      <div className="surface-card rounded-2xl px-5 py-3.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#8A96A8]">
         <span>
           {dict.fastapi.pythonInterpreter}{' '}
           <strong className="text-white font-mono">
@@ -289,7 +289,7 @@ export function FastApiView({
 
       {/* Create / Edit form */}
       {showForm && canManage && (
-        <form onSubmit={handleSubmit} className="surface-card rounded-xl p-6 space-y-5">
+        <form onSubmit={handleSubmit} className="surface-card rounded-2xl p-6 space-y-5">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-white">
               {editingId ? dict.fastapi.editTitle : dict.fastapi.createTitle}
@@ -414,7 +414,7 @@ export function FastApiView({
           </div>
 
           {/* Environment variables */}
-          <div className="pt-3 border-t border-slate-800/80 space-y-3">
+          <div className="pt-3 border-t border-white/[0.08] space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-xs font-medium text-[#C7D2E0]">{dict.fastapi.envVars}</span>
               <button
@@ -497,7 +497,7 @@ export function FastApiView({
 
       {/* Apps list */}
       {apps.length === 0 ? (
-        <div className="surface-card rounded-xl p-10 text-center space-y-3">
+        <div className="surface-card rounded-2xl p-10 text-center space-y-3">
           <h3 className="text-base font-medium text-white">{dict.fastapi.emptyTitle}</h3>
           <p className="text-xs text-[#8A96A8] max-w-md mx-auto leading-relaxed">
             {dict.fastapi.emptyDesc}
@@ -518,7 +518,7 @@ export function FastApiView({
             const st = stateLabel(app.state, dict);
             const busy = busyKey?.startsWith(`${app.id}:`);
             return (
-              <div key={app.id} className="surface-card rounded-xl p-5 flex flex-col gap-4">
+              <div key={app.id} className="surface-card rounded-2xl p-5 flex flex-col gap-4">
                 <div className="flex items-start justify-between gap-4">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
@@ -558,7 +558,7 @@ export function FastApiView({
                 </div>
 
                 {/* Venv & runtime metadata */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-800/70 text-xs">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-white/[0.08] text-xs">
                   <div>
                     <div className="text-[#7C8BA1]">{dict.fastapi.venvEnv}</div>
                     <div className="font-mono text-white mt-0.5">{app.venvName}</div>
@@ -663,8 +663,8 @@ export function FastApiView({
 
       {/* Console Log Drawer */}
       {selectedLogApp && (
-        <div className="surface-card rounded-xl overflow-hidden">
-          <div className="px-5 py-3 border-b border-slate-800/80 flex items-center justify-between bg-[#0D1117]/80">
+        <div className="surface-card rounded-2xl overflow-hidden">
+          <div className="px-5 py-3 border-b border-white/[0.08] flex items-center justify-between bg-[#0D1117]/80">
             <div className="flex items-center gap-2 text-xs">
               <Terminal className="w-3.5 h-3.5 text-[#14B8A6]" />
               <span className="font-semibold text-white">{selectedLogApp.name}</span>

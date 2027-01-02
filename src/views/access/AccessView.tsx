@@ -6,11 +6,11 @@ import type {
   OsUser,
   Permission,
   RoleDefinition,
-} from '../shared/types.ts';
-import { apiFetch } from '../lib/api.ts';
-import { formatDateTime } from '../lib/format.ts';
-import { useI18n } from '../i18n/I18nContext.tsx';
-import { SUPPORTED_LANGUAGES } from '../i18n/translations.ts';
+} from '../../types/index.ts';
+import { apiFetch } from '../../services/api.ts';
+import { formatDateTime } from '../../utils/format.ts';
+import { useI18n } from '../../i18n/I18nContext.tsx';
+import { SUPPORTED_LANGUAGES } from '../../i18n/translations.ts';
 
 interface AccessViewProps {
   token: string;
@@ -263,7 +263,7 @@ export function AccessView({
   }
 
   if (loading) {
-    return <div className="surface-card rounded-xl h-80 animate-pulse" />;
+    return <div className="surface-card rounded-2xl h-80 animate-pulse" />;
   }
 
   const unassignedOsUsers = osUsers.filter(
@@ -293,7 +293,7 @@ export function AccessView({
         </div>
 
         {showUserForm && (
-          <form onSubmit={handleCreateUser} className="surface-card rounded-xl p-6 space-y-4">
+          <form onSubmit={handleCreateUser} className="surface-card rounded-2xl p-6 space-y-4">
             <h3 className="text-sm font-semibold text-white">{dict.access.authorizeTitle}</h3>
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-6 gap-4">
               <div>
@@ -404,11 +404,11 @@ export function AccessView({
           </form>
         )}
 
-        <div className="surface-card rounded-xl overflow-hidden">
+        <div className="surface-card rounded-2xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
-                <tr className="border-b border-slate-800/80 text-xs text-[#8A96A8] bg-[#0D1117]/60">
+                <tr className="border-b border-white/[0.08] text-xs text-[#8A96A8] bg-[#0D1117]/60">
                   <th className="text-left font-medium px-5 py-3">{dict.access.colOsUser}</th>
                   <th className="text-left font-medium px-4 py-3">{dict.access.colRole}</th>
                   <th className="text-left font-medium px-4 py-3">{dict.access.colLanguage}</th>
@@ -418,7 +418,7 @@ export function AccessView({
                   <th className="text-right font-medium px-5 py-3">{dict.access.colActions}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/50">
+              <tbody className="divide-y divide-white/[0.06]">
                 {admins.map((admin) => {
                   const isSelf = admin.username === currentUsername;
                   return (
@@ -530,7 +530,7 @@ export function AccessView({
         </div>
 
         {showRoleForm && (
-          <form onSubmit={handleCreateRole} className="surface-card rounded-xl p-6 space-y-4">
+          <form onSubmit={handleCreateRole} className="surface-card rounded-2xl p-6 space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs text-[#8A96A8] mb-1.5">
@@ -583,11 +583,11 @@ export function AccessView({
           </form>
         )}
 
-        <div className="surface-card rounded-xl overflow-hidden">
+        <div className="surface-card rounded-2xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
-                <tr className="border-b border-slate-800/80 text-[#8A96A8] bg-[#0D1117]/60">
+                <tr className="border-b border-white/[0.08] text-[#8A96A8] bg-[#0D1117]/60">
                   <th className="text-left font-medium px-5 py-3">{dict.access.colRoleName}</th>
                   {PERMISSION_IDS.map((permId) => (
                     <th key={permId} className="text-center font-medium px-3 py-3 whitespace-nowrap">
@@ -597,7 +597,7 @@ export function AccessView({
                   <th className="text-right font-medium px-5 py-3">{dict.access.colAction}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/50">
+              <tbody className="divide-y divide-white/[0.06]">
                 {roles.map((role) => (
                   <tr key={role.id} className="hover:bg-[#141A23]/70 transition-colors">
                     <td className="px-5 py-3.5">

@@ -27,11 +27,11 @@ import type {
   VaultBackupProgress,
   VaultEngine,
   VaultMountBlocker,
-} from '../shared/types.ts';
-import { ApiError, apiFetch } from '../lib/api.ts';
-import { formatBytes, formatDateTime } from '../lib/format.ts';
-import { useI18n } from '../i18n/I18nContext.tsx';
-import { FolderPickerModal } from './FolderPickerModal.tsx';
+} from '../../types/index.ts';
+import { ApiError, apiFetch } from '../../services/api.ts';
+import { formatBytes, formatDateTime } from '../../utils/format.ts';
+import { useI18n } from '../../i18n/I18nContext.tsx';
+import { FolderPickerModal } from '../../components/FolderPickerModal.tsx';
 
 type VaultCreateMode = 'create' | 'existing';
 type UnlockMethod = 'password' | 'keyfile' | 'reset';
@@ -910,7 +910,7 @@ export function VaultsView({
       </div>
 
       {/* Host capabilities summary */}
-      <div className="surface-card rounded-xl px-5 py-3.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#8A96A8]">
+      <div className="surface-card rounded-2xl px-5 py-3.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#8A96A8]">
         <span>
           gocryptfs:{' '}
           <strong className={gocryptfsAvailable ? 'text-[#5EEAD4]' : 'text-[#94A3B8]'}>
@@ -938,7 +938,7 @@ export function VaultsView({
       </div>
 
       {!encfsAvailable && !gocryptfsAvailable && (
-        <div className="surface-card rounded-xl px-5 py-3.5 text-xs text-[#94A3B8] leading-relaxed">
+        <div className="surface-card rounded-2xl px-5 py-3.5 text-xs text-[#94A3B8] leading-relaxed">
           <span className="text-[#FBBF24] font-medium">{dict.vaults.missingDepTitle}</span>{' '}
           {dict.vaults.missingDepBody1}{' '}
           <span className="font-mono text-white">gocryptfs / encfs</span>.{' '}
@@ -953,7 +953,7 @@ export function VaultsView({
 
       {/* One-time Key File download banner */}
       {generatedKeyfile && (
-        <div className="surface-card rounded-xl p-6 border border-[#14B8A6]/50 bg-[#071A19]/70 space-y-4">
+        <div className="surface-card rounded-2xl p-6 border border-[#14B8A6]/50 bg-[#071A19]/70 space-y-4">
           <div className="flex items-start justify-between gap-4">
             <div className="flex items-start gap-3">
               <KeyRound className="w-5 h-5 text-[#5EEAD4] shrink-0 mt-0.5" />
@@ -994,7 +994,7 @@ export function VaultsView({
       )}
 
       {showCreate && canManage && (
-        <form onSubmit={handleCreate} className="surface-card rounded-xl p-6 space-y-5">
+        <form onSubmit={handleCreate} className="surface-card rounded-2xl p-6 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h3 className="text-sm font-semibold text-white">{dict.vaults.createTitle}</h3>
 
@@ -1159,7 +1159,7 @@ export function VaultsView({
           )}
 
           {mode === 'create' && (
-            <div className="pt-3 border-t border-slate-800/70 space-y-4">
+            <div className="pt-3 border-t border-white/[0.08] space-y-4">
               <div>
                 <label className="block text-xs text-[#8A96A8] mb-1.5">
                   {dict.vaults.engineLabel}
@@ -1228,7 +1228,7 @@ export function VaultsView({
           )}
 
           {/* Optional auto-lock configuration on create/link */}
-          <div className="pt-3 border-t border-slate-800/70 flex flex-wrap items-center justify-between gap-3">
+          <div className="pt-3 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
             <label className="flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -1281,7 +1281,7 @@ export function VaultsView({
 
       {/* Unlock / Keyfile / Reset Password panel */}
       {unlockTarget && (
-        <form onSubmit={handleUnlock} className="surface-card rounded-xl p-6 space-y-4 border-[#14B8A6]/40">
+        <form onSubmit={handleUnlock} className="surface-card rounded-2xl p-6 space-y-4 border-[#14B8A6]/40">
           <div className="flex items-start justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-white">
@@ -1456,7 +1456,7 @@ export function VaultsView({
       {regenTarget && (
         <form
           onSubmit={handleRegenerateKeyfile}
-          className="surface-card rounded-xl p-6 space-y-4 border-[#14B8A6]/40"
+          className="surface-card rounded-2xl p-6 space-y-4 border-[#14B8A6]/40"
         >
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -1506,7 +1506,7 @@ export function VaultsView({
       {changePwTarget && (
         <form
           onSubmit={handleChangePassword}
-          className="surface-card rounded-xl p-6 space-y-4 border-[#14B8A6]/40"
+          className="surface-card rounded-2xl p-6 space-y-4 border-[#14B8A6]/40"
         >
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -1625,7 +1625,7 @@ export function VaultsView({
 
       {/* Convert Legacy EncFS Vault panel */}
       {convertTarget && (
-        <form onSubmit={handleConvert} className="surface-card rounded-xl p-6 space-y-4 border-[#14B8A6]/40">
+        <form onSubmit={handleConvert} className="surface-card rounded-2xl p-6 space-y-4 border-[#14B8A6]/40">
           <div className="flex items-start justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-white">
@@ -1733,7 +1733,7 @@ export function VaultsView({
       {settingsTarget && (
         <form
           onSubmit={handleSaveAutoLockSettings}
-          className="surface-card rounded-xl p-6 space-y-4 border-[#14B8A6]/40"
+          className="surface-card rounded-2xl p-6 space-y-4 border-[#14B8A6]/40"
         >
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -1786,7 +1786,7 @@ export function VaultsView({
 
       {/* Immutable Weekly Backups panel (restore-only, no delete) */}
       {backupTarget && (
-        <div className="surface-card rounded-xl p-6 space-y-4 border-slate-700/80">
+        <div className="surface-card rounded-2xl p-6 space-y-4 border-slate-700/80">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-white">
@@ -1900,9 +1900,9 @@ export function VaultsView({
       )}
 
       {loading ? (
-        <div className="surface-card rounded-xl h-44 animate-pulse" />
+        <div className="surface-card rounded-2xl h-44 animate-pulse" />
       ) : vaults.length === 0 ? (
-        <div className="surface-card rounded-xl p-10 text-center space-y-2.5">
+        <div className="surface-card rounded-2xl p-10 text-center space-y-2.5">
           <h3 className="text-base font-medium text-white">{dict.vaults.emptyTitle}</h3>
           <p className="text-xs text-[#8A96A8] max-w-md mx-auto">{dict.vaults.emptyDesc}</p>
         </div>
@@ -1911,7 +1911,7 @@ export function VaultsView({
           {vaults.map((vault) => {
             const needsUpgrade = vault.keyMode !== 'envelope' || vault.engine === 'encfs';
             return (
-              <div key={vault.id} className="surface-card rounded-xl p-5 flex flex-col gap-4">
+              <div key={vault.id} className="surface-card rounded-2xl p-5 flex flex-col gap-4">
                 <div className="flex items-start justify-between gap-4">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
@@ -1947,7 +1947,7 @@ export function VaultsView({
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-slate-800/70 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-white/[0.08] text-xs">
                   <div className="min-w-0">
                     <div className="text-[#7C8BA1]">{dict.vaults.cipherData}</div>
                     <div className="font-mono text-[#CBD5E1] truncate mt-0.5" title={vault.cipherDir}>

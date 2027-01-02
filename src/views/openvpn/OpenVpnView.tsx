@@ -11,11 +11,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { OpenVpnStatusResponse } from '../shared/types.ts';
-import { apiFetch } from '../lib/api.ts';
-import { formatBytes, formatDateTime } from '../lib/format.ts';
-import { useI18n } from '../i18n/I18nContext.tsx';
-import type { TranslationDict } from '../i18n/translations.ts';
+import type { OpenVpnStatusResponse } from '../../types/index.ts';
+import { apiFetch } from '../../services/api.ts';
+import { formatBytes, formatDateTime } from '../../utils/format.ts';
+import { useI18n } from '../../i18n/I18nContext.tsx';
+import type { TranslationDict } from '../../i18n/translations.ts';
 
 interface OpenVpnViewProps {
   token: string;
@@ -166,7 +166,7 @@ export function OpenVpnView({ token, canManage, onNotify }: OpenVpnViewProps) {
   }
 
   if (loading || !status) {
-    return <div className="surface-card rounded-xl h-80 animate-pulse" />;
+    return <div className="surface-card rounded-2xl h-80 animate-pulse" />;
   }
 
   const stateColor =
@@ -205,7 +205,7 @@ export function OpenVpnView({ token, canManage, onNotify }: OpenVpnViewProps) {
       </div>
 
       {/* Service Control Strip */}
-      <div className="surface-card rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+      <div className="surface-card rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-sm">
             <Shield className="w-4 h-4 text-[#14B8A6]" />
@@ -262,7 +262,7 @@ export function OpenVpnView({ token, canManage, onNotify }: OpenVpnViewProps) {
       </div>
 
       {!status.openvpnAvailable && (
-        <div className="surface-card rounded-xl px-5 py-3.5 text-xs text-[#94A3B8] leading-relaxed">
+        <div className="surface-card rounded-2xl px-5 py-3.5 text-xs text-[#94A3B8] leading-relaxed">
           <span className="text-[#FBBF24] font-medium">{dict.openvpn.missingTitle}</span>{' '}
           {dict.openvpn.missingBody1} <span className="font-mono text-white">openvpn</span>{' '}
           {dict.openvpn.missingBody2} <span className="font-mono text-white">easy-rsa</span>{' '}
@@ -273,7 +273,7 @@ export function OpenVpnView({ token, canManage, onNotify }: OpenVpnViewProps) {
       )}
 
       {showCreate && canManage && (
-        <form onSubmit={handleCreateUser} className="surface-card rounded-xl p-6 space-y-4">
+        <form onSubmit={handleCreateUser} className="surface-card rounded-2xl p-6 space-y-4">
           <h3 className="text-sm font-semibold text-white">{dict.openvpn.createTitle}</h3>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
@@ -330,8 +330,8 @@ export function OpenVpnView({ token, canManage, onNotify }: OpenVpnViewProps) {
       )}
 
       {/* Active Connected Clients */}
-      <section className="surface-card rounded-xl overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-800/80 flex items-center justify-between">
+      <section className="surface-card rounded-2xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-white/[0.08] flex items-center justify-between">
           <h3 className="text-sm font-semibold text-white">{dict.openvpn.activeClientsTitle}</h3>
           <span className="font-mono text-xs tabular-nums text-[#5EEAD4]">
             {fmt(dict.openvpn.onlineCount, { count: status.activeClients.length })}
@@ -347,7 +347,7 @@ export function OpenVpnView({ token, canManage, onNotify }: OpenVpnViewProps) {
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
-                <tr className="border-b border-slate-800/80 text-[#8A96A8] bg-[#0D1117]/60">
+                <tr className="border-b border-white/[0.08] text-[#8A96A8] bg-[#0D1117]/60">
                   <th className="text-left font-medium px-5 py-2.5">{dict.openvpn.colUser}</th>
                   <th className="text-left font-medium px-4 py-2.5">{dict.openvpn.colRealIp}</th>
                   <th className="text-left font-medium px-4 py-2.5">{dict.openvpn.colVpnIp}</th>
@@ -355,7 +355,7 @@ export function OpenVpnView({ token, canManage, onNotify }: OpenVpnViewProps) {
                   <th className="text-left font-medium px-5 py-2.5">{dict.openvpn.colSince}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/50 font-mono tabular-nums">
+              <tbody className="divide-y divide-white/[0.06] font-mono tabular-nums">
                 {status.activeClients.map((client) => (
                   <tr key={`${client.commonName}-${client.realAddress}`} className="hover:bg-[#141A23]/80">
                     <td className="px-5 py-2.5 text-[#5EEAD4] font-medium">{client.commonName}</td>
@@ -375,8 +375,8 @@ export function OpenVpnView({ token, canManage, onNotify }: OpenVpnViewProps) {
 
       {/* Users Management & Access Log */}
       <section className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-        <div className="surface-card rounded-xl overflow-hidden xl:col-span-7">
-          <div className="px-5 py-3.5 border-b border-slate-800/80 flex items-center justify-between">
+        <div className="surface-card rounded-2xl overflow-hidden xl:col-span-7">
+          <div className="px-5 py-3.5 border-b border-white/[0.08] flex items-center justify-between">
             <h3 className="text-sm font-semibold text-white">
               {dict.openvpn.registeredUsersTitle}
             </h3>
@@ -392,7 +392,7 @@ export function OpenVpnView({ token, canManage, onNotify }: OpenVpnViewProps) {
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead>
-                  <tr className="border-b border-slate-800/80 text-[#8A96A8] bg-[#0D1117]/60">
+                  <tr className="border-b border-white/[0.08] text-[#8A96A8] bg-[#0D1117]/60">
                     <th className="text-left font-medium px-5 py-2.5">{dict.openvpn.colUser}</th>
                     <th className="text-left font-medium px-3 py-2.5">{dict.openvpn.colStatus}</th>
                     <th className="text-left font-medium px-3 py-2.5 hidden sm:table-cell">
@@ -403,7 +403,7 @@ export function OpenVpnView({ token, canManage, onNotify }: OpenVpnViewProps) {
                     </th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/50">
+                <tbody className="divide-y divide-white/[0.06]">
                   {status.users.map((u) => (
                     <tr key={u.username} className="hover:bg-[#141A23]/80">
                       <td className="px-5 py-3">
@@ -467,8 +467,8 @@ export function OpenVpnView({ token, canManage, onNotify }: OpenVpnViewProps) {
           )}
         </div>
 
-        <div className="surface-card rounded-xl overflow-hidden xl:col-span-5">
-          <div className="px-5 py-3.5 border-b border-slate-800/80">
+        <div className="surface-card rounded-2xl overflow-hidden xl:col-span-5">
+          <div className="px-5 py-3.5 border-b border-white/[0.08]">
             <h3 className="text-sm font-semibold text-white">{dict.openvpn.accessLogTitle}</h3>
           </div>
           {status.accessLog.length === 0 ? (
@@ -476,7 +476,7 @@ export function OpenVpnView({ token, canManage, onNotify }: OpenVpnViewProps) {
               {dict.openvpn.noLogs}
             </div>
           ) : (
-            <div className="divide-y divide-slate-800/50 max-h-[420px] overflow-y-auto">
+            <div className="divide-y divide-white/[0.06] max-h-[420px] overflow-y-auto">
               {status.accessLog.slice(0, 40).map((log) => {
                 const meta = getActionMeta(log.action, dict);
                 return (

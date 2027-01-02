@@ -9,10 +9,10 @@ import {
   RefreshCw,
   Zap,
 } from 'lucide-react';
-import type { PowerProfileId, PowerStatusResponse } from '../shared/types.ts';
-import { apiFetch } from '../lib/api.ts';
-import { formatDateTime } from '../lib/format.ts';
-import { useI18n } from '../i18n/I18nContext.tsx';
+import type { PowerProfileId, PowerStatusResponse } from '../../types/index.ts';
+import { apiFetch } from '../../services/api.ts';
+import { formatDateTime } from '../../utils/format.ts';
+import { useI18n } from '../../i18n/I18nContext.tsx';
 
 interface PowerViewProps {
   token: string;
@@ -170,7 +170,7 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
   }
 
   if (loading || !status) {
-    return <div className="surface-card rounded-xl h-72 animate-pulse" />;
+    return <div className="surface-card rounded-2xl h-72 animate-pulse" />;
   }
 
   const battery = status.battery.current;
@@ -195,7 +195,7 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
       </div>
 
       {/* Host Power Backend Summary */}
-      <div className="surface-card rounded-xl px-5 py-3.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#8A96A8]">
+      <div className="surface-card rounded-2xl px-5 py-3.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#8A96A8]">
         <span>
           {dict.power.controller}{' '}
           <strong className="font-mono text-white">
@@ -251,7 +251,7 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
       <section className="space-y-3">
         <h3 className="text-sm font-semibold text-white">{dict.power.profileTitle}</h3>
         {status.backend === 'none' && (
-          <div className="surface-card rounded-xl px-5 py-3.5 text-xs text-[#94A3B8] leading-relaxed">
+          <div className="surface-card rounded-2xl px-5 py-3.5 text-xs text-[#94A3B8] leading-relaxed">
             <span className="text-[#FBBF24] font-medium">{dict.power.noBackendTitle}</span>{' '}
             {dict.power.noBackendBody}{' '}
             <span className="font-mono text-white">powerprofilesctl</span>,{' '}
@@ -260,7 +260,7 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
           </div>
         )}
         {status.cpuFreq && !status.cpuFreq.adjustable && (
-          <div className="surface-card rounded-xl px-5 py-3.5 border border-[#F59E0B]/30 text-xs text-[#94A3B8] leading-relaxed">
+          <div className="surface-card rounded-2xl px-5 py-3.5 border border-[#F59E0B]/30 text-xs text-[#94A3B8] leading-relaxed">
             <span className="text-[#FBBF24] font-medium">{dict.power.cpuFreqNoticeTitle}</span>{' '}
             {dict.power.cpuFreqNoticeBody}
           </div>
@@ -279,7 +279,7 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
                 type="button"
                 disabled={!canManage || !supported || switching !== null}
                 onClick={() => void handleSelectProfile(p.id)}
-                className={`surface-card rounded-xl p-5 text-left transition-colors flex flex-col gap-3 disabled:opacity-55 ${
+                className={`surface-card rounded-2xl p-5 text-left transition-colors flex flex-col gap-3 disabled:opacity-55 ${
                   active
                     ? 'border-[#14B8A6]/60 bg-[#14B8A6]/6'
                     : 'hover:border-slate-600/80'
@@ -313,7 +313,7 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
       {/* Battery / UPS Thresholds & Stats (only shown when a battery or UPS is detected) */}
       {battery.detected && (
         <section className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-          <form onSubmit={handleSaveBatterySettings} className="surface-card rounded-xl p-6 space-y-5">
+          <form onSubmit={handleSaveBatterySettings} className="surface-card rounded-2xl p-6 space-y-5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 {isDischarging ? (
@@ -365,7 +365,7 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
                 />
               </div>
 
-              <div className="space-y-2.5 pt-2 border-t border-slate-800/70 text-xs text-[#CBD5E1]">
+              <div className="space-y-2.5 pt-2 border-t border-white/[0.08] text-xs text-[#CBD5E1]">
                 <label className="flex items-center gap-2.5 cursor-pointer">
                   <input
                     type="checkbox"
@@ -402,7 +402,7 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
             )}
           </form>
 
-          <div className="surface-card rounded-xl p-6 space-y-4">
+          <div className="surface-card rounded-2xl p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-white">{dict.power.dischargeHistory}</h3>
               <span className="text-xs font-mono tabular-nums text-[#8A96A8]">
@@ -421,13 +421,13 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead>
-                    <tr className="border-b border-slate-800/80 text-[#8A96A8]">
+                    <tr className="border-b border-white/[0.08] text-[#8A96A8]">
                       <th className="text-left font-medium pb-2">{dict.power.colDisconnect}</th>
                       <th className="text-right font-medium pb-2">{dict.power.colCharge}</th>
                       <th className="text-right font-medium pb-2">{dict.power.colDuration}</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-800/50 font-mono tabular-nums">
+                  <tbody className="divide-y divide-white/[0.06] font-mono tabular-nums">
                     {status.battery.sessions.slice(0, 6).map((s) => (
                       <tr key={s.id}>
                         <td className="py-2 text-[#CBD5E1] whitespace-nowrap">
@@ -450,7 +450,7 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
       )}
 
       {/* Controlled Host Shutdown */}
-      <section className="surface-card rounded-xl p-6 space-y-4">
+      <section className="surface-card rounded-2xl p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <div className="flex items-center gap-2">
@@ -470,7 +470,7 @@ export function PowerView({ token, canManage, onNotify }: PowerViewProps) {
         </div>
 
         {confirmShutdown && canManage && (
-          <div className="pt-4 border-t border-slate-800/80 space-y-3">
+          <div className="pt-4 border-t border-white/[0.08] space-y-3">
             <div>
               <label className="block text-xs text-[#8A96A8] mb-1.5">
                 {dict.power.reasonLabel}

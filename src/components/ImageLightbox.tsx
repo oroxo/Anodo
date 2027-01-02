@@ -10,7 +10,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { formatBytes } from '../lib/format.ts';
+import { formatBytes } from '../utils/format.ts';
 import { useI18n } from '../i18n/I18nContext.tsx';
 
 interface ImageLightboxProps {
@@ -255,7 +255,7 @@ export function ImageLightbox({
       className="fixed inset-0 z-[60] bg-[#04060A]/96 backdrop-blur-sm flex flex-col select-none"
     >
       {/* Top Toolbar */}
-      <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-3 border-b border-slate-800/80 bg-[#070A0F]/85">
+      <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-3 border-b border-white/[0.08] bg-[#070A0F]/85">
         <div className="min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="text-sm font-medium text-white truncate">{name}</span>
@@ -361,7 +361,7 @@ export function ImageLightbox({
       </div>
 
       {/* Bottom Zoom Controls Bar */}
-      <div className="shrink-0 flex flex-col items-center gap-1.5 px-4 py-3 border-t border-slate-800/80 bg-[#070A0F]/85">
+      <div className="shrink-0 flex flex-col items-center gap-1.5 px-4 py-3 border-t border-white/[0.08] bg-[#070A0F]/85">
         <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#11161F] border border-slate-700/80 shadow-lg">
           <button
             type="button"

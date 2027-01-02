@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react';
 import { Download, Search } from 'lucide-react';
-import type { EventCategory, EventLevel, ServerEvent } from '../shared/types.ts';
-import { downloadTextFile, formatDateTime } from '../lib/format.ts';
-import { useI18n } from '../i18n/I18nContext.tsx';
-import type { TranslationDict } from '../i18n/translations.ts';
+import type { EventCategory, EventLevel, ServerEvent } from '../../types/index.ts';
+import { downloadTextFile, formatDateTime } from '../../utils/format.ts';
+import { useI18n } from '../../i18n/I18nContext.tsx';
+import type { TranslationDict } from '../../i18n/translations.ts';
 
 interface EventsViewProps {
   events: ServerEvent[];
@@ -157,11 +157,11 @@ export function EventsView({ events }: EventsViewProps) {
       </div>
 
       {/* Table */}
-      <div className="surface-card rounded-xl overflow-hidden">
+      <div className="surface-card rounded-2xl overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
-              <tr className="border-b border-slate-800/80 text-xs text-[#8A96A8] bg-[#0D1117]/60">
+              <tr className="border-b border-white/[0.08] text-xs text-[#8A96A8] bg-[#0D1117]/60">
                 <th className="text-left font-medium px-5 py-3">{dict.events.colTimestamp}</th>
                 <th className="text-left font-medium px-4 py-3">{dict.events.colLevel}</th>
                 <th className="text-left font-medium px-4 py-3">{dict.events.colCategory}</th>
@@ -169,7 +169,7 @@ export function EventsView({ events }: EventsViewProps) {
                 <th className="text-left font-medium px-5 py-3">{dict.events.colEvent}</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/50">
+            <tbody className="divide-y divide-white/[0.06]">
               {filtered.map((evt) => {
                 const lv = levelInfo(evt.level, dict);
                 return (

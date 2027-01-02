@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { Eye, EyeOff, Globe, Lock, Server, ShieldCheck } from 'lucide-react';
-import type { AuthSessionUser, AuthStatusResponse } from '../shared/types.ts';
-import { useI18n } from '../i18n/I18nContext.tsx';
-import { SUPPORTED_LANGUAGES } from '../i18n/translations.ts';
-import { apiFetch } from '../lib/api.ts';
+import type { AuthSessionUser, AuthStatusResponse } from '../../types/index.ts';
+import { useI18n } from '../../i18n/I18nContext.tsx';
+import { SUPPORTED_LANGUAGES } from '../../i18n/translations.ts';
+import { apiFetch } from '../../services/api.ts';
 
 interface AuthGateProps {
   onAuthenticated: (token: string, user: AuthSessionUser) => void;
@@ -81,11 +81,16 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
   }
 
   return (
-    <div className="min-h-dvh bg-[#0A0D12] text-[#E6ECF5] flex flex-col justify-center items-center px-6 py-12">
-      <div className="w-full max-w-[440px]">
+    <div className="liquid-canvas min-h-dvh text-[#E8EEF7] flex flex-col justify-center items-center px-6 py-12 overflow-hidden">
+      <div className="liquid-orb-layer" aria-hidden="true">
+        <div className="liquid-orb liquid-orb-teal" />
+        <div className="liquid-orb liquid-orb-sky" />
+        <div className="liquid-orb liquid-orb-indigo" />
+      </div>
+      <div className="relative z-10 w-full max-w-[440px]">
         <div className="mb-8 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="h-9 w-9 rounded-lg bg-[#14B8A6]/15 border border-[#14B8A6]/30 flex items-center justify-center text-[#14B8A6]">
+            <div className="h-10 w-10 rounded-xl bg-gradient-to-br from-[#14B8A6]/30 to-[#38BDF8]/15 border border-[#5EEAD4]/30 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] flex items-center justify-center text-[#5EEAD4]">
               <Server className="w-4 h-4" />
             </div>
             <div>
@@ -97,7 +102,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
           </div>
 
           <div
-            className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#10151C] border border-slate-800/80"
+            className="glass-subtle inline-flex items-center gap-1 p-1 rounded-xl"
             role="group"
             aria-label={dict.settings.languageLabel}
           >
@@ -107,9 +112,9 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
                 key={item.code}
                 type="button"
                 onClick={() => setLang(item.code)}
-                className={`px-2 py-1 text-[11px] font-mono uppercase rounded-md transition-colors ${
+                className={`px-2 py-1 text-[11px] font-mono uppercase rounded-lg transition-colors ${
                   lang === item.code
-                    ? 'bg-[#14B8A6]/20 text-[#5EEAD4]'
+                    ? 'bg-[#14B8A6]/22 text-[#5EEAD4]'
                     : 'text-[#8A96A8] hover:text-white'
                 }`}
               >
@@ -119,14 +124,14 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
           </div>
         </div>
 
-        <div className="surface-card rounded-xl p-7">
+        <div className="surface-card rounded-2xl p-7">
           {loading ? (
             <div className="space-y-4 animate-pulse">
-              <div className="h-6 w-48 bg-[#1B2330] rounded" />
+              <div className="h-6 w-48 bg-white/[0.08] rounded" />
               <div className="h-4 w-full bg-[#161D28] rounded" />
               <div className="h-10 w-full bg-[#161D28] rounded-lg" />
               <div className="h-10 w-full bg-[#161D28] rounded-lg" />
-              <div className="h-10 w-full bg-[#1B2330] rounded-lg" />
+              <div className="h-10 w-full bg-white/[0.08] rounded-lg" />
             </div>
           ) : (
             <>
@@ -144,7 +149,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
               </div>
 
               {status && (
-                <div className="mb-5 text-xs text-[#8A96A8] flex flex-wrap items-center gap-x-2 gap-y-1 pb-4 border-b border-slate-800/80">
+                <div className="mb-5 text-xs text-[#8A96A8] flex flex-wrap items-center gap-x-2 gap-y-1 pb-4 border-b border-white/[0.08]">
                   <span className={status.osAuthReady && status.authMode === 'pam' ? 'text-[#5EEAD4]' : ''}>
                     {status.osAuthReady && status.authMode === 'pam'
                       ? fmt(dict.auth.pamActive, { service: status.pamService })

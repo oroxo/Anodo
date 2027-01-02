@@ -15,11 +15,11 @@ import type {
   DiscoveredService,
   ServiceDiscoveryResponse,
   ServiceRecord,
-} from '../shared/types.ts';
-import { apiFetch } from '../lib/api.ts';
-import { formatBytes, formatDateTime } from '../lib/format.ts';
-import { useI18n } from '../i18n/I18nContext.tsx';
-import type { TranslationDict } from '../i18n/translations.ts';
+} from '../../types/index.ts';
+import { apiFetch } from '../../services/api.ts';
+import { formatBytes, formatDateTime } from '../../utils/format.ts';
+import { useI18n } from '../../i18n/I18nContext.tsx';
+import type { TranslationDict } from '../../i18n/translations.ts';
 
 interface ServicesViewProps {
   token: string;
@@ -414,7 +414,7 @@ export function ServicesView({
         {statCards.map((st) => (
           <div
             key={st.label}
-            className="surface-card rounded-xl px-4 py-3.5 flex flex-col gap-1"
+            className="surface-card rounded-2xl px-4 py-3.5 flex flex-col gap-1"
           >
             <span className="text-xs text-[#8A96A8]">{st.label}</span>
             <span className={`text-2xl font-semibold font-mono tabular-nums ${st.color}`}>
@@ -425,14 +425,14 @@ export function ServicesView({
       </div>
 
       {!systemctlAvailable && (
-        <div className="surface-card rounded-xl px-5 py-3.5 text-xs text-[#E2E8F0] leading-relaxed">
+        <div className="surface-card rounded-2xl px-5 py-3.5 text-xs text-[#E2E8F0] leading-relaxed">
           <span className="font-medium text-[#FBBF24]">{dict.services.containerWarningTitle}</span>{' '}
           <span className="text-[#94A3B8]">{dict.services.containerWarningBody}</span>
         </div>
       )}
 
       {showAdd && canControl && (
-        <form onSubmit={handleCreate} className="surface-card rounded-xl p-6 space-y-4">
+        <form onSubmit={handleCreate} className="surface-card rounded-2xl p-6 space-y-4">
           <h3 className="text-sm font-semibold text-white">{dict.services.newTitle}</h3>
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
             <div>
@@ -672,11 +672,11 @@ export function ServicesView({
 
       {/* Monitored Table */}
       {mode === 'monitored' && (
-        <div className="surface-card rounded-xl overflow-hidden">
+        <div className="surface-card rounded-2xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
-                <tr className="border-b border-slate-800/80 text-xs text-[#8A96A8] bg-[#0D1117]/60">
+                <tr className="border-b border-white/[0.08] text-xs text-[#8A96A8] bg-[#0D1117]/60">
                   <th className="text-left font-medium px-5 py-3">{dict.services.colService}</th>
                   <th className="text-left font-medium px-4 py-3">{dict.services.colState}</th>
                   <th className="text-left font-medium px-4 py-3">{dict.services.colBoot}</th>
@@ -798,7 +798,7 @@ export function ServicesView({
 
       {/* Discovered System Services Table */}
       {mode === 'discovered' && (
-        <div className="surface-card rounded-xl overflow-hidden">
+        <div className="surface-card rounded-2xl overflow-hidden">
           <div className="overflow-x-auto">
             {scanning && discovery === null ? (
               <div className="px-5 py-12 text-center text-xs text-[#8A96A8]">
@@ -807,7 +807,7 @@ export function ServicesView({
             ) : (
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="border-b border-slate-800/80 text-xs text-[#8A96A8] bg-[#0D1117]/60">
+                  <tr className="border-b border-white/[0.08] text-xs text-[#8A96A8] bg-[#0D1117]/60">
                     <th className="text-left font-medium px-5 py-3">{dict.services.colService}</th>
                     <th className="text-left font-medium px-4 py-3">{dict.services.colState}</th>
                     <th className="text-left font-medium px-4 py-3">{dict.services.colBoot}</th>

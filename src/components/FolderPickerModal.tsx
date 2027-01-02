@@ -11,10 +11,10 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import type { FileListResponse, UserFilePrefs } from '../shared/types.ts';
-import { apiFetch } from '../lib/api.ts';
-import { sortAndFilterEntries } from '../lib/fileSort.ts';
-import { formatDateTime } from '../lib/format.ts';
+import type { FileListResponse, UserFilePrefs } from '../types/index.ts';
+import { apiFetch } from '../services/api.ts';
+import { sortAndFilterEntries } from '../utils/fileSort.ts';
+import { formatDateTime } from '../utils/format.ts';
 import { useI18n } from '../i18n/I18nContext.tsx';
 import { FileSortMenu } from './FileSortMenu.tsx';
 
@@ -156,7 +156,7 @@ export function FolderPickerModal({
         className="w-full max-w-2xl rounded-2xl bg-[#0B0F16] border border-slate-700/80 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]"
       >
         {/* Header */}
-        <div className="px-5 py-4 border-b border-slate-800/80 flex items-center justify-between gap-3">
+        <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between gap-3">
           <div className="min-w-0">
             <h3 className="text-sm font-semibold text-white truncate">{title}</h3>
             <p className="text-xs text-[#8A96A8] mt-0.5">{dict.vaults.pickerSubtitle}</p>
@@ -326,7 +326,7 @@ export function FolderPickerModal({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3.5 border-t border-slate-800/80 bg-[#0D1117]/80 flex flex-wrap items-center justify-between gap-3">
+        <div className="px-5 py-3.5 border-t border-white/[0.08] bg-[#0D1117]/80 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0 flex-1 text-xs">
             <div className="text-[10px] uppercase tracking-wider text-[#64748B]">
               {dict.vaults.pickerCurrentLabel}

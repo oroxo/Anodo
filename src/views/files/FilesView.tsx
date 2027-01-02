@@ -38,14 +38,14 @@ import type {
   FileListResponse,
   FilePreviewResponse,
   UserFilePrefs,
-} from '../shared/types.ts';
-import { apiFetch } from '../lib/api.ts';
-import { sortAndFilterEntries } from '../lib/fileSort.ts';
-import { formatBytes, formatDateTime } from '../lib/format.ts';
-import { renderHighlightedCode } from '../lib/highlight.tsx';
-import { useI18n } from '../i18n/I18nContext.tsx';
-import { FileSortMenu } from './FileSortMenu.tsx';
-import { ImageLightbox } from './ImageLightbox.tsx';
+} from '../../types/index.ts';
+import { apiFetch } from '../../services/api.ts';
+import { sortAndFilterEntries } from '../../utils/fileSort.ts';
+import { formatBytes, formatDateTime } from '../../utils/format.ts';
+import { renderHighlightedCode } from '../../utils/highlight.tsx';
+import { useI18n } from '../../i18n/I18nContext.tsx';
+import { FileSortMenu } from '../../components/FileSortMenu.tsx';
+import { ImageLightbox } from '../../components/ImageLightbox.tsx';
 
 interface FilesViewProps {
   token: string;
@@ -962,7 +962,7 @@ export function FilesView({
 
       {/* Private EncFS Vaults Quick Bar */}
       {vaults.length > 0 && (
-        <div className="surface-card rounded-xl p-4 space-y-3">
+        <div className="surface-card rounded-2xl p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-medium text-[#CBD5E1]">
               <Lock className="w-3.5 h-3.5 text-[#14B8A6]" />
@@ -1032,7 +1032,7 @@ export function FilesView({
           {unlockVault && (
             <form
               onSubmit={handleOpenVault}
-              className="pt-3 border-t border-slate-800/70 flex flex-col gap-2.5"
+              className="pt-3 border-t border-white/[0.08] flex flex-col gap-2.5"
             >
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs text-[#CBD5E1] whitespace-nowrap">
@@ -1124,7 +1124,7 @@ export function FilesView({
       {renameTarget && canManage && (
         <form
           onSubmit={handleRenameSubmit}
-          className="surface-card rounded-xl p-4 flex flex-wrap gap-3 items-end border-[#14B8A6]/40"
+          className="surface-card rounded-2xl p-4 flex flex-wrap gap-3 items-end border-[#14B8A6]/40"
         >
           <div className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px]">
             <label className="block text-xs text-[#8A96A8] mb-1.5">
@@ -1161,7 +1161,7 @@ export function FilesView({
       {compressTargets && canManage && (
         <form
           onSubmit={handleCompressSubmit}
-          className="surface-card rounded-xl p-4 flex flex-wrap gap-3 items-end border-[#F59E0B]/40"
+          className="surface-card rounded-2xl p-4 flex flex-wrap gap-3 items-end border-[#F59E0B]/40"
         >
           <div className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px]">
             <label className="block text-xs text-[#8A96A8] mb-1.5">
@@ -1215,7 +1215,7 @@ export function FilesView({
       )}
 
       {showMkdir && canManage && (
-        <form onSubmit={handleMkdir} className="surface-card rounded-xl p-4 flex flex-wrap gap-3 items-end">
+        <form onSubmit={handleMkdir} className="surface-card rounded-2xl p-4 flex flex-wrap gap-3 items-end">
           <div className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px]">
             <label className="block text-xs text-[#8A96A8] mb-1.5">{dict.files.folderNameLabel}</label>
             <input
@@ -1238,7 +1238,7 @@ export function FilesView({
       )}
 
       {/* Address Bar, Breadcrumbs & Toolbar */}
-      <div className="surface-card rounded-xl px-4 py-3 space-y-2.5">
+      <div className="surface-card rounded-2xl px-4 py-3 space-y-2.5">
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -1345,7 +1345,7 @@ export function FilesView({
 
       {/* Multi-select action bar */}
       {canManage && selectedEntries.length > 0 && (
-        <div className="surface-card rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 border-[#14B8A6]/40 bg-[#14B8A6]/8">
+        <div className="surface-card rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 border-[#14B8A6]/40 bg-[#14B8A6]/8">
           <div className="text-xs font-medium text-[#5EEAD4]">
             {fmt(dict.files.selectedCount, { count: selectedEntries.length })}
           </div>
@@ -1374,7 +1374,7 @@ export function FilesView({
       <div className={`grid gap-5 ${hasViewerPanel ? 'grid-cols-1 xl:grid-cols-12' : 'grid-cols-1'}`}>
         <div
           onContextMenu={openDirContextMenu}
-          className={`surface-card rounded-xl overflow-hidden ${hasViewerPanel ? 'xl:col-span-5' : ''}`}
+          className={`surface-card rounded-2xl overflow-hidden ${hasViewerPanel ? 'xl:col-span-5' : ''}`}
         >
           {loading ? (
             <div className="p-6 space-y-3 animate-pulse">
@@ -1443,7 +1443,7 @@ export function FilesView({
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="border-b border-slate-800/80 text-xs text-[#8A96A8] bg-[#0D1117]/60">
+                  <tr className="border-b border-white/[0.08] text-xs text-[#8A96A8] bg-[#0D1117]/60">
                     {canManage && (
                       <th className="w-9 pl-4 pr-1 py-2.5">
                         <input
@@ -1472,7 +1472,7 @@ export function FilesView({
                     <th className="text-right font-medium px-4 py-2.5">{dict.files.colActions}</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/50">
+                <tbody className="divide-y divide-white/[0.06]">
                   {filteredEntries.map((entry) => {
                     const selected = activeViewerRelPath === entry.relativePath;
                     const isChecked = selectedPaths.has(entry.relativePath);
@@ -1639,9 +1639,9 @@ export function FilesView({
         {hasViewerPanel && (
           <div
             ref={viewerPanelRef}
-            className="surface-card rounded-xl overflow-hidden xl:col-span-7 flex flex-col max-h-[700px] min-h-[380px] scroll-mt-20"
+            className="surface-card rounded-2xl overflow-hidden xl:col-span-7 flex flex-col max-h-[700px] min-h-[380px] scroll-mt-20"
           >
-            <div className="px-4 py-3 border-b border-slate-800/80 bg-[#0D1117]/80 flex flex-wrap items-center justify-between gap-3">
+            <div className="px-4 py-3 border-b border-white/[0.08] bg-[#0D1117]/80 flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="text-xs font-semibold text-white truncate">
@@ -1918,7 +1918,7 @@ export function FilesView({
             </div>
 
             {viewer?.kind === 'text' && editMode && (
-              <div className="px-4 py-2 border-t border-slate-800/70 bg-[#0D1117]/70 flex items-center justify-between text-[11px] text-[#7C8BA1] font-mono">
+              <div className="px-4 py-2 border-t border-white/[0.08] bg-[#0D1117]/70 flex items-center justify-between text-[11px] text-[#7C8BA1] font-mono">
                 <span>
                   {viewer.data.language} · {fmt(dict.files.linesCount, { count: lineCount })}
                 </span>
@@ -1937,7 +1937,7 @@ export function FilesView({
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
           className="fixed z-50 w-56 rounded-xl bg-[#11161F] border border-slate-700/80 shadow-2xl py-1.5 text-xs"
         >
-          <div className="px-3 py-1.5 text-[11px] font-mono text-[#7C8BA1] truncate border-b border-slate-800/80 mb-1">
+          <div className="px-3 py-1.5 text-[11px] font-mono text-[#7C8BA1] truncate border-b border-white/[0.08] mb-1">
             {contextMenu.entry ? contextMenu.entry.name : currentPath || '/'}
           </div>
 
@@ -2047,7 +2047,7 @@ export function FilesView({
 
               {contextMenu.entry && (
                 <>
-                  <div className="my-1 border-t border-slate-800/80" />
+                  <div className="my-1 border-t border-white/[0.08]" />
                   {isArchiveEntry(contextMenu.entry) && (
                     <>
                       <button

@@ -7,7 +7,7 @@ import {
   Eye,
   EyeOff,
 } from 'lucide-react';
-import type { FileSortBy, FileSortDir, UserFilePrefs } from '../shared/types.ts';
+import type { FileSortBy, FileSortDir, UserFilePrefs } from '../types/index.ts';
 import { useI18n } from '../i18n/I18nContext.tsx';
 
 interface FileSortMenuProps {
@@ -112,7 +112,7 @@ export function FileSortMenu({ prefs, onChange, align = 'right' }: FileSortMenuP
             );
           })}
 
-          <div className="my-2 border-t border-slate-800/80" />
+          <div className="my-2 border-t border-white/[0.08]" />
 
           <div className="px-3 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">
             {dict.files.sortDirectionLabel}
@@ -144,7 +144,7 @@ export function FileSortMenu({ prefs, onChange, align = 'right' }: FileSortMenuP
             </button>
           </div>
 
-          <div className="my-2 border-t border-slate-800/80" />
+          <div className="my-2 border-t border-white/[0.08]" />
 
           <button
             type="button"

@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -9,6 +10,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { GLASS_TOOLTIP_STYLE, GrowingChartFrame } from '../../components/charts/GrowingChartFrame.tsx';
 import {
   ArrowDown,
   ArrowRight,
@@ -29,7 +31,7 @@ import type {
   ServerEvent,
   ServiceRecord,
   TelemetrySnapshot,
-} from '../shared/types.ts';
+} from '../../types/index.ts';
 import {
   computeMemoryBreakdown,
   formatBytes,
@@ -37,9 +39,9 @@ import {
   formatDateTime,
   formatTimeShort,
   formatUptime,
-} from '../lib/format.ts';
-import { useI18n } from '../i18n/I18nContext.tsx';
-import type { TranslationDict } from '../i18n/translations.ts';
+} from '../../utils/format.ts';
+import { useI18n } from '../../i18n/I18nContext.tsx';
+import type { TranslationDict } from '../../i18n/translations.ts';
 
 interface OverviewViewProps {
   telemetry: TelemetrySnapshot | null;
@@ -123,15 +125,23 @@ export function OverviewView({
   onNavigate,
 }: OverviewViewProps) {
   const { dict, locale, fmt } = useI18n();
+  const [perfWide, setPerfWide] = useState(false);
+  const [animateCharts, setAnimateCharts] = useState(true);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setAnimateCharts(false), 900);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   if (!telemetry) {
     return (
       <div className="space-y-6 animate-pulse">
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
           {[1, 2, 3, 4].map((i) => (
-            <div key={i} className="surface-card rounded-xl h-28" />
+            <div key={i} className="surface-card rounded-2xl h-32" />
           ))}
         </div>
-        <div className="surface-card rounded-xl h-80" />
+        <div className="surface-card rounded-2xl h-80" />
       </div>
     );
   }
@@ -183,14 +193,14 @@ export function OverviewView({
           hasTemperature ? 'lg:grid-cols-3 xl:grid-cols-5' : 'xl:grid-cols-4'
         } gap-4`}
       >
-        <div className="surface-card rounded-xl p-5 flex flex-col gap-3 min-w-0">
-          <div className="flex items-center justify-between gap-2 text-xs text-[#8A96A8]">
-            <span className="truncate">{dict.overview.cpuUsage}</span>
+        <div className="surface-card surface-card-interactive rounded-2xl p-5 flex flex-col gap-3 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-[#94A3B8]">
+            <span className="truncate font-medium">{dict.overview.cpuUsage}</span>
             <Cpu className="w-4 h-4 text-[#14B8A6] shrink-0" />
           </div>
           <div className="flex flex-col gap-1 min-w-0">
             <div className="min-h-[2rem] flex items-end">
-              <span className="text-[26px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
+              <span className="text-[28px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
                 {cpu.usagePercent.toFixed(1)}%
               </span>
             </div>
@@ -200,25 +210,25 @@ export function OverviewView({
               })}
             </span>
           </div>
-          <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
+          <div className="h-1.5 w-full rounded-full bg-white/[0.08] overflow-hidden">
             <div
-              className="h-full rounded-full bg-[#14B8A6] transition-[width] duration-300"
+              className="bar-grow h-full rounded-full bg-gradient-to-r from-[#14B8A6] to-[#5EEAD4] transition-[width] duration-300"
               style={{ width: `${Math.min(100, cpu.usagePercent)}%` }}
             />
           </div>
-          <p className="mt-auto text-xs text-[#8A96A8] font-mono tabular-nums leading-snug">
+          <p className="mt-auto text-xs text-[#94A3B8] font-mono tabular-nums leading-snug">
             {fmt(dict.overview.cpuFreq, { freq: formatCpuFreq(cpu.freqMhz) })}
           </p>
         </div>
 
-        <div className="surface-card rounded-xl p-5 flex flex-col gap-3 min-w-0">
-          <div className="flex items-center justify-between gap-2 text-xs text-[#8A96A8]">
-            <span className="truncate">{dict.overview.memoryRam}</span>
+        <div className="surface-card surface-card-interactive rounded-2xl p-5 flex flex-col gap-3 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-[#94A3B8]">
+            <span className="truncate font-medium">{dict.overview.memoryRam}</span>
             <MemoryStick className="w-4 h-4 text-[#38BDF8] shrink-0" />
           </div>
           <div className="flex flex-col gap-1 min-w-0">
             <div className="min-h-[2rem] flex items-end">
-              <span className="text-[26px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
+              <span className="text-[28px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
                 {memBreakdown.usedPercent.toFixed(1)}%
               </span>
             </div>
@@ -227,15 +237,15 @@ export function OverviewView({
             </span>
           </div>
           <div
-            className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden flex"
+            className="h-1.5 w-full rounded-full bg-white/[0.08] overflow-hidden flex"
             title={`${fmt(dict.overview.ramUsedShort, { value: `${formatBytes(memBreakdown.usedBytes)} (${memBreakdown.usedPercent.toFixed(1)}%)` })} · ${fmt(dict.overview.ramCacheShort, { value: `${formatBytes(memBreakdown.cacheBytes)} (${memBreakdown.cachePercent.toFixed(1)}%)` })} · ${fmt(dict.overview.ramFreeFull, { pct: memBreakdown.freePercent.toFixed(1), free: formatBytes(memBreakdown.freeBytes) })}`}
           >
             <div
-              className="h-full bg-[#38BDF8] transition-[width] duration-300"
+              className="bar-grow h-full bg-[#38BDF8] transition-[width] duration-300"
               style={{ width: `${Math.min(100, memBreakdown.usedPercent)}%` }}
             />
             <div
-              className="h-full bg-[#818CF8] transition-[width] duration-300"
+              className="bar-grow h-full bg-[#818CF8] transition-[width] duration-300"
               style={{
                 width: `${Math.min(
                   Math.max(0, 100 - memBreakdown.usedPercent),
@@ -262,16 +272,16 @@ export function OverviewView({
           </div>
         </div>
 
-        <div className="surface-card rounded-xl p-5 flex flex-col gap-3 min-w-0">
-          <div className="flex items-center justify-between gap-2 text-xs text-[#8A96A8]">
-            <span className="truncate">
+        <div className="surface-card surface-card-interactive rounded-2xl p-5 flex flex-col gap-3 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-[#94A3B8]">
+            <span className="truncate font-medium">
               {fmt(dict.overview.storage, { mount: rootDisk?.mount || '/' })}
             </span>
             <HardDrive className="w-4 h-4 text-[#F59E0B] shrink-0" />
           </div>
           <div className="flex flex-col gap-1 min-w-0">
             <div className="min-h-[2rem] flex items-end">
-              <span className="text-[26px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
+              <span className="text-[28px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
                 {(rootDisk?.usagePercent ?? 0).toFixed(1)}%
               </span>
             </div>
@@ -279,9 +289,9 @@ export function OverviewView({
               {rootDisk ? formatBytes(rootDisk.usedBytes) : '—'}
             </span>
           </div>
-          <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
+          <div className="h-1.5 w-full rounded-full bg-white/[0.08] overflow-hidden">
             <div
-              className="h-full rounded-full bg-[#F59E0B] transition-[width] duration-300"
+              className="bar-grow h-full rounded-full bg-gradient-to-r from-[#F59E0B] to-[#FCD34D] transition-[width] duration-300"
               style={{ width: `${Math.min(100, rootDisk?.usagePercent ?? 0)}%` }}
             />
           </div>
@@ -309,14 +319,14 @@ export function OverviewView({
         </div>
 
         {hasTemperature && (
-          <div className="surface-card rounded-xl p-5 flex flex-col gap-3 min-w-0">
-            <div className="flex items-center justify-between gap-2 text-xs text-[#8A96A8]">
-              <span className="truncate">{dict.overview.temperatureTitle}</span>
+          <div className="surface-card surface-card-interactive rounded-2xl p-5 flex flex-col gap-3 min-w-0">
+            <div className="flex items-center justify-between gap-2 text-xs text-[#94A3B8]">
+              <span className="truncate font-medium">{dict.overview.temperatureTitle}</span>
               <Thermometer className={`w-4 h-4 shrink-0 ${tempColorClass}`} />
             </div>
             <div className="flex flex-col gap-1 min-w-0">
               <div className="min-h-[2rem] flex items-end">
-                <span className="text-[26px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
+                <span className="text-[28px] 2xl:text-3xl font-semibold font-mono tabular-nums text-white leading-none tracking-tight">
                   {tempCelsius.toFixed(1)}°C
                 </span>
               </div>
@@ -324,9 +334,9 @@ export function OverviewView({
                 {tempStateLabel}
               </span>
             </div>
-            <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
+            <div className="h-1.5 w-full rounded-full bg-white/[0.08] overflow-hidden">
               <div
-                className={`h-full rounded-full transition-[width] duration-300 ${tempBarBgClass}`}
+                className={`bar-grow h-full rounded-full transition-[width] duration-300 ${tempBarBgClass}`}
                 style={{ width: `${tempBarPct}%` }}
               />
             </div>
@@ -352,9 +362,9 @@ export function OverviewView({
           </div>
         )}
 
-        <div className="surface-card rounded-xl p-5 flex flex-col gap-3 min-w-0">
-          <div className="flex items-center justify-between gap-2 text-xs text-[#8A96A8]">
-            <span className="truncate">{dict.overview.hostActivity}</span>
+        <div className="surface-card surface-card-interactive rounded-2xl p-5 flex flex-col gap-3 min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-[#94A3B8]">
+            <span className="truncate font-medium">{dict.overview.hostActivity}</span>
             <Clock className="w-4 h-4 text-[#94A3B8] shrink-0" />
           </div>
           <div className="flex flex-col gap-1 min-w-0">
@@ -366,7 +376,7 @@ export function OverviewView({
             <span className="text-xs font-mono text-[#8A96A8] truncate">{host.hostname}</span>
           </div>
           <div className="h-1.5 flex items-center" aria-hidden="true">
-            <div className="w-full border-t border-slate-800/80" />
+            <div className="w-full border-t border-white/[0.08]" />
           </div>
           <div className="mt-auto space-y-1">
             <p className="text-xs text-[#8A96A8] font-mono tabular-nums leading-snug truncate">
@@ -383,19 +393,20 @@ export function OverviewView({
         </div>
       </section>
 
-      {/* Primary Charts */}
+      {/* Primary Charts — Growable & Fullscreen-capable */}
       <section className="grid grid-cols-1 xl:grid-cols-3 gap-6">
-        <div className="surface-card rounded-xl p-6 xl:col-span-2">
-          <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
-            <div>
-              <h2 className="text-base font-semibold text-white">
-                {dict.overview.realtimePerformance}
-              </h2>
-              <p className="text-xs text-[#8A96A8] mt-0.5">
-                {fmt(dict.overview.samplingHint, { count: history.length })}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-4 text-xs text-[#A5B4C7]">
+        <GrowingChartFrame
+          title={dict.overview.realtimePerformance}
+          subtitle={fmt(dict.overview.samplingHint, { count: history.length })}
+          defaultHeight={300}
+          minHeight={210}
+          maxHeight={680}
+          allowWideToggle
+          wide={perfWide}
+          onToggleWide={() => setPerfWide((v) => !v)}
+          className={perfWide ? 'xl:col-span-3' : 'xl:col-span-2'}
+          legend={
+            <div className="flex flex-wrap items-center gap-3.5 text-xs text-[#A5B4C7]">
               <span className="flex items-center gap-1.5">
                 <span className="inline-block w-2.5 h-0.5 bg-[#14B8A6]" />
                 {dict.overview.cpu}
@@ -416,9 +427,9 @@ export function OverviewView({
                 </span>
               )}
             </div>
-          </div>
-
-          <div className="h-[290px] w-full">
+          }
+        >
+          {() => (
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart
                 data={history}
@@ -435,19 +446,19 @@ export function OverviewView({
               >
                 <defs>
                   <linearGradient id="cpuFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#14B8A6" stopOpacity={0.28} />
-                    <stop offset="95%" stopColor="#14B8A6" stopOpacity={0} />
+                    <stop offset="5%" stopColor="#14B8A6" stopOpacity={0.34} />
+                    <stop offset="95%" stopColor="#14B8A6" stopOpacity={0.01} />
                   </linearGradient>
                   <linearGradient id="memFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.22} />
-                    <stop offset="95%" stopColor="#38BDF8" stopOpacity={0} />
+                    <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.26} />
+                    <stop offset="95%" stopColor="#38BDF8" stopOpacity={0.01} />
                   </linearGradient>
                 </defs>
-                <CartesianGrid stroke="rgba(148,163,184,0.08)" vertical={false} />
+                <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
                 <XAxis
                   dataKey="label"
                   stroke="#64748B"
-                  tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  tick={{ fill: '#8A96A8', fontSize: 11, fontFamily: 'JetBrains Mono' }}
                   tickLine={false}
                   axisLine={false}
                   minTickGap={28}
@@ -456,7 +467,7 @@ export function OverviewView({
                   yAxisId="pct"
                   domain={[0, 100]}
                   stroke="#64748B"
-                  tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  tick={{ fill: '#8A96A8', fontSize: 11, fontFamily: 'JetBrains Mono' }}
                   tickLine={false}
                   axisLine={false}
                   tickFormatter={(v) => `${v}%`}
@@ -476,14 +487,7 @@ export function OverviewView({
                   />
                 )}
                 <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#141A23',
-                    border: '1px solid rgba(148,163,184,0.18)',
-                    borderRadius: 8,
-                    fontSize: 12,
-                    fontFamily: 'JetBrains Mono',
-                    color: '#E6ECF5',
-                  }}
+                  contentStyle={GLASS_TOOLTIP_STYLE}
                   formatter={(value: unknown, name: unknown) => {
                     if (name === 'temperatureCelsius') {
                       return [`${Number(value).toFixed(1)}°C`, dict.overview.temp];
@@ -505,7 +509,9 @@ export function OverviewView({
                   stroke="#14B8A6"
                   strokeWidth={2}
                   fill="url(#cpuFill)"
-                  isAnimationActive={false}
+                  isAnimationActive={animateCharts}
+                  animationDuration={650}
+                  animationEasing="ease-out"
                 />
                 <Area
                   yAxisId="pct"
@@ -514,7 +520,9 @@ export function OverviewView({
                   stroke="#38BDF8"
                   strokeWidth={1.75}
                   fill="url(#memFill)"
-                  isAnimationActive={false}
+                  isAnimationActive={animateCharts}
+                  animationDuration={720}
+                  animationEasing="ease-out"
                 />
                 <Area
                   yAxisId="pct"
@@ -524,7 +532,9 @@ export function OverviewView({
                   strokeWidth={1.5}
                   fill="none"
                   strokeDasharray="4 4"
-                  isAnimationActive={false}
+                  isAnimationActive={animateCharts}
+                  animationDuration={780}
+                  animationEasing="ease-out"
                 />
                 {(hasTemperature ||
                   history.some((pt) => typeof pt.temperatureCelsius === 'number')) && (
@@ -536,79 +546,88 @@ export function OverviewView({
                     strokeWidth={1.75}
                     fill="none"
                     connectNulls
-                    isAnimationActive={false}
+                    isAnimationActive={animateCharts}
+                    animationDuration={820}
+                    animationEasing="ease-out"
                   />
                 )}
               </AreaChart>
             </ResponsiveContainer>
-          </div>
-        </div>
+          )}
+        </GrowingChartFrame>
 
         {/* Per-Core CPU Utilization */}
-        <div className="surface-card rounded-xl p-6 flex flex-col">
-          <div className="mb-5">
-            <h2 className="text-base font-semibold text-white">{dict.overview.perCoreLoad}</h2>
-            <p className="text-xs text-[#8A96A8] mt-0.5 truncate" title={cpu.model}>
-              {cpu.model}
-            </p>
-          </div>
-
-          <div className="h-[220px] w-full flex-1">
+        <GrowingChartFrame
+          title={dict.overview.perCoreLoad}
+          subtitle={cpu.model}
+          defaultHeight={230}
+          minHeight={170}
+          maxHeight={560}
+          className={perfWide ? 'xl:col-span-3' : ''}
+          footer={
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <div className="text-[#8A96A8]">{dict.overview.cacheBuffers}</div>
+                <div className="font-mono tabular-nums text-white mt-0.5">
+                  {formatBytes(memory.cachedBytes)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[#8A96A8]">{dict.overview.swapUsed}</div>
+                <div className="font-mono tabular-nums text-white mt-0.5">
+                  {memory.swapTotalBytes > 0
+                    ? `${formatBytes(memory.swapUsedBytes)} (${memory.swapPercent}%)`
+                    : dict.overview.swapDisabled}
+                </div>
+              </div>
+            </div>
+          }
+        >
+          {() => (
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={coreData} margin={{ top: 8, right: 4, left: -22, bottom: 0 }}>
-                <CartesianGrid stroke="rgba(148,163,184,0.08)" vertical={false} />
+                <defs>
+                  <linearGradient id="coreBarFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#5EEAD4" stopOpacity={0.95} />
+                    <stop offset="100%" stopColor="#14B8A6" stopOpacity={0.45} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
                 <XAxis
                   dataKey="core"
                   stroke="#64748B"
-                  tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  tick={{ fill: '#8A96A8', fontSize: 11, fontFamily: 'JetBrains Mono' }}
                   tickLine={false}
                   axisLine={false}
                 />
                 <YAxis
                   domain={[0, 100]}
                   stroke="#64748B"
-                  tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                  tick={{ fill: '#8A96A8', fontSize: 11, fontFamily: 'JetBrains Mono' }}
                   tickLine={false}
                   axisLine={false}
                 />
                 <Tooltip
-                  cursor={{ fill: 'rgba(148,163,184,0.06)' }}
-                  contentStyle={{
-                    backgroundColor: '#141A23',
-                    border: '1px solid rgba(148,163,184,0.18)',
-                    borderRadius: 8,
-                    fontSize: 12,
-                    fontFamily: 'JetBrains Mono',
-                    color: '#E6ECF5',
-                  }}
+                  cursor={{ fill: 'rgba(255,255,255,0.05)' }}
+                  contentStyle={GLASS_TOOLTIP_STYLE}
                   formatter={(v: unknown) => [`${Number(v).toFixed(1)}%`, dict.overview.usage]}
                 />
-                <Bar dataKey="usage" fill="#14B8A6" radius={[4, 4, 0, 0]} isAnimationActive={false} />
+                <Bar
+                  dataKey="usage"
+                  fill="url(#coreBarFill)"
+                  radius={[6, 6, 0, 0]}
+                  isAnimationActive={true}
+                  animationDuration={450}
+                  animationEasing="ease-out"
+                />
               </BarChart>
             </ResponsiveContainer>
-          </div>
-
-          <div className="mt-4 pt-4 border-t border-slate-800/80 grid grid-cols-2 gap-3 text-xs">
-            <div>
-              <div className="text-[#8A96A8]">{dict.overview.cacheBuffers}</div>
-              <div className="font-mono tabular-nums text-white mt-0.5">
-                {formatBytes(memory.cachedBytes)}
-              </div>
-            </div>
-            <div>
-              <div className="text-[#8A96A8]">{dict.overview.swapUsed}</div>
-              <div className="font-mono tabular-nums text-white mt-0.5">
-                {memory.swapTotalBytes > 0
-                  ? `${formatBytes(memory.swapUsedBytes)} (${memory.swapPercent}%)`
-                  : dict.overview.swapDisabled}
-              </div>
-            </div>
-          </div>
-        </div>
+          )}
+        </GrowingChartFrame>
       </section>
 
       {/* Server Network Traffic */}
-      <section className="surface-card rounded-xl p-6 space-y-5">
+      <section className="surface-card rounded-2xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <Network className="w-4 h-4 text-[#14B8A6] shrink-0" />
@@ -620,7 +639,7 @@ export function OverviewView({
           <button
             type="button"
             onClick={() => onNavigate('hosts')}
-            className="flex items-center gap-1.5 text-xs text-[#14B8A6] hover:text-[#2DD4BF] transition-colors whitespace-nowrap"
+            className="flex items-center gap-1.5 text-xs text-[#5EEAD4] hover:text-white transition-colors whitespace-nowrap"
           >
             {dict.overview.netOpenHosts}
             <ArrowRight className="w-3.5 h-3.5" />
@@ -628,8 +647,8 @@ export function OverviewView({
         </div>
 
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <div className="rounded-lg bg-[#0D1219] border border-slate-800/80 px-4 py-3">
-            <div className="flex items-center gap-1.5 text-[11px] text-[#8A96A8]">
+          <div className="glass-subtle rounded-xl px-4 py-3">
+            <div className="flex items-center gap-1.5 text-[11px] text-[#94A3B8]">
               <ArrowDown className="w-3.5 h-3.5 text-[#14B8A6]" />
               <span>{dict.overview.netRx}</span>
             </div>
@@ -637,8 +656,8 @@ export function OverviewView({
               {formatRate(network?.rxBytesPerSec ?? 0)}
             </div>
           </div>
-          <div className="rounded-lg bg-[#0D1219] border border-slate-800/80 px-4 py-3">
-            <div className="flex items-center gap-1.5 text-[11px] text-[#8A96A8]">
+          <div className="glass-subtle rounded-xl px-4 py-3">
+            <div className="flex items-center gap-1.5 text-[11px] text-[#94A3B8]">
               <ArrowUp className="w-3.5 h-3.5 text-[#38BDF8]" />
               <span>{dict.overview.netTx}</span>
             </div>
@@ -646,14 +665,14 @@ export function OverviewView({
               {formatRate(network?.txBytesPerSec ?? 0)}
             </div>
           </div>
-          <div className="rounded-lg bg-[#0D1219] border border-slate-800/80 px-4 py-3">
-            <div className="text-[11px] text-[#8A96A8]">{dict.overview.netTotalRx}</div>
+          <div className="glass-subtle rounded-xl px-4 py-3">
+            <div className="text-[11px] text-[#94A3B8]">{dict.overview.netTotalRx}</div>
             <div className="text-lg font-semibold font-mono tabular-nums text-[#CBD5E1] mt-1">
               {formatBytes(network?.totalRxBytes ?? 0)}
             </div>
           </div>
-          <div className="rounded-lg bg-[#0D1219] border border-slate-800/80 px-4 py-3">
-            <div className="text-[11px] text-[#8A96A8]">{dict.overview.netTotalTx}</div>
+          <div className="glass-subtle rounded-xl px-4 py-3">
+            <div className="text-[11px] text-[#94A3B8]">{dict.overview.netTotalTx}</div>
             <div className="text-lg font-semibold font-mono tabular-nums text-[#CBD5E1] mt-1">
               {formatBytes(network?.totalTxBytes ?? 0)}
             </div>
@@ -661,69 +680,87 @@ export function OverviewView({
         </div>
 
         <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 items-start">
-          <div className="h-[200px] w-full xl:col-span-2">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={history} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-                <defs>
-                  <linearGradient id="netRxFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#14B8A6" stopOpacity={0.28} />
-                    <stop offset="95%" stopColor="#14B8A6" stopOpacity={0} />
-                  </linearGradient>
-                  <linearGradient id="netTxFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.22} />
-                    <stop offset="95%" stopColor="#38BDF8" stopOpacity={0} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid stroke="rgba(148,163,184,0.08)" vertical={false} />
-                <XAxis
-                  dataKey="label"
-                  stroke="#64748B"
-                  tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
-                  tickLine={false}
-                  axisLine={false}
-                  minTickGap={28}
-                />
-                <YAxis
-                  stroke="#64748B"
-                  width={68}
-                  tick={{ fill: '#7C8BA1', fontSize: 11, fontFamily: 'JetBrains Mono' }}
-                  tickLine={false}
-                  axisLine={false}
-                  tickFormatter={(v) => formatRate(Number(v))}
-                />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#141A23',
-                    border: '1px solid rgba(148,163,184,0.18)',
-                    borderRadius: 8,
-                    fontSize: 12,
-                    fontFamily: 'JetBrains Mono',
-                    color: '#E6ECF5',
-                  }}
-                  formatter={(value: unknown, name: unknown) => [
-                    formatRate(Number(value)),
-                    name === 'netRxBytesPerSec' ? dict.overview.netRx : dict.overview.netTx,
-                  ]}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="netRxBytesPerSec"
-                  stroke="#14B8A6"
-                  strokeWidth={2}
-                  fill="url(#netRxFill)"
-                  isAnimationActive={false}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="netTxBytesPerSec"
-                  stroke="#38BDF8"
-                  strokeWidth={1.75}
-                  fill="url(#netTxFill)"
-                  isAnimationActive={false}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
+          <GrowingChartFrame
+            compact
+            title={dict.overview.netTitle}
+            defaultHeight={215}
+            minHeight={150}
+            maxHeight={560}
+            className="xl:col-span-2"
+            legend={
+              <div className="flex items-center gap-3 text-[11px] text-[#94A3B8]">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-block w-2 h-0.5 bg-[#14B8A6]" />
+                  RX
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-block w-2 h-0.5 bg-[#38BDF8]" />
+                  TX
+                </span>
+              </div>
+            }
+          >
+            {() => (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={history} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="netRxFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#14B8A6" stopOpacity={0.32} />
+                      <stop offset="95%" stopColor="#14B8A6" stopOpacity={0.01} />
+                    </linearGradient>
+                    <linearGradient id="netTxFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#38BDF8" stopOpacity={0.26} />
+                      <stop offset="95%" stopColor="#38BDF8" stopOpacity={0.01} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid stroke="rgba(255,255,255,0.06)" vertical={false} />
+                  <XAxis
+                    dataKey="label"
+                    stroke="#64748B"
+                    tick={{ fill: '#8A96A8', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                    tickLine={false}
+                    axisLine={false}
+                    minTickGap={28}
+                  />
+                  <YAxis
+                    stroke="#64748B"
+                    width={68}
+                    tick={{ fill: '#8A96A8', fontSize: 11, fontFamily: 'JetBrains Mono' }}
+                    tickLine={false}
+                    axisLine={false}
+                    tickFormatter={(v) => formatRate(Number(v))}
+                  />
+                  <Tooltip
+                    contentStyle={GLASS_TOOLTIP_STYLE}
+                    formatter={(value: unknown, name: unknown) => [
+                      formatRate(Number(value)),
+                      name === 'netRxBytesPerSec' ? dict.overview.netRx : dict.overview.netTx,
+                    ]}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="netRxBytesPerSec"
+                    stroke="#14B8A6"
+                    strokeWidth={2}
+                    fill="url(#netRxFill)"
+                    isAnimationActive={animateCharts}
+                    animationDuration={650}
+                    animationEasing="ease-out"
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="netTxBytesPerSec"
+                    stroke="#38BDF8"
+                    strokeWidth={1.75}
+                    fill="url(#netTxFill)"
+                    isAnimationActive={animateCharts}
+                    animationDuration={720}
+                    animationEasing="ease-out"
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            )}
+          </GrowingChartFrame>
 
           <div className="overflow-x-auto">
             <div className="text-xs font-medium text-[#8A96A8] mb-2">
@@ -732,13 +769,13 @@ export function OverviewView({
             {networkInterfaces.length > 0 ? (
               <table className="w-full text-xs">
                 <thead>
-                  <tr className="border-b border-slate-800/80 text-[#8A96A8]">
+                  <tr className="border-b border-white/[0.08] text-[#8A96A8]">
                     <th className="text-left font-medium pb-2">IF</th>
                     <th className="text-right font-medium pb-2">RX</th>
                     <th className="text-right font-medium pb-2">TX</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/50 font-mono tabular-nums">
+                <tbody className="divide-y divide-white/[0.06] font-mono tabular-nums">
                   {networkInterfaces.slice(0, 6).map((iface) => (
                     <tr key={iface.name} className="hover:bg-slate-800/25">
                       <td className="py-2 text-white pr-2">{iface.name}</td>
@@ -768,7 +805,7 @@ export function OverviewView({
       {/* Battery / UPS Summary & Discharge Duration Stats (only when detected) */}
       {battery.detected && (
         <section className="grid grid-cols-1 xl:grid-cols-3 gap-6">
-          <div className="surface-card rounded-xl p-6 flex flex-col justify-between gap-4">
+          <div className="surface-card rounded-2xl p-6 flex flex-col justify-between gap-4">
             <div className="flex items-center justify-between">
               <h2 className="text-base font-semibold text-white">{dict.overview.batteryTitle}</h2>
               {isDischarging ? (
@@ -799,7 +836,7 @@ export function OverviewView({
               </div>
 
               {battery.percent !== null && (
-                <div className="h-1.5 w-full rounded-full bg-[#1B2330] overflow-hidden">
+                <div className="h-1.5 w-full rounded-full bg-white/[0.08] overflow-hidden">
                   <div
                     className={`h-full rounded-full transition-[width] duration-300 ${
                       battery.percent <= 15
@@ -849,7 +886,7 @@ export function OverviewView({
             </div>
 
             {batterySummary?.activeSession && (
-              <div className="pt-3 border-t border-slate-800/80 text-xs text-[#FBBF24] font-mono tabular-nums">
+              <div className="pt-3 border-t border-white/[0.08] text-xs text-[#FBBF24] font-mono tabular-nums">
                 {fmt(dict.overview.onBatterySince, {
                   time: formatTimeShort(batterySummary.activeSession.disconnectedAt, locale),
                   duration: formatDurationShort(batterySummary.activeSession.durationSeconds),
@@ -858,7 +895,7 @@ export function OverviewView({
             )}
           </div>
 
-          <div className="surface-card rounded-xl p-6 xl:col-span-2 flex flex-col">
+          <div className="surface-card rounded-2xl p-6 xl:col-span-2 flex flex-col">
             <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
               <div>
                 <h2 className="text-base font-semibold text-white">
@@ -887,14 +924,14 @@ export function OverviewView({
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead>
-                    <tr className="border-b border-slate-800/80 text-[#8A96A8]">
+                    <tr className="border-b border-white/[0.08] text-[#8A96A8]">
                       <th className="text-left font-medium pb-2">{dict.overview.colDisconnect}</th>
                       <th className="text-right font-medium pb-2">{dict.overview.colStartEnd}</th>
                       <th className="text-right font-medium pb-2">{dict.overview.colDuration}</th>
                       <th className="text-left font-medium pb-2 pl-4">{dict.overview.colOutcome}</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-800/50 font-mono tabular-nums">
+                  <tbody className="divide-y divide-white/[0.06] font-mono tabular-nums">
                     {batterySummary.sessions.slice(0, 5).map((s) => (
                       <tr key={s.id} className="hover:bg-slate-800/25">
                         <td className="py-2 text-[#CBD5E1] whitespace-nowrap">
@@ -937,7 +974,7 @@ export function OverviewView({
 
       {/* Storage Partitions & Recent Events */}
       <section className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-        <div className="surface-card rounded-xl p-6">
+        <div className="surface-card rounded-2xl p-6">
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-base font-semibold text-white">{dict.overview.partitionsTitle}</h2>
             <span className="text-xs font-mono text-[#8A96A8]">
@@ -948,7 +985,7 @@ export function OverviewView({
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
-                <tr className="border-b border-slate-800/80 text-xs text-[#8A96A8]">
+                <tr className="border-b border-white/[0.08] text-xs text-[#8A96A8]">
                   <th className="text-left font-medium pb-2.5">{dict.overview.colMount}</th>
                   <th className="text-left font-medium pb-2.5">{dict.overview.colFs}</th>
                   <th className="text-right font-medium pb-2.5">{dict.overview.colUsed}</th>
@@ -956,7 +993,7 @@ export function OverviewView({
                   <th className="text-right font-medium pb-2.5">{dict.overview.colUse}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/50 font-mono text-xs tabular-nums">
+              <tbody className="divide-y divide-white/[0.06] font-mono text-xs tabular-nums">
                 {disks.slice(0, 6).map((disk) => (
                   <tr key={disk.mount} className="hover:bg-slate-800/25 transition-colors">
                     <td className="py-2.5 text-white">{disk.mount}</td>
@@ -986,7 +1023,7 @@ export function OverviewView({
             </table>
           </div>
 
-          <div className="mt-5 pt-4 border-t border-slate-800/80 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#8A96A8]">
+          <div className="mt-5 pt-4 border-t border-white/[0.08] flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[#8A96A8]">
             <span>
               {host.nodeVersion && !host.nodeVersion.toLowerCase().includes('python')
                 ? `Python ${host.pythonVersion || dict.common.notDetected} (FastAPI)`
@@ -1011,7 +1048,7 @@ export function OverviewView({
         </div>
 
         {/* Recent events preview */}
-        <div className="surface-card rounded-xl p-6 flex flex-col">
+        <div className="surface-card rounded-2xl p-6 flex flex-col">
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-base font-semibold text-white">{dict.overview.recentEvents}</h2>
             <button
@@ -1023,7 +1060,7 @@ export function OverviewView({
             </button>
           </div>
 
-          <div className="divide-y divide-slate-800/50 flex-1">
+          <div className="divide-y divide-white/[0.06] flex-1">
             {events.slice(0, 6).map((evt) => {
               const meta = getLevelMeta(evt.level, dict);
               return (
