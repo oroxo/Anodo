@@ -45,7 +45,7 @@ export function AppSidebar({
       )}
 
       <aside
-        className={`glass-sidebar fixed lg:sticky top-0 left-0 z-40 h-dvh shrink-0 flex flex-col transition-[transform,width] duration-200 ease-out lg:translate-x-0 pb-[env(safe-area-inset-bottom)] ${
+        className={`glass-sidebar fixed inset-y-0 left-0 z-40 h-dvh shrink-0 flex flex-col transition-[transform,width] duration-200 ease-out lg:translate-x-0 pb-[env(safe-area-inset-bottom)] ${
           collapsed ? 'lg:w-[76px] w-[256px]' : 'w-[256px]'
         } max-w-[84vw] ${mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'}`}
       >

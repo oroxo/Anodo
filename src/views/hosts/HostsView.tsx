@@ -521,6 +521,7 @@ export function HostsView({
                 />
                 <YAxis
                   stroke="#64748B"
+                  width={68}
                   tick={{ fill: '#8A96A8', fontSize: 11, fontFamily: 'JetBrains Mono' }}
                   tickLine={false}
                   axisLine={false}

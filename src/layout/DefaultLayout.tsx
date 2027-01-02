@@ -126,7 +126,11 @@ export function DefaultLayout({
         onLogout={onLogout}
       />
 
-      <div className="relative z-10 flex-1 min-w-0 flex flex-col">
+      <div
+        className={`relative z-10 flex-1 min-w-0 flex flex-col transition-[padding-left] duration-200 ease-out ${
+          sidebarCollapsed ? 'lg:pl-[76px]' : 'lg:pl-[256px]'
+        }`}
+      >
         <AppHeader
           activeTab={activeTab}
           telemetry={telemetry}
